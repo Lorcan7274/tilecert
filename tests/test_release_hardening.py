@@ -27,17 +27,17 @@ def _run_py_cli(*args: str) -> subprocess.CompletedProcess[str]:
 # 1. Version & packaging surface
 # ---------------------------------------------------------------------------
 
-def test_versions_match_0_2_0() -> None:
+def test_versions_match_current() -> None:
     from tilecert import __version__
 
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.2.1"
     r_py = _run_py_cli("--version")
     assert r_py.returncode == 0
-    assert r_py.stdout.strip() == "tilecert 0.2.0"
+    assert r_py.stdout.strip() == f"tilecert {__version__}"
 
     r_lean = _run_lean("--version")
     assert r_lean.returncode == 0
-    assert r_lean.stdout.strip() == "tilecert-lean 0.2.0"
+    assert r_lean.stdout.strip() == f"tilecert-lean {__version__}"
 
 
 # ---------------------------------------------------------------------------
@@ -233,8 +233,9 @@ def test_baseline_extracts_parametric_grid_and_skips_ptxas_fused(tmp_path: Path)
     assert cats.count("parametric_bank_conflict") == 1  # skipped atomic
     assert cats.count("parametric_grid_failure") == 1
 
+    from tilecert import __version__
     sarif = findings_to_sarif(findings)
-    assert sarif["runs"][0]["tool"]["driver"]["version"] == "0.2.0"
+    assert sarif["runs"][0]["tool"]["driver"]["version"] == __version__
     rule_ids = {r["id"] for r in sarif["runs"][0]["tool"]["driver"]["rules"]}
     for res in sarif["runs"][0]["results"]:
         assert res["ruleId"] in rule_ids
@@ -266,8 +267,9 @@ def test_merge_sarif_registers_all_rule_ids() -> None:
         )],
         base_dir=str(REPO_ROOT),
     )
+    from tilecert import __version__
     driver = merged["runs"][0]["tool"]["driver"]
-    assert driver["version"] == "0.2.0"
+    assert driver["version"] == __version__
     assert any(r["id"] == "tilecert/parametric-grid-failure" for r in driver["rules"])
 
 

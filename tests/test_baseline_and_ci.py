@@ -808,7 +808,8 @@ def test_action_yml_valid_and_complete():
         assert inputs["arch"]["default"] == "auto"
         assert inputs["sarif-output"]["default"] == "tilecert.sarif"
         assert inputs["upload-sarif"]["default"] == "false"
-        assert inputs["version"]["default"] == "v0.2.0"
+        from tilecert import __version__
+        assert inputs["version"]["default"] == f"v{__version__}"
         assert inputs["first-party-only"]["default"] == "true"
         assert inputs["hot-only"]["default"] == "true"
         assert inputs["fail-on-findings"]["default"] == "true"

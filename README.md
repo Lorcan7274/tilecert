@@ -8,10 +8,10 @@ A native Lean 4 binary (`tilecert-lean`, built on Lean `v4.36.0` using `Init` an
 
 ### CLI
 
-Download the prebuilt Linux x86_64 binary from the [v0.2.0 release](https://github.com/djsaunde/tilecert/releases/tag/v0.2.0):
+Download the prebuilt Linux x86_64 binary from the [v0.2.1 release](https://github.com/djsaunde/tilecert/releases/tag/v0.2.1):
 
 ```bash
-curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.2.0/tilecert-lean-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.2.1/tilecert-lean-linux-x86_64.tar.gz
 tar -xzf tilecert-lean-linux-x86_64.tar.gz
 ./tilecert-lean audit-ptx kernel.ptx --arch sm_90a --suggest-fix --emit-cert Cert.lean
 ```
