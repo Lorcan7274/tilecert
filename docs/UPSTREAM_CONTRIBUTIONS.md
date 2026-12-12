@@ -20,6 +20,7 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Open | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +10.2% on streaming path on MI350X) |
 | `ROCm/aiter` | [#9333](https://github.com/ROCm/aiter/pull/9333) | Open | Replace padded V LDS layout with Gray-code XOR swizzle in `mha_native/fused` (removes scratch spills, up to 2.1% faster on MI300X) |
 | `ROCm/aiter` | [#9579](https://github.com/ROCm/aiter/pull/9579) | Open | Use block-striped `vec_f4` LDS staging in `situv2_and_mul_quant_kernel` (0 LDS bank conflicts, 1.05x to 1.10x faster on MI350X) |
+| `pytorch/pytorch` | [#209355](https://github.com/pytorch/pytorch/pull/209355) | Open | Replace bank-conflicted Sklansky SMEM scan with warp-shuffle scan in CUDA `cummax`/`cummin` (`ScanUtils.cuh`, 1.26x to 2.23x faster on H100, 0 bank conflicts) |
 | `pytorch/FBGEMM` | [#6979](https://github.com/pytorch/FBGEMM/pull/6979) | Open | Add pair-preserving XOR swizzle and `float2` loads in `jagged_jagged_bmm_forward.cu` (1.09x faster on H100) |
 | `pytorch/FBGEMM` | [#6984](https://github.com/pytorch/FBGEMM/pull/6984) | Open | Add pair-preserving XOR swizzle and `float2` loads in `jagged_dense_bmm_forward.cu` (1.13x faster on H100) |
 | `pytorch/FBGEMM` | [#6992](https://github.com/pytorch/FBGEMM/pull/6992) | Open | Use SoA layout with 32-slot XOR swizzle in MoE `index_shuffling_kernel` for `TopK >= 4` (1.02x to 1.26x faster on H100) |
