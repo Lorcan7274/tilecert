@@ -252,7 +252,7 @@ def _run_action_audit_step(tmp_path: Path, env_overrides: dict) -> tuple[subproc
         "INPUT_ARCH": "auto",
         "INPUT_BASELINE": "",
         "INPUT_SARIF_OUTPUT": str(tmp_path / "action.sarif"),
-        "INPUT_VERSION": "v0.2.0",
+        "INPUT_VERSION": "v0.2.1",
         "INPUT_SUGGEST_FIX": "true",
         "INPUT_STRICT": "false",
         "INPUT_HOT_ONLY": "false",
@@ -361,6 +361,48 @@ def test_github_action_all_three_setups_end_to_end(tmp_path: Path) -> None:
     assert p3.returncode == 0 and out3["passed"] == "true", (p3.stdout, p3.stderr, out3)
     cert_file = cert_dir / "clean_cert.lean"
     assert cert_file.is_file() and "theorem " in cert_file.read_text()
+
+
+def test_github_action_parametric_summary_and_preconditions(tmp_path: Path) -> None:
+    """Verify action.yml counts parametric sites as covered (PASS, not UNVERIFIED),
+    prints param_bcf/param_cond/param_conf, and writes the Parametric Preconditions table."""
+    param_ptx = tmp_path / "param_k.ptx"
+    param_ptx.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry param_mixed_k(.param .u32 p_off, .param .u32 p_stride) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<12>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_off];
+    ld.param.u32 %r3, [p_stride];
+    min.u32 %r4, %r2, 16;
+    shl.b32 %r5, %r4, 2;
+    shl.b32 %r6, %r1, 2;
+    add.u32 %r7, %r5, %r6;
+    ld.shared.u32 %r8, [%r7];
+    mul.lo.u32 %r9, %r1, %r3;
+    shl.b32 %r10, %r9, 2;
+    st.shared.u32 [%r10], %r8;
+    ret;
+}
+""")
+    summary_md = tmp_path / "step_summary.md"
+    summary_md.write_text("")
+    p, out = _run_action_audit_step(tmp_path, {
+        "INPUT_FILES": str(param_ptx),
+        "INPUT_ARCH": "sm_90a",
+        "INPUT_SARIF_OUTPUT": str(tmp_path / "param.sarif"),
+        "GITHUB_STEP_SUMMARY": str(summary_md),
+    })
+    assert p.returncode == 0 and out["passed"] == "true", (p.stdout, p.stderr, out)
+    assert "TileCert Audit PASS:" in p.stdout, p.stdout
+    assert "sites=2/2" in p.stdout, p.stdout
+    assert "param_bcf=1 param_cond=1 param_conf=0" in p.stdout, p.stdout
+    md_txt = summary_md.read_text()
+    assert "Parametric Preconditions (`CONDITIONAL_BCF`)" in md_txt, md_txt
+    assert "p_stride % 2 == 1" in md_txt, md_txt
+    assert "32-way" in md_txt, md_txt
 
 
 def test_compiler_discovery_respects_sdk_env_vars(tmp_path: Path, monkeypatch) -> None:

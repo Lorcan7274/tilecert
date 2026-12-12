@@ -955,3 +955,81 @@ amd_unif_min:
     assert r_py_txt.returncode == 0
     assert "[proof=periodic_exact]" in r_py_txt.stdout
     assert "param_bcf=0 param_cond=1 param_conf=0" in r_py_txt.stdout
+
+
+def test_bv_decide_certs_multi_width_aligned_and_2param(tmp_path: Path):
+    """Verify emitted BitVec 32 `bv_decide` certificates typecheck in Lean 4 across
+    PTX b64 (aligned byte-pointer `halign_p`), PTX b128 2-param (`halign_p2`), and
+    AMDGPU CDNA4 b64 (`halign_p`)."""
+    # 1. PTX b64 with 8B-aligned byte offset `p_base`: p_base + (tid.x << 3)
+    ptx_b64 = tmp_path / "ptx_b64_aligned.ptx"
+    cert_b64 = tmp_path / "ptx_b64_cert.lean"
+    ptx_b64.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry b64_aligned_k(.param .u32 p_base) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_base];
+    shl.b32 %r3, %r1, 3;
+    add.u32 %r4, %r2, %r3;
+    ld.shared.v2.u32 {%r5, %r6}, [%r4];
+    ret;
+}
+""")
+    r1 = _run_lean(["audit-ptx", str(ptx_b64), "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(cert_b64)])
+    assert r1.returncode == 0, r1.stderr + r1.stdout
+    c1 = cert_b64.read_text()
+    assert "maskedBankConflictFree_of_bv32_b64" in c1, c1
+    assert "(halign_p : (p &&& 7#32) = 0#32)" in c1, c1
+    _check_lean_cert(cert_b64)
+
+    # 2. PTX b128 2-param: ((p1 >> 4) << 4) + p2_base + (tid.x << 4) where p2_base is 16B-aligned
+    ptx_b128 = tmp_path / "ptx_b128_2p.ptx"
+    cert_b128 = tmp_path / "ptx_b128_cert.lean"
+    ptx_b128.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry b128_2p_k(.param .u32 p_idx, .param .u32 p_base) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<12>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_idx];
+    ld.param.u32 %r3, [p_base];
+    shr.u32 %r4, %r2, 4;
+    shl.b32 %r5, %r4, 4;
+    shl.b32 %r6, %r1, 4;
+    add.u32 %r7, %r5, %r3;
+    add.u32 %r8, %r7, %r6;
+    ld.shared.v4.u32 {%r8, %r9, %r10, %r11}, [%r8];
+    ret;
+}
+""")
+    r2 = _run_lean(["audit-ptx", str(ptx_b128), "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(cert_b128)])
+    assert r2.returncode == 0, r2.stderr + r2.stdout
+    c2 = cert_b128.read_text()
+    assert "maskedBankConflictFree_of_bv32_b128" in c2, c2
+    assert "(p1 p2 : BitVec 32)" in c2, c2
+    assert "(halign_p2 : (p2 &&& 15#32) = 0#32)" in c2, c2
+    _check_lean_cert(cert_b128)
+
+    # 3. AMDGPU CDNA4 b64 (`ds_read_b64`) with 8B-aligned kernarg byte offset
+    amd_b64 = tmp_path / "amd_b64_aligned.s"
+    cert_amd_b64 = tmp_path / "amd_b64_cert.lean"
+    amd_b64.write_text("""\t.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+\t.globl\tamd_b64_aligned
+\t.type\tamd_b64_aligned,@function
+amd_b64_aligned:
+\ts_load_dword s4, s[0:1], 0x10
+\ts_waitcnt lgkmcnt(0)
+\tv_lshl_add_u32 v4, v0, 3, s4
+\tds_read_b64 v[6:7], v4
+\ts_endpgm
+""")
+    r3 = _run_lean(["audit-amdgpu", str(amd_b64), "--arch", "gfx950", "--strict", "--json", "--emit-cert", str(cert_amd_b64)])
+    assert r3.returncode == 0, r3.stderr + r3.stdout
+    c3 = cert_amd_b64.read_text()
+    assert "maskedAmdLdsConflictFree_of_bv32_cdna4_b64" in c3, c3
+    assert "(halign_p : (p &&& 7#32) = 0#32)" in c3, c3
+    _check_lean_cert(cert_amd_b64)

@@ -1360,6 +1360,7 @@ structure AmdParamSiteResult where
   affineColBase?    : Option (Nat × Nat) := none
   periodicityProved : Bool := true
   param2Name        : Option String := none
+  alignStep2        : Nat := 1
   proofMethod       : String := "periodic_exact"
   bvCertExpr?       : Option String := none
   deriving Repr
@@ -1447,37 +1448,6 @@ private def AmdSymExpr.usesParam : AmdSymExpr → Bool
   | .param _ => true
   | .bin _ a b => a.usesParam || b.usesParam
   | .tri _ a b c => a.usesParam || b.usesParam || c.usesParam
-
-private def AmdSymExpr.paramPeriodicity : AmdSymExpr → Bool × Bool
-  | .const _ | .lane _ | .concrete _ => (false, true)
-  | .param _ => (true, true)
-  | .bin op a b =>
-      let (ua, pa) := a.paramPeriodicity
-      let (ub, pb) := b.paramPeriodicity
-      let u := ua || ub
-      if !u then (false, true)
-      else
-        let p := match op with
-          | .add | .sub | .subrev | .mul | .band | .bor | .bxor => pa && pb
-          | .lshl => pa && !ub
-          | .lshlrev => pb && !ua
-          | .bnot => pa
-          | .lshr | .lshrrev | .ashr | .ashrrev | .minU | .minS | .maxU | .maxS
-          | .mulHiU | .mulHiS | .bcnt | .bfrev | .clz | .ctz | .absS => false
-        (true, p)
-  | .tri op a b c =>
-      let (ua, pa) := a.paramPeriodicity
-      let (ub, pb) := b.paramPeriodicity
-      let (uc, pc) := c.paramPeriodicity
-      let u := ua || ub || uc
-      if !u then (false, true)
-      else
-        let p := match op with
-          | .lshlAdd | .lshlOr => pa && !ub && pc
-          | .addLshl => pa && pb && !uc
-          | .andOr | .or3 | .add3 | .mad | .addc => pa && pb && pc
-          | .bfi | .bfe | .alignbit | .perm | .med3U | .med3S => false
-        (true, p)
 
 private def amdTrailingZeros32 (c : Nat) : Nat := Id.run do
   if c == 0 then return 32
@@ -1704,11 +1674,6 @@ private def AmdSymExpr.toBv32Lean? (pMap : List (String × String)) : AmdSymExpr
       | .add3 => some s!"({sa} + {sb} + {sc})"
       | .mad => some s!"(({sa} * {sb}) + {sc})"
       | _ => none
-
-private def AmdSymExpr.isPeriodicMod256 (e : AmdSymExpr) : Bool :=
-  match e.reqParamBits 8 with
-  | some b => b ≤ 8
-  | none => false
 
 private def amdPow2Factor256 (c : Nat) : Nat :=
   if c == 0 then 256
@@ -3725,6 +3690,7 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
                           sourceFile := curSourceFile, sourceLine := curSourceLine,
                           kind := kind, sampleGoodAddrs? := none, affineColBase? := none,
                           periodicityProved := isPer, param2Name := some p2,
+                          alignStep2 := a2.step2,
                           proofMethod := proofMeth, bvCertExpr? := bvExpr2?
                         }
                 | _ => pure ()
@@ -4799,9 +4765,13 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
             else false
           if emittedBv then
             let bvExpr := ps.bvCertExpr?.getD "0#32"
+            let alignHyp (pVar : String) (st : Nat) : String :=
+              if st > 1 && (st &&& (st - 1)) == 0 then
+                s!" (halign_{pVar} : ({pVar} &&& {st - 1}#32) = 0#32)"
+              else ""
             let binders := match ps.param2Name with
-              | some _ => "(p1 p2 : BitVec 32)"
-              | none => "(p : BitVec 32)"
+              | some _ => s!"(p1 p2 : BitVec 32){alignHyp "p1" ps.alignStep}{alignHyp "p2" ps.alignStep2}"
+              | none => s!"(p : BitVec 32){alignHyp "p" ps.alignStep}"
             let bvFn := s!"(fun (l : BitVec 32) => {bvExpr})"
             lines := lines.push s!"/-- Exact 32-bit `bv_decide` certificate over all `2^32` values of `{pDoc}` (`{preDoc}`, method={ps.proofMethod}) for `{ps.opcode}` at pc={ps.pc}. -/"
             lines := lines.push s!"theorem {thmName}_bv32 {binders} :"

@@ -752,7 +752,7 @@ def test_release_workflow_yaml_valid_and_complete():
     assert "tilecert-lean-linux-x86_64.tar.gz" in text
     assert "SHA256SUMS.txt" in text
     assert "LICENSE" in text and "README.md" in text
-    assert "softprops/action-gh-release@v2" in text
+    assert "softprops/action-gh-release@v3" in text
     assert "workflow_dispatch" in text
     assert "contents: write" in text
     assert "./tilecert-lean --version" in text
@@ -796,7 +796,7 @@ def test_action_yml_valid_and_complete():
         "audit-ptx",
         "audit-amdgpu",
         "audit-ttgir",
-        "github/codeql-action/upload-sarif@v3",
+        "github/codeql-action/upload-sarif@v4",
         "tilecert.baseline",
     ):
         assert required_tok in text, f"Missing expected token in action.yml: {required_tok}"

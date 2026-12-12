@@ -1504,48 +1504,6 @@ def SymPtxExpr.usesParam : SymPtxExpr → Bool
   | .prmt a b sel => a.usesParam || b.usesParam || sel.usesParam
   | .shfl _ src _ _ => src.usesParam
 
-/-- Single-pass bottom-up periodicity check returning `(usesParam, isPeriodicMod256)` in O(AST size).
-    Avoids exponential re-traversal of shared DAG subtrees. -/
-private def SymPtxExpr.paramPeriodicity : SymPtxExpr → Bool × Bool
-  | .const _ | .k2 | .iv _ | .stage _ | .argAligned _ _ => (false, true)
-  | .var nm => (nm.startsWith "param_", true)
-  | .bin op a b =>
-      let (ua, pa) := a.paramPeriodicity
-      let (ub, pb) := b.paramPeriodicity
-      let u := ua || ub
-      if !u then (false, true)
-      else
-        let p := match op with
-          | .add | .sub | .mul | .band | .bor | .bxor | .mulWideS16 | .mulWideU16 => pa && pb
-          | .shl | .shl16 => pa && !ub
-          | .div | .rem | .shr | .ashr | .shr16 | .ashr16 | .minU | .minS | .maxU | .maxS
-          | .mulHiU | .mulHiS => false
-        (true, p)
-  | .lop3 a b c _ =>
-      let (ua, pa) := a.paramPeriodicity
-      let (ub, pb) := b.paramPeriodicity
-      let (uc, pc) := c.paramPeriodicity
-      let u := ua || ub || uc
-      (u, !u || (pa && pb && pc))
-  | .unOp op a =>
-      let (ua, pa) := a.paramPeriodicity
-      if !ua then (false, true)
-      else
-        let p := match op with
-          | .bnot | .neg | .sext8 | .sext16 | .zext8 | .zext16 => pa
-          | .brev | .clz | .popc | .absS => false
-        (true, p)
-  | .shfl _ src _ _ => src.paramPeriodicity
-  | .bfe a pos len =>
-      let u := a.usesParam || pos.usesParam || len.usesParam
-      (u, !u)
-  | .bfi f a pos len =>
-      let u := f.usesParam || a.usesParam || pos.usesParam || len.usesParam
-      (u, !u)
-  | .prmt a b sel =>
-      let u := a.usesParam || b.usesParam || sel.usesParam
-      (u, !u)
-
 private def ptxPow2Log? (c : Nat) : Option Nat := Id.run do
   if c == 0 || (c &&& (c - 1)) != 0 then return none
   let mut x := c
@@ -1790,13 +1748,6 @@ private def SymPtxExpr.toBv32Lean? (pMap : List (String × String)) : SymPtxExpr
       some s!"(({sa} &&& (~~~{sm}#32)) ||| ((({sf} &&& {m}#32) <<< {p}#32)))"
   | _ => none
 
-/-- Sound syntactic check that `e` is congruent modulo `256` (and hence modulo `128`) in all
-    runtime `param_*` variables. -/
-def SymPtxExpr.isPeriodicMod256 (e : SymPtxExpr) : Bool :=
-  match e.reqParamBits 8 with
-  | some b => b ≤ 8
-  | none => false
-
 private def natPow2Factor256 (c : Nat) : Nat :=
   if c == 0 then 256
   else if c % 256 == 0 then 256
@@ -1810,7 +1761,7 @@ private def natPow2Factor256 (c : Nat) : Nat :=
   else 1
 
 /-- Syntactically compute a guaranteed power-of-2 multiplier `g ∈ {1, 2, 4, 8, 16, 32, 64, 128, 256}`
-    such that shifting `pv` by `256 / g` leaves `e` invariant modulo `256` (when `isPeriodicMod256`).
+    such that shifting `pv` by `256 / g` leaves `e` invariant modulo `256` (when periodic mod 256).
     Returns `256` when `pv` does not appear in `e`. -/
 private def SymPtxExpr.paramMulPow2 (pv : String) : SymPtxExpr → Nat
   | .const _ | .k2 | .iv _ | .stage _ | .argAligned _ _ => 256
@@ -4869,6 +4820,7 @@ structure PtxParamSiteResult where
   sampleGoodAddrs?  : Option (Nat × Array Nat) := none
   periodicityProved : Bool := true
   param2Name        : Option String := none
+  alignStep2        : Nat := 1
   proofMethod       : String := "periodic_exact"
   bvCertExpr?       : Option String := none
   deriving Repr
@@ -6089,6 +6041,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   sourceFile := ins.sourceFile, sourceLine := ins.sourceLine,
                   kind := kind, affineColBase? := none, sampleGoodAddrs? := none,
                   periodicityProved := isPer, param2Name := some clean2,
+                  alignStep2 := a2.step2,
                   proofMethod := proofMeth, bvCertExpr? := bvExpr2?
                 }
             break
@@ -6917,9 +6870,13 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
             else false
           if emittedBv then
             let bvExpr := ps.bvCertExpr?.getD "0#32"
+            let alignHyp (pVar : String) (st : Nat) : String :=
+              if st > 1 && (st &&& (st - 1)) == 0 then
+                s!" (halign_{pVar} : ({pVar} &&& {st - 1}#32) = 0#32)"
+              else ""
             let binders := match ps.param2Name with
-              | some _ => "(p1 p2 : BitVec 32)"
-              | none => "(p : BitVec 32)"
+              | some _ => s!"(p1 p2 : BitVec 32){alignHyp "p1" ps.alignStep}{alignHyp "p2" ps.alignStep2}"
+              | none => s!"(p : BitVec 32){alignHyp "p" ps.alignStep}"
             let bvFn := s!"(fun (l : BitVec 32) => {bvExpr})"
             lines := lines.push s!"/-- Exact 32-bit `bv_decide` certificate over all `2^32` values of `{pDoc}` (`{preDoc}`, method={ps.proofMethod}) for `{ps.opcode}` at pc={ps.pc}. -/"
             lines := lines.push s!"theorem {thmName}_bv32 {binders} :"

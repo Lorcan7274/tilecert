@@ -614,7 +614,7 @@ runs:
 
     - name: Upload SARIF 2.1.0 report to GitHub Code Scanning
       if: ${{ steps.audit.outputs.should_upload_sarif == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ steps.audit.outputs.sarif_file }}
 
