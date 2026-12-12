@@ -508,6 +508,10 @@ runs:
 
         sliced_sites = 0
         total_sites = 0
+        param_bcf = 0
+        param_cond = 0
+        param_conf = 0
+        cond_rows = []
         for rep in reports:
             for k in rep.get("kernels", []):
                 if isinstance(k, dict):
@@ -517,17 +521,32 @@ runs:
                     elif "lds_sites_total" in k:
                         sliced_sites += int(k.get("lds_sites_sliced", 0))
                         total_sites += int(k.get("lds_sites_total", 0))
+                    for ps in k.get("parametric_sites") or []:
+                        v = ps.get("verdict")
+                        if v == "ALWAYS_BCF":
+                            param_bcf += 1
+                        elif v == "CONDITIONAL_BCF":
+                            param_cond += 1
+                            cond_rows.append((k.get("name", ""), ps))
+                        elif v == "ALWAYS_CONFLICT":
+                            param_conf += 1
 
+        covered_sites = min(total_sites, sliced_sites + param_bcf + param_cond + param_conf)
         if not passed:
             status = "FAIL"
-        elif total_sites > 0 and sliced_sites == 0:
+        elif total_sites > 0 and covered_sites == 0:
             status = "UNVERIFIED"
-        elif sliced_sites < total_sites:
+        elif covered_sites < total_sites:
             status = "PARTIAL"
         else:
             status = "PASS"
+        param_part = (
+            f" param_bcf={param_bcf} param_cond={param_cond} param_conf={param_conf}"
+            if (param_bcf + param_cond + param_conf) > 0
+            else ""
+        )
         summary_line = (
-            f"TileCert Audit {status}: files={len(reports)} sites={sliced_sites}/{total_sites} "
+            f"TileCert Audit {status}: files={len(reports)} sites={covered_sites}/{total_sites}{param_part} "
             f"new={len(new_findings)} resolved={len(resolved_findings)} unchanged={unchanged_count}"
         )
         print(summary_line)
@@ -560,6 +579,21 @@ runs:
                         sf.write(
                             f"| `{md_escape(nf['category'])}` | `{md_escape(nf['kernel_name'])}` "
                             f"| `{md_escape(loc)}` | {md_escape(nf.get('message', ''))} |\n"
+                        )
+                if cond_rows:
+                    sf.write("\n#### Parametric Preconditions (`CONDITIONAL_BCF`)\n\n")
+                    sf.write("| Kernel | Site | Precondition | Worst Conflict | Proof |\n")
+                    sf.write("| --- | --- | --- | --- | --- |\n")
+                    for kname, ps in cond_rows[:25]:
+                        sf_loc = rel_workspace_path(ps.get("source_file") or "") if ps.get("source_file") else ""
+                        if sf_loc and ps.get("source_line"):
+                            sf_loc = f"{sf_loc}:{ps['source_line']}"
+                        site_lbl = sf_loc or f"pc={ps.get('pc')} {ps.get('opcode', '')}"
+                        sf.write(
+                            f"| `{md_escape(kname)}` | `{md_escape(site_lbl)}` "
+                            f"| `{md_escape(ps.get('precondition', ''))}` "
+                            f"| {int(ps.get('worst_way', 1))}-way "
+                            f"| `{md_escape(ps.get('proof_method', 'periodic_exact'))}` |\n"
                         )
 
         gh_out = os.environ.get("GITHUB_OUTPUT")

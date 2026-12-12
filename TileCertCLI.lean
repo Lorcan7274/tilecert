@@ -1643,11 +1643,18 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
     let mut totHot := 0
     let mut totErr := 0
     let mut totGlobalUncoal := 0
+    let mut totParamBcf := 0
+    let mut totParamCond := 0
+    let mut totParamConf := 0
     let mut dedupEntries : Array (String × Option String × Option Nat × String × Nat × Bool × Bool) := #[]
     for k in kernels do
       totSites := totSites + k.ldsSitesSliced
       totTotal := totTotal + k.ldsSitesTotal
       let paramAlwaysConf := (k.parametricSites.filter fun ps => ps.verdict == .alwaysConflict && ps.periodicityProved && ps.kind != .atomic).size
+      for ps in k.parametricSites do
+        if ps.verdict == .alwaysBcf then totParamBcf := totParamBcf + 1
+        else if ps.verdict == .conditionalBcf then totParamCond := totParamCond + 1
+        else if ps.verdict == .alwaysConflict then totParamConf := totParamConf + 1
       totConf := totConf + k.ldsSitesConf + paramAlwaysConf
       totHot := totHot + k.ldsSitesHotConf
       totErr := totErr + k.errors.size
@@ -1673,7 +1680,7 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
       for ps in k.parametricSites do
         let witStr := match ps.worstWitness with | some wv => s!" (worst={ps.worstWay}-way @ {ps.paramName}={wv})" | none => ""
         let p2Str := match ps.param2Name with | some s => s!",{s}" | none => ""
-        IO.println s!"  [PARAM] pc={ps.pc} `{ps.opcode}` param={ps.paramName}{p2Str} verdict={ps.verdict.toStr} precondition: {ps.precondition}{witStr}"
+        IO.println s!"  [PARAM] pc={ps.pc} `{ps.opcode}` param={ps.paramName}{p2Str} verdict={ps.verdict.toStr} [proof={ps.proofMethod}] precondition: {ps.precondition}{witStr}"
         if o.suggestFix && ps.verdict != .alwaysBcf then
           let pArch : ParamArch := match k.arch with | .cdna3 => .cdna3 | .cdna4 => .cdna4
           let pW : AccessWidth := match ps.width with
@@ -1686,7 +1693,11 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
       printDedupSiteSummary dedupEntries
     let vendorNote := if omittedVendor > 0 then s!" omitted_vendor={omittedVendor}" else ""
     let globalNote := if o.checkGlobal then s!" global_uncoalesced={totGlobalUncoal}" else ""
-    IO.println s!"SUMMARY: kernels={kernels.size} sites={totSites}/{totTotal} conf={totConf} hot_conf={totHot} errors={totErr}{vendorNote}{globalNote}"
+    let paramNote :=
+      if totParamBcf + totParamCond + totParamConf > 0 then
+        s!" param_bcf={totParamBcf} param_cond={totParamCond} param_conf={totParamConf}"
+      else ""
+    IO.println s!"SUMMARY: kernels={kernels.size} sites={totSites}/{totTotal} conf={totConf} hot_conf={totHot} errors={totErr}{paramNote}{vendorNote}{globalNote}"
     if let some cp := o.certOut then
       IO.println s!"EMITTED_CERT={cp}"
   finishAuditExit o baseKeys? (amdCurrentFindingKeys kernels) (kernels.any (fun k => !k.errors.isEmpty))
@@ -1804,11 +1815,18 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
     let mut totHot := 0
     let mut totErr := 0
     let mut totGlobalUncoal := 0
+    let mut totParamBcf := 0
+    let mut totParamCond := 0
+    let mut totParamConf := 0
     let mut dedupEntries : Array (String × Option String × Option Nat × String × Nat × Bool × Bool) := #[]
     for k in kernels do
       totSites := totSites + k.smemSitesSliced
       totTotal := totTotal + k.smemSitesTotal
       let paramAlwaysConf := (k.parametricSites.filter fun ps => ps.verdict == .alwaysConflict && ps.periodicityProved && ps.kind != .atomic).size
+      for ps in k.parametricSites do
+        if ps.verdict == .alwaysBcf then totParamBcf := totParamBcf + 1
+        else if ps.verdict == .conditionalBcf then totParamCond := totParamCond + 1
+        else if ps.verdict == .alwaysConflict then totParamConf := totParamConf + 1
       totConf := totConf + k.smemSitesConf + paramAlwaysConf
       totHot := totHot + k.smemSitesHotConf
       totErr := totErr + k.errors.size
@@ -1837,7 +1855,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
         let loc := fmtFixLoc ps.sourceFile ps.sourceLine
         let witStr := match ps.worstWitness with | some wv => s!" (worst={ps.worstWay}-way @ {ps.paramName}={wv})" | none => ""
         let p2Str := match ps.param2Name with | some s => s!",{s}" | none => ""
-        IO.println s!"  [PARAM] {loc}pc={ps.pc} `{ps.opcode}` param={ps.paramName}{p2Str} verdict={ps.verdict.toStr} precondition: {ps.precondition}{witStr}"
+        IO.println s!"  [PARAM] {loc}pc={ps.pc} `{ps.opcode}` param={ps.paramName}{p2Str} verdict={ps.verdict.toStr} [proof={ps.proofMethod}] precondition: {ps.precondition}{witStr}"
         if o.suggestFix && ps.verdict != .alwaysBcf then
           let pArch : ParamArch := ptxArchToParamArch k.arch
           if let some r := synthesizeParametricPad pArch ps.accessWidth (max 1 (min 4 ps.alignStep)) then
@@ -1848,7 +1866,11 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
       printDedupSiteSummary dedupEntries
     let vendorNote := if omittedVendor > 0 then s!" omitted_vendor={omittedVendor}" else ""
     let globalNote := if o.checkGlobal then s!" global_uncoalesced={totGlobalUncoal}" else ""
-    IO.println s!"SUMMARY: kernels={kernels.size} sites={totSites}/{totTotal} conf={totConf} hot_conf={totHot} errors={totErr}{vendorNote}{globalNote}"
+    let paramNote :=
+      if totParamBcf + totParamCond + totParamConf > 0 then
+        s!" param_bcf={totParamBcf} param_cond={totParamCond} param_conf={totParamConf}"
+      else ""
+    IO.println s!"SUMMARY: kernels={kernels.size} sites={totSites}/{totTotal} conf={totConf} hot_conf={totHot} errors={totErr}{paramNote}{vendorNote}{globalNote}"
     if let some cp := o.certOut then
       IO.println s!"EMITTED_CERT={cp}"
   finishAuditExit o baseKeys? (ptxCurrentFindingKeys kernels) (kernels.any (fun k => !k.errors.isEmpty))

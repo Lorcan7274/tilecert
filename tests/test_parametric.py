@@ -939,3 +939,19 @@ amd_unif_min:
     assert "maskedAmdLdsConflictFree_of_bv32_cdna4_w1" in amd_cert_txt
     assert "bv_decide" in amd_cert_txt
     _check_lean_cert(amd_cert)
+
+    # 5. Text summary visibility: Lean CLI + Python CLI surface param_bcf/param_cond/param_conf and [proof=...]
+    r_txt_ptx = _run_lean(["audit-ptx", str(unif_ptx), "--arch", "sm_90a"])
+    assert r_txt_ptx.returncode == 0
+    assert "[proof=uniform_abstracted]" in r_txt_ptx.stdout
+    assert "param_bcf=1 param_cond=0 param_conf=0" in r_txt_ptx.stdout
+
+    r_txt_amd = _run_lean(["audit-amdgpu", str(amd_unif), "--arch", "gfx950"])
+    assert r_txt_amd.returncode == 0
+    assert "[proof=uniform_abstracted]" in r_txt_amd.stdout
+    assert "param_bcf=1 param_cond=0 param_conf=0" in r_txt_amd.stdout
+
+    r_py_txt = _run_py_cli(["audit", str(shr_ptx), "--arch", "sm_90a"])
+    assert r_py_txt.returncode == 0
+    assert "[proof=periodic_exact]" in r_py_txt.stdout
+    assert "param_bcf=0 param_cond=1 param_conf=0" in r_py_txt.stdout

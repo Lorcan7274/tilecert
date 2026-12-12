@@ -807,9 +807,11 @@ def _print_lean_summary(
                 p_lbl = f"{p_lbl},{ps['param2_name']}"
             wit = ps.get("worst_witness")
             wit_s = f" (worst={ps.get('worst_way', 1)}-way @ {ps.get('param_name', 'p')}={wit})" if wit is not None else ""
+            pm = ps.get("proof_method")
+            pm_s = f" [proof={pm}]" if pm else ""
             print(
                 f"  PARAM pc={ps.get('pc')} {ps.get('opcode')} param={p_lbl} "
-                f"verdict={ps.get('verdict')} precondition: {ps.get('precondition')}{wit_s}",
+                f"verdict={ps.get('verdict')}{pm_s} precondition: {ps.get('precondition')}{wit_s}",
                 file=stream,
             )
         if check_global:
@@ -1199,9 +1201,22 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
             return 2
 
     if not args.quiet:
+        p_bcf = p_cond = p_conf = 0
+        for doc in all_json:
+            for k in doc.get("kernels") or []:
+                if isinstance(k, dict):
+                    for ps in k.get("parametric_sites") or []:
+                        v = ps.get("verdict")
+                        if v == "ALWAYS_BCF":
+                            p_bcf += 1
+                        elif v == "CONDITIONAL_BCF":
+                            p_cond += 1
+                        elif v == "ALWAYS_CONFLICT":
+                            p_conf += 1
+        param_sfx = f" param_bcf={p_bcf} param_cond={p_cond} param_conf={p_conf}" if (p_bcf + p_cond + p_conf) > 0 else ""
         print(
             f"SUMMARY: files={len(files)} compile_errors={compile_errors} "
-            f"errors={total_err} conflicts={total_conf} verified_fixes={total_fixes}"
+            f"errors={total_err} conflicts={total_conf} verified_fixes={total_fixes}{param_sfx}"
         )
     if compile_errors > 0 or total_err > 0:
         return 1
