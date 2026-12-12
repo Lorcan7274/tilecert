@@ -1261,7 +1261,7 @@ def analyzeNvidiaSymbolicParam (pname : String) (kind : AccessKind) (w : AccessW
     (mask : Nat) (evalAt : Nat → Fin 32 → Nat) (alignStep : Nat := 4)
     (effPeriod : Nat := 0) : SymbolicParamAnalysis := Id.run do
   let step := max 1 alignStep
-  let modulus := 128
+  let modulus := if effPeriod > 128 then effPeriod else 128
   if (mask &&& (mask - 1)) == 0 then
     let allGood := (List.range (modulus / step)).map (· * step)
     return {
@@ -1312,7 +1312,8 @@ def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessK
     (w : AmdLdsWidth) (mask : Nat) (evalAt : Nat → Fin 64 → Nat) (alignStep : Nat := 4)
     (effPeriod : Nat := 0) : SymbolicParamAnalysis := Id.run do
   let step := max 1 alignStep
-  let modulus := match arch with | .cdna3 => 128 | .cdna4 => 256
+  let baseMod := match arch with | .cdna3 => 128 | .cdna4 => 256
+  let modulus := if effPeriod > baseMod then effPeriod else baseMod
   if (mask &&& (mask - 1)) == 0 then
     let allGood := (List.range (modulus / step)).map (· * step)
     return {
@@ -1364,7 +1365,7 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
     (mask : Nat) (evalAt : Nat → Nat → Fin 32 → Nat) (alignStep : Nat := 4)
     (kIters : Nat := 1) (effPeriod : Nat := 0) (maxSamples : Nat := 128) : SymbolicParamAnalysis := Id.run do
   let step := max 1 alignStep
-  let modulus := 128
+  let modulus := if effPeriod > 128 then effPeriod else 128
   if (mask &&& (mask - 1)) == 0 then
     let allGood := (List.range (modulus / step)).map (· * step)
     return {
@@ -2158,5 +2159,434 @@ def emitParametricSwizzleCpp (fnName : String) (rule : ParamSwizzleRule) : Strin
     "}",
     ""
   ]
+
+/-! ### 8. Warp-Uniform Abstraction & Exact `BitVec 32` (`bv_decide`) Bridge Soundness
+
+    Closes the bounded-sample gap for non-periodic runtime parameters (`shr`, `div`, `rem`,
+    `min`, `max`, `bfe`, `mulHi`) in two complementary ways:
+    1. **Warp-uniform abstraction**: if a non-periodic subexpression `f(p)` does not depend
+       on the lane index, replacing `f(p)` by a universally quantified scalar `u` is sound for
+       both `ALWAYS_BCF` (`∀ u, BCF(g u) → ∀ p, BCF(g (f p))`) and `ALWAYS_CONFLICT`.
+    2. **Exact `BitVec 32` pairwise bridge**: lifts a pure `BitVec 32` universal pairwise
+       condition (discharged over all `2^32` inputs in <0.5s by Lean's LRAT-checked `bv_decide`)
+       directly to `MaskedBankConflictFree` / `MaskedAmdLdsConflictFree`. -/
+
+/-- Soundness of warp-uniform abstraction for `ALWAYS_BCF` (NVIDIA 1-param). -/
+theorem maskedBankConflictFree_uniform_abstract (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (g : Nat → Fin 32 → Nat)
+    (h : ∀ u : Nat, MaskedBankConflictFree kind w mask (g u))
+    (f : Nat → Nat) (p : Nat) :
+    MaskedBankConflictFree kind w mask (g (f p)) :=
+  h (f p)
+
+/-- Soundness of warp-uniform abstraction for `ALWAYS_BCF` (NVIDIA 2-param). -/
+theorem maskedBankConflictFree_uniform_abstract2 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (g : Nat → Fin 32 → Nat)
+    (h : ∀ u : Nat, MaskedBankConflictFree kind w mask (g u))
+    (f : Nat → Nat → Nat) (p1 p2 : Nat) :
+    MaskedBankConflictFree kind w mask (g (f p1 p2)) :=
+  h (f p1 p2)
+
+/-- Soundness of warp-uniform abstraction for `ALWAYS_CONFLICT` (NVIDIA). -/
+theorem not_maskedBankConflictFree_uniform_abstract (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (g : Nat → Fin 32 → Nat)
+    (h : ∀ u : Nat, ¬ MaskedBankConflictFree kind w mask (g u))
+    (f : Nat → Nat) (p : Nat) :
+    ¬ MaskedBankConflictFree kind w mask (g (f p)) :=
+  h (f p)
+
+/-- Soundness of warp-uniform abstraction for `ALWAYS_BCF` (AMD 1-param). -/
+theorem maskedAmdLdsConflictFree_uniform_abstract (arch : AmdGpuArch) (kind : AccessKind)
+    (w : AmdLdsWidth) (mask : Nat) (g : Nat → Fin 64 → Nat)
+    (h : ∀ u : Nat, MaskedAmdLdsConflictFree arch kind w mask (g u))
+    (f : Nat → Nat) (p : Nat) :
+    MaskedAmdLdsConflictFree arch kind w mask (g (f p)) :=
+  h (f p)
+
+/-- Soundness of warp-uniform abstraction for `ALWAYS_BCF` (AMD 2-param). -/
+theorem maskedAmdLdsConflictFree_uniform_abstract2 (arch : AmdGpuArch) (kind : AccessKind)
+    (w : AmdLdsWidth) (mask : Nat) (g : Nat → Fin 64 → Nat)
+    (h : ∀ u : Nat, MaskedAmdLdsConflictFree arch kind w mask (g u))
+    (f : Nat → Nat → Nat) (p1 p2 : Nat) :
+    MaskedAmdLdsConflictFree arch kind w mask (g (f p1 p2)) :=
+  h (f p1 p2)
+
+/-- Soundness of warp-uniform abstraction for `ALWAYS_CONFLICT` (AMD). -/
+theorem not_maskedAmdLdsConflictFree_uniform_abstract (arch : AmdGpuArch) (kind : AccessKind)
+    (w : AmdLdsWidth) (mask : Nat) (g : Nat → Fin 64 → Nat)
+    (h : ∀ u : Nat, ¬ MaskedAmdLdsConflictFree arch kind w mask (g u))
+    (f : Nat → Nat) (p : Nat) :
+    ¬ MaskedAmdLdsConflictFree arch kind w mask (g (f p)) :=
+  h (f p)
+
+private theorem bv_zeroExtend_ofNat (w₁ w₂ n : Nat) (h1 : n < 2 ^ w₁) (h2 : w₁ ≤ w₂) :
+    (BitVec.ofNat w₁ n).zeroExtend w₂ = BitVec.ofNat w₂ n := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.zeroExtend, BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  have hpow : 2 ^ w₁ ≤ 2 ^ w₂ := Nat.pow_le_pow_right (by omega) h2
+  rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt (by omega)]
+
+private theorem bv32_shr2_toNat (a : BitVec 32) : (a >>> 2#32).toNat = a.toNat / 4 := by
+  rw [BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  rfl
+
+private theorem bv32_shr2_add_toNat (a : BitVec 32) (j : Nat) (hj : j < 4) :
+    ((a >>> 2#32) + BitVec.ofNat 32 j).toNat = a.toNat / 4 + j := by
+  have ha : a.toNat < 2 ^ 32 := a.isLt
+  have h1 : (a >>> 2#32).toNat = a.toNat / 4 := bv32_shr2_toNat a
+  have h2 : (BitVec.ofNat 32 j).toNat = j := by
+    rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+  rw [BitVec.toNat_add, h1, h2]
+  exact Nat.mod_eq_of_lt (by omega)
+
+private theorem bv32_and_31_toNat (x : BitVec 32) :
+    (x &&& 31#32).toNat = x.toNat % 32 := by
+  rw [BitVec.toNat_and]
+  simpa using Nat.and_two_pow_sub_one_eq_mod x.toNat 5
+
+private theorem bv32_and_63_toNat (x : BitVec 32) :
+    (x &&& 63#32).toNat = x.toNat % 64 := by
+  rw [BitVec.toNat_and]
+  simpa using Nat.and_two_pow_sub_one_eq_mod x.toNat 6
+
+private theorem bv32_mask_bit_of_testBit (mask l : Nat) (hl : l < 32)
+    (ht : mask.testBit l = true) :
+    ((BitVec.ofNat 32 mask >>> BitVec.ofNat 32 l) &&& 1#32) = 1#32 := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_and, BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  have hlm : l % 2 ^ 32 = l := Nat.mod_eq_of_lt (by omega)
+  rw [hlm]
+  have h1 : (1#32 : BitVec 32).toNat = 1 := rfl
+  rw [h1]
+  have hbit : (mask % 2 ^ 32).testBit l = true := by
+    rw [Nat.testBit_mod_two_pow]
+    simp [hl, ht]
+  rw [Nat.and_one_is_mod, Nat.shiftRight_eq_div_pow]
+  rw [Nat.testBit_eq_decide_div_mod_eq] at hbit
+  simpa using hbit
+
+private theorem bv64_mask_bit_of_testBit (mask l : Nat) (hl : l < 64)
+    (ht : mask.testBit l = true) :
+    ((BitVec.ofNat 64 mask >>> BitVec.ofNat 64 l) &&& 1#64) = 1#64 := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_and, BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  have hlm : l % 2 ^ 64 = l := Nat.mod_eq_of_lt (by omega)
+  rw [hlm]
+  have h1 : (1#64 : BitVec 64).toNat = 1 := rfl
+  rw [h1]
+  have hbit : (mask % 2 ^ 64).testBit l = true := by
+    rw [Nat.testBit_mod_two_pow]
+    simp [hl, ht]
+  rw [Nat.and_one_is_mod, Nat.shiftRight_eq_div_pow]
+  rw [Nat.testBit_eq_decide_div_mod_eq] at hbit
+  simpa using hbit
+
+private theorem bv_phase_eq (w sh ph k1 k2 : Nat)
+    (hsh : sh < 2 ^ w) (hk1 : k1 < 2 ^ sh) (hk2 : k2 < 2 ^ sh)
+    (h1 : ph * 2 ^ sh + k1 < 2 ^ w) (h2 : ph * 2 ^ sh + k2 < 2 ^ w) :
+    (BitVec.ofNat w (ph * 2 ^ sh + k1) >>> BitVec.ofNat w sh) =
+      (BitVec.ofNat w (ph * 2 ^ sh + k2) >>> BitVec.ofNat w sh) := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.ushiftRight_eq', BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight, BitVec.toNat_ushiftRight,
+      BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2, Nat.mod_eq_of_lt hsh,
+      Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow]
+  have hp : 0 < 2 ^ sh := Nat.two_pow_pos sh
+  rw [Nat.mul_comm ph (2 ^ sh), Nat.mul_add_div hp, Nat.mul_add_div hp, Nat.div_eq_of_lt hk1, Nat.div_eq_of_lt hk2]
+
+/-- Exact `BitVec 32` bridge for NVIDIA `b8`/`b16`/`b32` (1 phase × 32 lanes × 1 word).
+    Allows `bv_decide` to prove `MaskedBankConflictFree` over all `2^32` runtime parameter values. -/
+theorem maskedBankConflictFree_of_bv32_w1 (kind : AccessKind) (hk : kind ≠ .atomic)
+    (w : AccessWidth) (_hw_p : w.numPhases = 1) (_hw_l : w.lanesPerPhase = 32) (hw_w : w.wordsPerLane = 1)
+    (mask : Nat) (bvAddr : BitVec 32 → BitVec 32)
+    (hbv : ∀ (i j : BitVec 5),
+      ((BitVec.ofNat 32 mask >>> i.zeroExtend 32) &&& 1#32) = 1#32 →
+      ((BitVec.ofNat 32 mask >>> j.zeroExtend 32) &&& 1#32) = 1#32 →
+      let aI := bvAddr (i.zeroExtend 32) >>> 2#32
+      let aJ := bvAddr (j.zeroExtend 32) >>> 2#32
+      aI = aJ ∨ (aI &&& 31#32) ≠ (aJ &&& 31#32)) :
+    MaskedBankConflictFree kind w mask (fun l => (bvAddr (BitVec.ofNat 32 l.val)).toNat) := by
+  intro ph
+  cases kind with
+  | atomic => exact absurd rfl hk
+  | load | store =>
+    intro k1 k2 j1 j2 ha1 ha2 hbank
+    let l1 := w.phaseLane ph k1
+    let l2 := w.phaseLane ph k2
+    have hj1 : j1.val = 0 := by omega
+    have hj2 : j2.val = 0 := by omega
+    let i1 : BitVec 5 := BitVec.ofNat 5 l1.val
+    let i2 : BitVec 5 := BitVec.ofNat 5 l2.val
+    have hi1 : i1.zeroExtend 32 = BitVec.ofNat 32 l1.val := bv_zeroExtend_ofNat 5 32 l1.val l1.isLt (by omega)
+    have hi2 : i2.zeroExtend 32 = BitVec.ofNat 32 l2.val := bv_zeroExtend_ofNat 5 32 l2.val l2.isLt (by omega)
+    have hm1 : ((BitVec.ofNat 32 mask >>> i1.zeroExtend 32) &&& 1#32) = 1#32 := by
+      rw [hi1]; exact bv32_mask_bit_of_testBit mask l1.val l1.isLt ha1
+    have hm2 : ((BitVec.ofNat 32 mask >>> i2.zeroExtend 32) &&& 1#32) = 1#32 := by
+      rw [hi2]; exact bv32_mask_bit_of_testBit mask l2.val l2.isLt ha2
+    have hres := hbv i1 i2 hm1 hm2
+    rw [hi1, hi2] at hres
+    rcases hres with heq | hne
+    · simp only [wordAddr, hj1, hj2, Nat.add_zero]
+      have := congrArg BitVec.toNat heq
+      rw [bv32_shr2_toNat, bv32_shr2_toNat] at this
+      exact this
+    · exfalso
+      apply hne
+      apply BitVec.eq_of_toNat_eq
+      rw [bv32_and_31_toNat, bv32_and_31_toNat, bv32_shr2_toNat, bv32_shr2_toNat]
+      simpa [bankOf, wordAddr, hj1, hj2, numBanks] using hbank
+
+/-- Exact `BitVec 32` bridge for NVIDIA `b64` (2 phases × 16 lanes × 2 words). -/
+theorem maskedBankConflictFree_of_bv32_b64 (kind : AccessKind) (hk : kind ≠ .atomic)
+    (mask : Nat) (bvAddr : BitVec 32 → BitVec 32)
+    (hbv : ∀ (i j : BitVec 5) (wi wj : BitVec 1),
+      (i >>> 4#5) = (j >>> 4#5) →
+      ((BitVec.ofNat 32 mask >>> i.zeroExtend 32) &&& 1#32) = 1#32 →
+      ((BitVec.ofNat 32 mask >>> j.zeroExtend 32) &&& 1#32) = 1#32 →
+      let aI := (bvAddr (i.zeroExtend 32) >>> 2#32) + wi.zeroExtend 32
+      let aJ := (bvAddr (j.zeroExtend 32) >>> 2#32) + wj.zeroExtend 32
+      aI = aJ ∨ (aI &&& 31#32) ≠ (aJ &&& 31#32)) :
+    MaskedBankConflictFree kind .b64 mask (fun l => (bvAddr (BitVec.ofNat 32 l.val)).toNat) := by
+  intro ph
+  cases kind with
+  | atomic => exact absurd rfl hk
+  | load | store =>
+    intro k1 k2 j1 j2 ha1 ha2 hbank
+    let l1 := AccessWidth.b64.phaseLane ph k1
+    let l2 := AccessWidth.b64.phaseLane ph k2
+    let i1 : BitVec 5 := BitVec.ofNat 5 l1.val
+    let i2 : BitVec 5 := BitVec.ofNat 5 l2.val
+    let w1 : BitVec 1 := BitVec.ofNat 1 j1.val
+    let w2 : BitVec 1 := BitVec.ofNat 1 j2.val
+    have hi1 : i1.zeroExtend 32 = BitVec.ofNat 32 l1.val := bv_zeroExtend_ofNat 5 32 l1.val l1.isLt (by omega)
+    have hi2 : i2.zeroExtend 32 = BitVec.ofNat 32 l2.val := bv_zeroExtend_ofNat 5 32 l2.val l2.isLt (by omega)
+    have hw1 : w1.zeroExtend 32 = BitVec.ofNat 32 j1.val := bv_zeroExtend_ofNat 1 32 j1.val j1.isLt (by omega)
+    have hw2 : w2.zeroExtend 32 = BitVec.ofNat 32 j2.val := bv_zeroExtend_ofNat 1 32 j2.val j2.isLt (by omega)
+    have hph : (i1 >>> 4#5) = (i2 >>> 4#5) :=
+      bv_phase_eq 5 4 ph.val k1.val k2.val (by omega) k1.isLt k2.isLt l1.isLt l2.isLt
+    have hm1 : ((BitVec.ofNat 32 mask >>> i1.zeroExtend 32) &&& 1#32) = 1#32 := by
+      rw [hi1]; exact bv32_mask_bit_of_testBit mask l1.val l1.isLt ha1
+    have hm2 : ((BitVec.ofNat 32 mask >>> i2.zeroExtend 32) &&& 1#32) = 1#32 := by
+      rw [hi2]; exact bv32_mask_bit_of_testBit mask l2.val l2.isLt ha2
+    have hres := hbv i1 i2 w1 w2 hph hm1 hm2
+    rw [hi1, hi2, hw1, hw2] at hres
+    have hj1lt : j1.val < 4 := by have := j1.isLt; simp [AccessWidth.wordsPerLane] at this; omega
+    have hj2lt : j2.val < 4 := by have := j2.isLt; simp [AccessWidth.wordsPerLane] at this; omega
+    rcases hres with heq | hne
+    · have := congrArg BitVec.toNat heq
+      rw [bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt] at this
+      exact this
+    · exfalso
+      apply hne
+      apply BitVec.eq_of_toNat_eq
+      rw [bv32_and_31_toNat, bv32_and_31_toNat, bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt]
+      simpa [bankOf, wordAddr, numBanks] using hbank
+
+/-- Exact `BitVec 32` bridge for NVIDIA `b128` (4 phases × 8 lanes × 4 words). -/
+theorem maskedBankConflictFree_of_bv32_b128 (kind : AccessKind) (hk : kind ≠ .atomic)
+    (mask : Nat) (bvAddr : BitVec 32 → BitVec 32)
+    (hbv : ∀ (i j : BitVec 5) (wi wj : BitVec 2),
+      (i >>> 3#5) = (j >>> 3#5) →
+      ((BitVec.ofNat 32 mask >>> i.zeroExtend 32) &&& 1#32) = 1#32 →
+      ((BitVec.ofNat 32 mask >>> j.zeroExtend 32) &&& 1#32) = 1#32 →
+      let aI := (bvAddr (i.zeroExtend 32) >>> 2#32) + wi.zeroExtend 32
+      let aJ := (bvAddr (j.zeroExtend 32) >>> 2#32) + wj.zeroExtend 32
+      aI = aJ ∨ (aI &&& 31#32) ≠ (aJ &&& 31#32)) :
+    MaskedBankConflictFree kind .b128 mask (fun l => (bvAddr (BitVec.ofNat 32 l.val)).toNat) := by
+  intro ph
+  cases kind with
+  | atomic => exact absurd rfl hk
+  | load | store =>
+    intro k1 k2 j1 j2 ha1 ha2 hbank
+    let l1 := AccessWidth.b128.phaseLane ph k1
+    let l2 := AccessWidth.b128.phaseLane ph k2
+    let i1 : BitVec 5 := BitVec.ofNat 5 l1.val
+    let i2 : BitVec 5 := BitVec.ofNat 5 l2.val
+    let w1 : BitVec 2 := BitVec.ofNat 2 j1.val
+    let w2 : BitVec 2 := BitVec.ofNat 2 j2.val
+    have hi1 : i1.zeroExtend 32 = BitVec.ofNat 32 l1.val := bv_zeroExtend_ofNat 5 32 l1.val l1.isLt (by omega)
+    have hi2 : i2.zeroExtend 32 = BitVec.ofNat 32 l2.val := bv_zeroExtend_ofNat 5 32 l2.val l2.isLt (by omega)
+    have hw1 : w1.zeroExtend 32 = BitVec.ofNat 32 j1.val := bv_zeroExtend_ofNat 2 32 j1.val j1.isLt (by omega)
+    have hw2 : w2.zeroExtend 32 = BitVec.ofNat 32 j2.val := bv_zeroExtend_ofNat 2 32 j2.val j2.isLt (by omega)
+    have hph : (i1 >>> 3#5) = (i2 >>> 3#5) :=
+      bv_phase_eq 5 3 ph.val k1.val k2.val (by omega) k1.isLt k2.isLt l1.isLt l2.isLt
+    have hm1 : ((BitVec.ofNat 32 mask >>> i1.zeroExtend 32) &&& 1#32) = 1#32 := by
+      rw [hi1]; exact bv32_mask_bit_of_testBit mask l1.val l1.isLt ha1
+    have hm2 : ((BitVec.ofNat 32 mask >>> i2.zeroExtend 32) &&& 1#32) = 1#32 := by
+      rw [hi2]; exact bv32_mask_bit_of_testBit mask l2.val l2.isLt ha2
+    have hres := hbv i1 i2 w1 w2 hph hm1 hm2
+    rw [hi1, hi2, hw1, hw2] at hres
+    have hj1lt : j1.val < 4 := by have := j1.isLt; simp [AccessWidth.wordsPerLane] at this; omega
+    have hj2lt : j2.val < 4 := by have := j2.isLt; simp [AccessWidth.wordsPerLane] at this; omega
+    rcases hres with heq | hne
+    · have := congrArg BitVec.toNat heq
+      rw [bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt] at this
+      exact this
+    · exfalso
+      apply hne
+      apply BitVec.eq_of_toNat_eq
+      rw [bv32_and_31_toNat, bv32_and_31_toNat, bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt]
+      simpa [bankOf, wordAddr, numBanks] using hbank
+
+/-- Exact `BitVec 32` bridge for AMD CDNA3 `b8`/`b16`/`b32` (4 phases × 16 lanes × 1 word, 32 banks). -/
+theorem maskedAmdLdsConflictFree_of_bv32_cdna3_w1 (kind : AccessKind) (hk : kind ≠ .atomic)
+    (w : AmdLdsWidth) (hw_w : w.wordsPerLane = 1) (hw_b : w.baselineCycles .cdna3 = 1)
+    (hw_l : w.lanesPerPhase .cdna3 = 16) (hw_bk : w.effectiveBanks .cdna3 = 32)
+    (mask : Nat) (bvAddr : BitVec 32 → BitVec 32)
+    (hbv : ∀ (i j : BitVec 6),
+      (i >>> 4#6) = (j >>> 4#6) →
+      ((BitVec.ofNat 64 mask >>> i.zeroExtend 64) &&& 1#64) = 1#64 →
+      ((BitVec.ofNat 64 mask >>> j.zeroExtend 64) &&& 1#64) = 1#64 →
+      let aI := bvAddr (i.zeroExtend 32) >>> 2#32
+      let aJ := bvAddr (j.zeroExtend 32) >>> 2#32
+      aI = aJ ∨ (aI &&& 31#32) ≠ (aJ &&& 31#32)) :
+    MaskedAmdLdsConflictFree .cdna3 kind w mask (fun l => (bvAddr (BitVec.ofNat 32 l.val)).toNat) := by
+  intro ph
+  cases kind with
+  | atomic => exact absurd rfl hk
+  | load | store =>
+    simp only [MaskedAmdPhaseConflictFree, hw_b, ↓reduceIte]
+    intro k1 k2 j1 j2 ha1 ha2 hbank
+    let l1 := w.phaseLane .cdna3 ph k1
+    let l2 := w.phaseLane .cdna3 ph k2
+    have hj1 : j1.val = 0 := by omega
+    have hj2 : j2.val = 0 := by omega
+    let i1 : BitVec 6 := BitVec.ofNat 6 l1.val
+    let i2 : BitVec 6 := BitVec.ofNat 6 l2.val
+    have hi1_32 : i1.zeroExtend 32 = BitVec.ofNat 32 l1.val := bv_zeroExtend_ofNat 6 32 l1.val l1.isLt (by omega)
+    have hi2_32 : i2.zeroExtend 32 = BitVec.ofNat 32 l2.val := bv_zeroExtend_ofNat 6 32 l2.val l2.isLt (by omega)
+    have hi1_64 : i1.zeroExtend 64 = BitVec.ofNat 64 l1.val := bv_zeroExtend_ofNat 6 64 l1.val l1.isLt (by omega)
+    have hi2_64 : i2.zeroExtend 64 = BitVec.ofNat 64 l2.val := bv_zeroExtend_ofNat 6 64 l2.val l2.isLt (by omega)
+    have hk1' : k1.val < 16 := hw_l ▸ k1.isLt
+    have hk2' : k2.val < 16 := hw_l ▸ k2.isLt
+    have hl1eq : l1.val = ph.val * 16 + k1.val :=
+      congrArg (fun x => ph.val * x + k1.val) hw_l
+    have hl2eq : l2.val = ph.val * 16 + k2.val :=
+      congrArg (fun x => ph.val * x + k2.val) hw_l
+    have hph : (i1 >>> 4#6) = (i2 >>> 4#6) := by
+      show (BitVec.ofNat 6 l1.val >>> 4#6) = (BitVec.ofNat 6 l2.val >>> 4#6)
+      rw [hl1eq, hl2eq]
+      exact bv_phase_eq 6 4 ph.val k1.val k2.val (by omega) hk1' hk2' (hl1eq ▸ l1.isLt) (hl2eq ▸ l2.isLt)
+    have hm1 : ((BitVec.ofNat 64 mask >>> i1.zeroExtend 64) &&& 1#64) = 1#64 := by
+      rw [hi1_64]; exact bv64_mask_bit_of_testBit mask l1.val l1.isLt ha1
+    have hm2 : ((BitVec.ofNat 64 mask >>> i2.zeroExtend 64) &&& 1#64) = 1#64 := by
+      rw [hi2_64]; exact bv64_mask_bit_of_testBit mask l2.val l2.isLt ha2
+    have hres := hbv i1 i2 hph hm1 hm2
+    rw [hi1_32, hi2_32] at hres
+    rcases hres with heq | hne
+    · simp only [amdWordAddr, hj1, hj2, Nat.add_zero]
+      have := congrArg BitVec.toNat heq
+      rw [bv32_shr2_toNat, bv32_shr2_toNat] at this
+      exact this
+    · exfalso
+      apply hne
+      apply BitVec.eq_of_toNat_eq
+      rw [bv32_and_31_toNat, bv32_and_31_toNat, bv32_shr2_toNat, bv32_shr2_toNat]
+      simpa [amdBankOfW, amdWordAddr, hj1, hj2, hw_bk] using hbank
+
+/-- Exact `BitVec 32` bridge for AMD CDNA4 `b8`/`b16`/`b32` (2 half-waves × 32 lanes × 1 word, 32 banks). -/
+theorem maskedAmdLdsConflictFree_of_bv32_cdna4_w1 (kind : AccessKind) (hk : kind ≠ .atomic)
+    (w : AmdLdsWidth) (hw_w : w.wordsPerLane = 1) (hw_b : w.baselineCycles .cdna4 = 1)
+    (hw_l : w.lanesPerPhase .cdna4 = 32) (hw_bk : w.effectiveBanks .cdna4 = 32)
+    (mask : Nat) (bvAddr : BitVec 32 → BitVec 32)
+    (hbv : ∀ (i j : BitVec 6),
+      (i >>> 5#6) = (j >>> 5#6) →
+      ((BitVec.ofNat 64 mask >>> i.zeroExtend 64) &&& 1#64) = 1#64 →
+      ((BitVec.ofNat 64 mask >>> j.zeroExtend 64) &&& 1#64) = 1#64 →
+      let aI := bvAddr (i.zeroExtend 32) >>> 2#32
+      let aJ := bvAddr (j.zeroExtend 32) >>> 2#32
+      aI = aJ ∨ (aI &&& 31#32) ≠ (aJ &&& 31#32)) :
+    MaskedAmdLdsConflictFree .cdna4 kind w mask (fun l => (bvAddr (BitVec.ofNat 32 l.val)).toNat) := by
+  intro ph
+  cases kind with
+  | atomic => exact absurd rfl hk
+  | load | store =>
+    simp only [MaskedAmdPhaseConflictFree, hw_b, ↓reduceIte]
+    intro k1 k2 j1 j2 ha1 ha2 hbank
+    let l1 := w.phaseLane .cdna4 ph k1
+    let l2 := w.phaseLane .cdna4 ph k2
+    have hj1 : j1.val = 0 := by omega
+    have hj2 : j2.val = 0 := by omega
+    let i1 : BitVec 6 := BitVec.ofNat 6 l1.val
+    let i2 : BitVec 6 := BitVec.ofNat 6 l2.val
+    have hi1_32 : i1.zeroExtend 32 = BitVec.ofNat 32 l1.val := bv_zeroExtend_ofNat 6 32 l1.val l1.isLt (by omega)
+    have hi2_32 : i2.zeroExtend 32 = BitVec.ofNat 32 l2.val := bv_zeroExtend_ofNat 6 32 l2.val l2.isLt (by omega)
+    have hi1_64 : i1.zeroExtend 64 = BitVec.ofNat 64 l1.val := bv_zeroExtend_ofNat 6 64 l1.val l1.isLt (by omega)
+    have hi2_64 : i2.zeroExtend 64 = BitVec.ofNat 64 l2.val := bv_zeroExtend_ofNat 6 64 l2.val l2.isLt (by omega)
+    have hk1' : k1.val < 32 := hw_l ▸ k1.isLt
+    have hk2' : k2.val < 32 := hw_l ▸ k2.isLt
+    have hl1eq : l1.val = ph.val * 32 + k1.val :=
+      congrArg (fun x => ph.val * x + k1.val) hw_l
+    have hl2eq : l2.val = ph.val * 32 + k2.val :=
+      congrArg (fun x => ph.val * x + k2.val) hw_l
+    have hph : (i1 >>> 5#6) = (i2 >>> 5#6) := by
+      show (BitVec.ofNat 6 l1.val >>> 5#6) = (BitVec.ofNat 6 l2.val >>> 5#6)
+      rw [hl1eq, hl2eq]
+      exact bv_phase_eq 6 5 ph.val k1.val k2.val (by omega) hk1' hk2' (hl1eq ▸ l1.isLt) (hl2eq ▸ l2.isLt)
+    have hm1 : ((BitVec.ofNat 64 mask >>> i1.zeroExtend 64) &&& 1#64) = 1#64 := by
+      rw [hi1_64]; exact bv64_mask_bit_of_testBit mask l1.val l1.isLt ha1
+    have hm2 : ((BitVec.ofNat 64 mask >>> i2.zeroExtend 64) &&& 1#64) = 1#64 := by
+      rw [hi2_64]; exact bv64_mask_bit_of_testBit mask l2.val l2.isLt ha2
+    have hres := hbv i1 i2 hph hm1 hm2
+    rw [hi1_32, hi2_32] at hres
+    rcases hres with heq | hne
+    · simp only [amdWordAddr, hj1, hj2, Nat.add_zero]
+      have := congrArg BitVec.toNat heq
+      rw [bv32_shr2_toNat, bv32_shr2_toNat] at this
+      exact this
+    · exfalso
+      apply hne
+      apply BitVec.eq_of_toNat_eq
+      rw [bv32_and_31_toNat, bv32_and_31_toNat, bv32_shr2_toNat, bv32_shr2_toNat]
+      simpa [amdBankOfW, amdWordAddr, hj1, hj2, hw_bk] using hbank
+
+/-- Exact `BitVec 32` bridge for AMD CDNA4 `b64` (2 half-waves × 32 lanes × 2 words, 64 banks). -/
+theorem maskedAmdLdsConflictFree_of_bv32_cdna4_b64 (kind : AccessKind) (hk : kind ≠ .atomic)
+    (mask : Nat) (bvAddr : BitVec 32 → BitVec 32)
+    (hbv : ∀ (i j : BitVec 6) (wi wj : BitVec 1),
+      (i >>> 5#6) = (j >>> 5#6) →
+      ((BitVec.ofNat 64 mask >>> i.zeroExtend 64) &&& 1#64) = 1#64 →
+      ((BitVec.ofNat 64 mask >>> j.zeroExtend 64) &&& 1#64) = 1#64 →
+      let aI := (bvAddr (i.zeroExtend 32) >>> 2#32) + wi.zeroExtend 32
+      let aJ := (bvAddr (j.zeroExtend 32) >>> 2#32) + wj.zeroExtend 32
+      aI = aJ ∨ (aI &&& 63#32) ≠ (aJ &&& 63#32)) :
+    MaskedAmdLdsConflictFree .cdna4 kind .b64 mask (fun l => (bvAddr (BitVec.ofNat 32 l.val)).toNat) := by
+  intro ph
+  cases kind with
+  | atomic => exact absurd rfl hk
+  | load | store =>
+    simp only [MaskedAmdPhaseConflictFree, AmdLdsWidth.baselineCycles, ↓reduceIte]
+    intro k1 k2 j1 j2 ha1 ha2 hbank
+    let l1 := AmdLdsWidth.b64.phaseLane .cdna4 ph k1
+    let l2 := AmdLdsWidth.b64.phaseLane .cdna4 ph k2
+    let i1 : BitVec 6 := BitVec.ofNat 6 l1.val
+    let i2 : BitVec 6 := BitVec.ofNat 6 l2.val
+    let w1 : BitVec 1 := BitVec.ofNat 1 j1.val
+    let w2 : BitVec 1 := BitVec.ofNat 1 j2.val
+    have hi1_32 : i1.zeroExtend 32 = BitVec.ofNat 32 l1.val := bv_zeroExtend_ofNat 6 32 l1.val l1.isLt (by omega)
+    have hi2_32 : i2.zeroExtend 32 = BitVec.ofNat 32 l2.val := bv_zeroExtend_ofNat 6 32 l2.val l2.isLt (by omega)
+    have hi1_64 : i1.zeroExtend 64 = BitVec.ofNat 64 l1.val := bv_zeroExtend_ofNat 6 64 l1.val l1.isLt (by omega)
+    have hi2_64 : i2.zeroExtend 64 = BitVec.ofNat 64 l2.val := bv_zeroExtend_ofNat 6 64 l2.val l2.isLt (by omega)
+    have hw1 : w1.zeroExtend 32 = BitVec.ofNat 32 j1.val := bv_zeroExtend_ofNat 1 32 j1.val j1.isLt (by omega)
+    have hw2 : w2.zeroExtend 32 = BitVec.ofNat 32 j2.val := bv_zeroExtend_ofNat 1 32 j2.val j2.isLt (by omega)
+    have hph : (i1 >>> 5#6) = (i2 >>> 5#6) :=
+      bv_phase_eq 6 5 ph.val k1.val k2.val (by omega) k1.isLt k2.isLt l1.isLt l2.isLt
+    have hm1 : ((BitVec.ofNat 64 mask >>> i1.zeroExtend 64) &&& 1#64) = 1#64 := by
+      rw [hi1_64]; exact bv64_mask_bit_of_testBit mask l1.val l1.isLt ha1
+    have hm2 : ((BitVec.ofNat 64 mask >>> i2.zeroExtend 64) &&& 1#64) = 1#64 := by
+      rw [hi2_64]; exact bv64_mask_bit_of_testBit mask l2.val l2.isLt ha2
+    have hres := hbv i1 i2 w1 w2 hph hm1 hm2
+    rw [hi1_32, hi2_32, hw1, hw2] at hres
+    have hj1lt : j1.val < 4 := by have := j1.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
+    have hj2lt : j2.val < 4 := by have := j2.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
+    rcases hres with heq | hne
+    · have := congrArg BitVec.toNat heq
+      rw [bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt] at this
+      exact this
+    · exfalso
+      apply hne
+      apply BitVec.eq_of_toNat_eq
+      rw [bv32_and_63_toNat, bv32_and_63_toNat, bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt]
+      simpa [amdBankOfW, amdWordAddr, AmdLdsWidth.effectiveBanks] using hbank
 
 end TileCert.Hardware

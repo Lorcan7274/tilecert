@@ -355,7 +355,7 @@ def test_layer1_custom_grid_file_verified_and_counterexample(tmp_path: Path):
 
 
 def test_layer2_ptx_periodicity_guard_2param_and_sarif_fix(tmp_path: Path):
-    # 1. Non-periodic op (shr.u32) on param -> periodicity_proved must be False and NO ∀ theorem emitted
+    # 1. Truly non-periodic op (div.u32 by non-pow2 3) on param -> periodicity_proved must be False and NO ∀ theorem emitted
     nonper_ptx = """.version 8.7
 .target sm_90a
 .address_size 64
@@ -364,7 +364,7 @@ def test_layer2_ptx_periodicity_guard_2param_and_sarif_fix(tmp_path: Path):
     .reg .b32 %r<8>;
     mov.u32 %r1, %tid.x;
     ld.param.u32 %r2, [p_n];
-    shr.u32 %r3, %r2, 4;
+    div.u32 %r3, %r2, 3;
     mul.lo.u32 %r4, %r1, %r3;
     shl.b32 %r5, %r4, 2;
     ld.shared.u32 %r6, [%r5];
@@ -379,6 +379,7 @@ def test_layer2_ptx_periodicity_guard_2param_and_sarif_fix(tmp_path: Path):
     ps_np = json.loads(r_np.stdout)["kernels"][0]["parametric_sites"]
     assert len(ps_np) == 1
     assert ps_np[0]["periodicity_proved"] is False
+    assert ps_np[0]["proof_method"] == "bounded_sample"
     assert "bounded sample" in ps_np[0]["precondition"]
     assert "nvidia_col_stride" not in c_np.read_text()
 
@@ -798,3 +799,143 @@ amd_stale_reg:
     # First ds_read is parametric (`v0 * kernarg_0x10`); second ds_read uses data loaded into v2 and MUST NOT inherit stale vSym!
     assert len(ps_amd) == 1
     assert ps_amd[0]["kind"] == "load"
+
+
+def test_periodicity_gap_closed_uniform_shift_bv_decide_and_strict(tmp_path: Path):
+    """Verify all three closures of the bounded-sample periodicity gap:
+    1) Warp-uniform abstraction proves non-periodic uniform base offsets (min/div/shr) universally.
+    2) Exact wider power-of-2 bit-window periodicity proves constant shr/bfe/pow2-div/rem exactly.
+    3) Exact BitVec 32 `bv_decide` certificates typecheck in Lean 4 over all 2^32 values, and
+       `--strict` passes proved parametric sites while failing unproved bounded-sample sites."""
+    # 1. Warp-uniform non-periodic base offset: (min(p, 16) << 2) + (tid.x << 2)
+    unif_ptx = tmp_path / "uniform_min.ptx"
+    unif_cert = tmp_path / "uniform_min_cert.lean"
+    unif_ptx.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry unif_min_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    min.u32 %r3, %r2, 16;
+    shl.b32 %r4, %r3, 2;
+    shl.b32 %r5, %r1, 2;
+    add.u32 %r6, %r4, %r5;
+    ld.shared.u32 %r7, [%r6];
+    ret;
+}
+""")
+    r_u = _run_lean(["audit-ptx", str(unif_ptx), "--arch", "sm_90a", "--strict", "--json", "--emit-cert", str(unif_cert)])
+    assert r_u.returncode == 0, r_u.stderr + r_u.stdout
+    du = json.loads(r_u.stdout)["kernels"][0]
+    assert du["errors"] == []
+    assert len(du["parametric_sites"]) == 1
+    ps_u = du["parametric_sites"][0]
+    assert ps_u["verdict"] == "ALWAYS_BCF"
+    assert ps_u["periodicity_proved"] is True
+    assert ps_u["proof_method"] == "uniform_abstracted"
+    cert_txt = unif_cert.read_text()
+    assert "import Std.Tactic.BVDecide" in cert_txt
+    assert "maskedBankConflictFree_of_bv32_w1" in cert_txt
+    assert "bv_decide" in cert_txt
+    _check_lean_cert(unif_cert)
+
+    # 2. Exact wider power-of-2 bit-window periodicity: ((p >> 4) * tid.x) << 2 (period 512)
+    shr_ptx = tmp_path / "shr_exact.ptx"
+    shr_ptx.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry shr_exact_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    shr.u32 %r3, %r2, 4;
+    mul.lo.u32 %r4, %r1, %r3;
+    shl.b32 %r5, %r4, 2;
+    ld.shared.u32 %r6, [%r5];
+    ret;
+}
+""")
+    r_s = _run_lean(["audit-ptx", str(shr_ptx), "--arch", "sm_90a", "--json"])
+    assert r_s.returncode == 0, r_s.stderr + r_s.stdout
+    ps_s = json.loads(r_s.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps_s["periodicity_proved"] is True
+    assert ps_s["proof_method"] == "periodic_exact"
+    assert ps_s["verdict"] == "CONDITIONAL_BCF"
+    assert ps_s["modulus"] == 512
+
+    # 2b. Shifted XOR swizzle `((p >> 4) ^ tid.x) << 2`: ALWAYS_BCF with exact period 512 -> passes --strict!
+    shr_bcf_ptx = tmp_path / "shr_xor_bcf.ptx"
+    shr_bcf_ptx.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry shr_xor_bcf_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    shr.u32 %r3, %r2, 4;
+    xor.b32 %r4, %r1, %r3;
+    shl.b32 %r5, %r4, 2;
+    ld.shared.u32 %r6, [%r5];
+    ret;
+}
+""")
+    r_sb = _run_lean(["audit-ptx", str(shr_bcf_ptx), "--arch", "sm_90a", "--strict", "--json"])
+    assert r_sb.returncode == 0, r_sb.stderr + r_sb.stdout
+    ps_sb = json.loads(r_sb.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps_sb["periodicity_proved"] is True
+    assert ps_sb["proof_method"] == "periodic_exact"
+    assert ps_sb["verdict"] == "ALWAYS_BCF"
+    assert ps_sb["modulus"] == 512
+
+    # 3. Truly non-periodic op (`div.u32 %r2, 3`) -> bounded_sample MUST fail `--strict`!
+    div_ptx = tmp_path / "div_strict.ptx"
+    div_ptx.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry div_strict_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    div.u32 %r3, %r2, 3;
+    mul.lo.u32 %r4, %r1, %r3;
+    shl.b32 %r5, %r4, 2;
+    ld.shared.u32 %r6, [%r5];
+    ret;
+}
+""")
+    r_strict = _run_lean(["audit-ptx", str(div_ptx), "--arch", "sm_90a", "--strict", "--json"])
+    assert r_strict.returncode == 1
+    kd = json.loads(r_strict.stdout)["kernels"][0]
+    assert any("bounded sampling" in e for e in kd["errors"]), kd["errors"]
+
+    # 4. AMDGPU CDNA4 warp-uniform non-periodic offset + `bv_decide` certificate check
+    amd_unif = tmp_path / "amd_unif_min.s"
+    amd_cert = tmp_path / "amd_unif_min_cert.lean"
+    amd_unif.write_text("""\t.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+\t.globl\tamd_unif_min
+\t.type\tamd_unif_min,@function
+amd_unif_min:
+\ts_load_dword s4, s[0:1], 0x10
+\ts_waitcnt lgkmcnt(0)
+\tv_min_u32 v3, 16, s4
+\tv_lshlrev_b32_e32 v3, 2, v3
+\tv_lshl_add_u32 v4, v0, 2, v3
+\tds_read_b32 v5, v4
+\ts_endpgm
+""")
+    r_au = _run_lean(["audit-amdgpu", str(amd_unif), "--arch", "gfx950", "--strict", "--json", "--emit-cert", str(amd_cert)])
+    assert r_au.returncode == 0, r_au.stderr + r_au.stdout
+    dau = json.loads(r_au.stdout)["kernels"][0]
+    assert dau["errors"] == []
+    assert len(dau["parametric_sites"]) == 1
+    assert dau["parametric_sites"][0]["periodicity_proved"] is True
+    assert dau["parametric_sites"][0]["proof_method"] == "uniform_abstracted"
+    amd_cert_txt = amd_cert.read_text()
+    assert "maskedAmdLdsConflictFree_of_bv32_cdna4_w1" in amd_cert_txt
+    assert "bv_decide" in amd_cert_txt
+    _check_lean_cert(amd_cert)

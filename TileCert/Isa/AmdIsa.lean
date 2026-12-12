@@ -1360,6 +1360,8 @@ structure AmdParamSiteResult where
   affineColBase?    : Option (Nat × Nat) := none
   periodicityProved : Bool := true
   param2Name        : Option String := none
+  proofMethod       : String := "periodic_exact"
+  bvCertExpr?       : Option String := none
   deriving Repr
 
 structure AmdKernelResult where
@@ -1477,8 +1479,236 @@ private def AmdSymExpr.paramPeriodicity : AmdSymExpr → Bool × Bool
           | .bfi | .bfe | .alignbit | .perm | .med3U | .med3S => false
         (true, p)
 
+private def amdTrailingZeros32 (c : Nat) : Nat := Id.run do
+  if c == 0 then return 32
+  let mut x := c
+  for k in [0:32] do
+    if (x &&& 1) == 1 then return k
+    x := x >>> 1
+  return 32
+
+private def amdBitWidth32 (m : Nat) : Nat := Id.run do
+  let mut x := m &&& 0xFFFFFFFF
+  for k in [0:32] do
+    if x == 0 then return k
+    x := x >>> 1
+  return 32
+
+private def AmdSymExpr.constValOpt : AmdSymExpr → Option Nat
+  | .const v => some v
+  | .concrete arr =>
+      if arr.size > 0 && isUniform64 arr then some arr[0]!.toNat else none
+  | _ => none
+
+/-- Exact bottom-up bit-window periodicity for AMDGPU symbolic expressions. -/
+private def AmdSymExpr.reqParamBits : AmdSymExpr → Nat → Option Nat
+  | .const _, _ | .lane _, _ | .concrete _, _ => some 0
+  | .param _, needBits => if needBits == 0 then some 0 else some needBits
+  | .bin op a b, needBits =>
+      if needBits == 0 then some 0
+      else
+        let comb (ra rb : Option Nat) : Option Nat :=
+          match ra, rb with
+          | some x, some y => some (max x y)
+          | _, _ => none
+        match op with
+        | .add | .sub | .subrev | .bor | .bxor => comb (a.reqParamBits needBits) (b.reqParamBits needBits)
+        | .band =>
+            match a.constValOpt, b.constValOpt with
+            | _, some m => a.reqParamBits (min needBits (amdBitWidth32 m))
+            | some m, _ => b.reqParamBits (min needBits (amdBitWidth32 m))
+            | _, _ => comb (a.reqParamBits needBits) (b.reqParamBits needBits)
+        | .mul =>
+            match a.constValOpt, b.constValOpt with
+            | _, some c =>
+                let tz := amdTrailingZeros32 c
+                if tz ≥ needBits then some 0 else a.reqParamBits (needBits - tz)
+            | some c, _ =>
+                let tz := amdTrailingZeros32 c
+                if tz ≥ needBits then some 0 else b.reqParamBits (needBits - tz)
+            | _, _ => comb (a.reqParamBits needBits) (b.reqParamBits needBits)
+        | .lshl =>
+            match b.constValOpt with
+            | some s =>
+                let sh := s &&& 31
+                if sh ≥ needBits then some 0 else a.reqParamBits (needBits - sh)
+            | none => if !b.usesParam then a.reqParamBits needBits else none
+        | .lshlrev =>
+            match a.constValOpt with
+            | some s =>
+                let sh := s &&& 31
+                if sh ≥ needBits then some 0 else b.reqParamBits (needBits - sh)
+            | none => if !a.usesParam then b.reqParamBits needBits else none
+        | .lshr =>
+            match b.constValOpt with
+            | some s =>
+                let sh := s &&& 31
+                if needBits + sh ≤ 32 then a.reqParamBits (needBits + sh) else none
+            | none => if !a.usesParam && !b.usesParam then some 0 else none
+        | .lshrrev =>
+            match a.constValOpt with
+            | some s =>
+                let sh := s &&& 31
+                if needBits + sh ≤ 32 then b.reqParamBits (needBits + sh) else none
+            | none => if !a.usesParam && !b.usesParam then some 0 else none
+        | .bnot => a.reqParamBits needBits
+        | .ashr | .ashrrev | .minU | .minS | .maxU | .maxS | .mulHiU | .mulHiS
+        | .bcnt | .bfrev | .clz | .ctz | .absS =>
+            if !a.usesParam && !b.usesParam then some 0 else none
+  | .tri op a b c, needBits =>
+      if needBits == 0 then some 0
+      else
+        let comb3 (ra rb rc : Option Nat) : Option Nat :=
+          match ra, rb, rc with
+          | some x, some y, some z => some (max x (max y z))
+          | _, _, _ => none
+        match op with
+        | .lshlAdd | .lshlOr =>
+            let ra := match b.constValOpt with
+              | some s =>
+                  let sh := s &&& 31
+                  if sh ≥ needBits then some 0 else a.reqParamBits (needBits - sh)
+              | none => if !b.usesParam then a.reqParamBits needBits else none
+            match ra, c.reqParamBits needBits with
+            | some x, some z => some (max x z)
+            | _, _ => none
+        | .addLshl =>
+            match c.constValOpt with
+            | some s =>
+                let sh := s &&& 31
+                if sh ≥ needBits then some 0
+                else match a.reqParamBits (needBits - sh), b.reqParamBits (needBits - sh) with
+                  | some x, some y => some (max x y)
+                  | _, _ => none
+            | none =>
+                if !c.usesParam then
+                  match a.reqParamBits needBits, b.reqParamBits needBits with
+                  | some x, some y => some (max x y)
+                  | _, _ => none
+                else none
+        | .andOr | .or3 | .add3 | .mad | .addc =>
+            comb3 (a.reqParamBits needBits) (b.reqParamBits needBits) (c.reqParamBits needBits)
+        | .bfe =>
+            match b.constValOpt, c.constValOpt with
+            | some p, some l =>
+                let sh := p &&& 31
+                let effL := min needBits (min 32 (l &&& 31))
+                if effL == 0 then some 0
+                else if effL + sh ≤ 32 then a.reqParamBits (effL + sh)
+                else none
+            | _, _ => if !a.usesParam && !b.usesParam && !c.usesParam then some 0 else none
+        | .bfi | .alignbit | .perm | .med3U | .med3S =>
+            if !a.usesParam && !b.usesParam && !c.usesParam then some 0 else none
+
+private def AmdSymExpr.isLaneFree : AmdSymExpr → Bool
+  | .const _ | .param _ => true
+  | .lane _ => false
+  | .concrete arr => arr.size > 0 && isUniform64 arr
+  | .bin _ a b => a.isLaneFree && b.isLaneFree
+  | .tri _ a b c => a.isLaneFree && b.isLaneFree && c.isLaneFree
+
+private def AmdSymExpr.abstractUniformNonPeriodic (needBits : Nat) (e : AmdSymExpr) :
+    AmdSymExpr × Array AmdSymExpr :=
+  let rec go (cur : AmdSymExpr) (seen : Array AmdSymExpr) : AmdSymExpr × Array AmdSymExpr :=
+    if !cur.usesParam then (cur, seen)
+    else if (cur.reqParamBits needBits).isSome then (cur, seen)
+    else
+      let abstractThis : AmdSymExpr × Array AmdSymExpr :=
+        match seen.findIdx? (fun s => s == cur) with
+        | some idx => (.param s!"__u{idx}", seen)
+        | none => (.param s!"__u{seen.size}", seen.push cur)
+      match cur with
+      | .bin op a b =>
+          let isWrap := match op with
+            | .add | .sub | .subrev | .mul | .band | .bor | .bxor | .bnot => true
+            | .lshl => !b.usesParam
+            | .lshlrev => !a.usesParam
+            | _ => false
+          if isWrap then
+            let (a', s1) := go a seen
+            let (b', s2) := go b s1
+            (.bin op a' b', s2)
+          else if cur.isLaneFree then abstractThis
+          else (cur, seen)
+      | .tri op a b c =>
+          let isWrap := match op with
+            | .lshlAdd | .lshlOr => !b.usesParam
+            | .addLshl => !c.usesParam
+            | .andOr | .or3 | .add3 | .mad | .addc => true
+            | _ => false
+          if isWrap then
+            let (a', s1) := go a seen
+            let (b', s2) := go b s1
+            let (c', s3) := go c s2
+            (.tri op a' b' c', s3)
+          else if cur.isLaneFree then abstractThis
+          else (cur, seen)
+      | _ =>
+          if cur.isLaneFree then abstractThis
+          else (cur, seen)
+  go e #[]
+
+private def AmdSymExpr.toBv32Lean? (pMap : List (String × String)) : AmdSymExpr → Option String
+  | .const v => some s!"({v % 0x100000000}#32)"
+  | .lane off => if off == 0 then some "l" else some s!"(l + {off % 0x100000000}#32)"
+  | .concrete arr =>
+      if arr.size == 64 then
+        if isUniform64 arr then some s!"({arr[0]!.toNat}#32)"
+        else
+          let b0 := arr[0]!
+          let d := arr[1]! - b0
+          let isAff := Id.run do
+            for i in [0:64] do
+              if arr[i]! != b0 + UInt32.ofNat i * d then return false
+            return true
+          if isAff then
+            if b0 == 0 && d == 1 then some "l"
+            else if b0 == 0 then some s!"(l * {d.toNat}#32)"
+            else if d == 1 then some s!"(l + {b0.toNat}#32)"
+            else some s!"({b0.toNat}#32 + l * {d.toNat}#32)"
+          else none
+      else none
+  | .param nm => pMap.lookup nm
+  | .bin op a b => do
+      let sa ← a.toBv32Lean? pMap
+      let sb ← b.toBv32Lean? pMap
+      match op with
+      | .add => some s!"({sa} + {sb})"
+      | .sub => some s!"({sa} - {sb})"
+      | .subrev => some s!"({sb} - {sa})"
+      | .mul => some s!"({sa} * {sb})"
+      | .band => some s!"({sa} &&& {sb})"
+      | .bor => some s!"({sa} ||| {sb})"
+      | .bxor => some s!"({sa} ^^^ {sb})"
+      | .lshl => some s!"({sa} <<< ({sb} &&& 31#32))"
+      | .lshlrev => some s!"({sb} <<< ({sa} &&& 31#32))"
+      | .lshr => some s!"({sa} >>> ({sb} &&& 31#32))"
+      | .lshrrev => some s!"({sb} >>> ({sa} &&& 31#32))"
+      | .bnot => some s!"(~~~{sa})"
+      | .minU => some s!"(if {sa} < {sb} then {sa} else {sb})"
+      | .maxU => some s!"(if {sa} < {sb} then {sb} else {sa})"
+      | .minS => some s!"(if BitVec.slt {sa} {sb} then {sa} else {sb})"
+      | .maxS => some s!"(if BitVec.slt {sa} {sb} then {sb} else {sa})"
+      | .mulHiU => some s!"(((BitVec.zeroExtend 64 {sa} * BitVec.zeroExtend 64 {sb}) >>> 32#64).truncate 32)"
+      | _ => none
+  | .tri op a b c => do
+      let sa ← a.toBv32Lean? pMap
+      let sb ← b.toBv32Lean? pMap
+      let sc ← c.toBv32Lean? pMap
+      match op with
+      | .lshlAdd => some s!"(({sa} <<< ({sb} &&& 31#32)) + {sc})"
+      | .lshlOr => some s!"(({sa} <<< ({sb} &&& 31#32)) ||| {sc})"
+      | .addLshl => some s!"(({sa} + {sb}) <<< ({sc} &&& 31#32))"
+      | .andOr => some s!"(({sa} &&& {sb}) ||| {sc})"
+      | .or3 => some s!"({sa} ||| {sb} ||| {sc})"
+      | .add3 => some s!"({sa} + {sb} + {sc})"
+      | .mad => some s!"(({sa} * {sb}) + {sc})"
+      | _ => none
+
 private def AmdSymExpr.isPeriodicMod256 (e : AmdSymExpr) : Bool :=
-  e.paramPeriodicity.2
+  match e.reqParamBits 8 with
+  | some b => b ≤ 8
+  | none => false
 
 private def amdPow2Factor256 (c : Nat) : Nat :=
   if c == 0 then 256
@@ -1554,6 +1784,12 @@ private def AmdSymExpr.additiveUniformInfo (pv : String) : AmdSymExpr → Bool �
         if !u || !l then true
         else match op with
           | .add | .sub | .subrev => okA && okB
+          | .mul =>
+              if !ub && !lb then okA
+              else if !ua && !la then okB
+              else false
+          | .lshl => if !ub && !lb then okA else false
+          | .lshlrev => if !ua && !la then okB else false
           | _ => false
       (u, l, ok)
   | .tri op a b c =>
@@ -1566,7 +1802,9 @@ private def AmdSymExpr.additiveUniformInfo (pv : String) : AmdSymExpr → Bool �
         if !u || !l then true
         else match op with
           | .add3 => okA && okB && okC
-          | .lshlAdd => (!ub) && ((!(ua && la)) || (!ua)) && okC && (if ua then !la else true)
+          | .lshlAdd => (!ub && !lb) && okA && okC
+          | .addLshl => (!uc && !lc) && okA && okB
+          | .mad => okC && (if !ub && !lb then okA else if !ua && !la then okB else false)
           | _ => false
       (u, l, ok)
 
@@ -3253,109 +3491,242 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
                 let o0 := offs.headD 0
                 let alignReq := max 1 w.bytesPerAccess
                 let modCyc := arch.bankCycleBytes
-                let isPer := symE.isPeriodicMod256
+                let needB := if modCyc ≤ 128 then 7 else 8
                 match symE.paramVars? with
                 | some [pname] =>
-                    let evalLaneAt (pVal : Nat) (l : Fin 64) : Nat :=
-                      ((symE.evalWithParam pVal l.val).toNat + o0) % 0x100000000
-                    let allAlignedAt (pVal : Nat) : Bool := Id.run do
-                      for li in [0:64] do
-                        if execMask.testBit li then
-                          if (((symE.evalWithParam pVal li).toNat + o0) % alignReq) != 0 then return false
-                      return true
-                    let paramStep :=
-                      (([1, 2, 4, 8, 16] : List Nat).find? (fun s => allAlignedAt (modCyc + s))).getD (max 4 alignReq)
-                    let effPeriod : Nat :=
-                      if !isPer then modCyc
-                      else
-                        let mulG := min modCyc (symE.paramMulPow2 pname)
-                        let baseP := max paramStep (modCyc / max 1 mulG)
-                        if symE.isAdditiveUniformInParam pname then
-                          if mulG ≥ 4 then paramStep else min baseP (max paramStep 4)
-                        else baseP
-                    let analysis := analyzeAmdSymbolicParam pname arch kind w execMask evalLaneAt paramStep effPeriod
-                    let preStr :=
-                      if isPer then analysis.precondition
-                      else analysis.precondition ++ " (bounded sample — non-periodic op on param)"
-                    let affCol? : Option (Nat × Nat) :=
-                      if isPer then
-                        let base0 := evalLaneAt modCyc ⟨0, by decide⟩
-                        let v0 := evalLaneAt modCyc ⟨1, by decide⟩
-                        let v1 := evalLaneAt (modCyc + 1) ⟨1, by decide⟩
-                        if v1 > v0 then
-                          let sc := v1 - v0
-                          let ok := Id.run do
-                            for pvTest in ([modCyc, modCyc + 1, modCyc + 4, modCyc + 8] : List Nat) do
-                              for li in [0:64] do
-                                if ((symE.evalWithParam pvTest li).toNat + o0) % 0x100000000 != (base0 + li * (pvTest * sc)) % 0x100000000 then
-                                  return false
-                            return true
-                          if ok then some (base0, sc) else none
-                        else none
-                      else none
-                    let goodSample? : Option (Nat × Array Nat) :=
-                      match analysis.goodResidues.head? with
-                      | some r0 =>
-                          let p0 := r0 + analysis.modulus
-                          some (p0, (Array.range 64).map fun li =>
-                            ((symE.evalWithParam p0 li).toNat + o0) % 0x100000000)
+                    let bvExpr? :=
+                      match symE.toBv32Lean? [(pname, "p")] with
+                      | some se => some (if o0 == 0 then se else s!"({se} + {o0 % 0x100000000}#32)")
                       | none => none
-                    parametricSites := parametricSites.push {
-                      pc := pc, opcode := opcode, width := w, isStore := (kind == .store), offset := o0,
-                      activeMask := execMask, activeLanes := popcount64 execMask, inLoop := inLp,
-                      paramName := analysis.paramName, modulus := analysis.modulus,
-                      alignStep := analysis.alignStep, verdict := analysis.verdict,
-                      precondition := preStr, goodResidues := analysis.goodResidues,
-                      badResidues := analysis.badResidues, worstWay := analysis.worstWay,
-                      worstWitness := analysis.worstWitness, sourceFile := curSourceFile,
-                      sourceLine := curSourceLine, kind := kind, sampleGoodAddrs? := goodSample?,
-                      affineColBase? := affCol?, periodicityProved := isPer, param2Name := none
-                    }
+                    let reqBits? := symE.reqParamBits needB
+                    let exactPeriod? : Option Nat :=
+                      match reqBits? with
+                      | some b => if b ≤ 10 then some (max modCyc (1 <<< b)) else none
+                      | none => none
+                    let uniformAbs? : Option (SymbolicParamAnalysis × String) :=
+                      if exactPeriod?.isSome then none
+                      else
+                        let (absE, absSubs) := symE.abstractUniformNonPeriodic needB
+                        if absSubs.isEmpty then none
+                        else
+                          match absE.reqParamBits needB, absE.paramVars? with
+                          | some bAbs, some [uVar] =>
+                              if bAbs ≤ 10 then
+                                let uPer := max modCyc (1 <<< bAbs)
+                                let uAl (v : Nat) : Bool := Id.run do
+                                  for li in [0:64] do
+                                    if execMask.testBit li then
+                                      if (((absE.evalWithParam v li).toNat + o0) % alignReq) != 0 then return false
+                                  return true
+                                let uStep := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => uAl (uPer + s))).getD (max 4 alignReq)
+                                let mulG := min uPer (absE.paramMulPow2 uVar)
+                                let baseP := max uStep (uPer / max 1 mulG)
+                                let effP :=
+                                  if absE.isAdditiveUniformInParam uVar then
+                                    if mulG ≥ 4 then uStep else min baseP (max uStep 4)
+                                  else baseP
+                                if effP / max 1 uStep ≤ 1024 then
+                                  let a := analyzeAmdSymbolicParam pname arch kind w execMask
+                                    (fun uVal l => ((absE.evalWithParam uVal l.val).toNat + o0) % 0x100000000) uStep effP
+                                  if a.verdict == .alwaysBcf || a.verdict == .alwaysConflict then
+                                    some (a, a.precondition ++ " (proved via warp-uniform abstraction)")
+                                  else none
+                                else none
+                              else none
+                          | _, _ => none
+                    match uniformAbs? with
+                    | some (analysis, preStr) =>
+                        parametricSites := parametricSites.push {
+                          pc := pc, opcode := opcode, width := w, isStore := (kind == .store), offset := o0,
+                          activeMask := execMask, activeLanes := popcount64 execMask, inLoop := inLp,
+                          paramName := analysis.paramName, modulus := analysis.modulus,
+                          alignStep := analysis.alignStep, verdict := analysis.verdict,
+                          precondition := preStr, goodResidues := analysis.goodResidues,
+                          badResidues := analysis.badResidues, worstWay := analysis.worstWay,
+                          worstWitness := analysis.worstWitness, sourceFile := curSourceFile,
+                          sourceLine := curSourceLine, kind := kind, sampleGoodAddrs? := none,
+                          affineColBase? := none, periodicityProved := true, param2Name := none,
+                          proofMethod := "uniform_abstracted", bvCertExpr? := bvExpr?
+                        }
+                    | none =>
+                        let basePeriod := exactPeriod?.getD modCyc
+                        let evalLaneAt (pVal : Nat) (l : Fin 64) : Nat :=
+                          ((symE.evalWithParam pVal l.val).toNat + o0) % 0x100000000
+                        let allAlignedAt (pVal : Nat) : Bool := Id.run do
+                          for li in [0:64] do
+                            if execMask.testBit li then
+                              if (((symE.evalWithParam pVal li).toNat + o0) % alignReq) != 0 then return false
+                          return true
+                        let paramStep :=
+                          (([1, 2, 4, 8, 16] : List Nat).find? (fun s => allAlignedAt (basePeriod + s))).getD (max 4 alignReq)
+                        let effPeriod : Nat :=
+                          match exactPeriod? with
+                          | none => modCyc
+                          | some bp =>
+                              if bp > modCyc then max paramStep bp
+                              else
+                                let mulG := min modCyc (symE.paramMulPow2 pname)
+                                let p0 := max paramStep (modCyc / max 1 mulG)
+                                if symE.isAdditiveUniformInParam pname then
+                                  if mulG ≥ 4 then paramStep else min p0 (max paramStep 4)
+                                else p0
+                        let neededSamples := max 1 (effPeriod / max 1 paramStep)
+                        let isPer := exactPeriod?.isSome && neededSamples ≤ 1024
+                        let analysis := analyzeAmdSymbolicParam pname arch kind w execMask evalLaneAt paramStep effPeriod
+                        let proofMeth := if isPer then "periodic_exact" else "bounded_sample"
+                        let preStr :=
+                          if isPer then analysis.precondition
+                          else analysis.precondition ++ " (bounded sample — non-periodic op on param)"
+                        let affCol? : Option (Nat × Nat) :=
+                          if isPer && effPeriod ≤ modCyc then
+                            let base0 := evalLaneAt modCyc ⟨0, by decide⟩
+                            let v0 := evalLaneAt modCyc ⟨1, by decide⟩
+                            let v1 := evalLaneAt (modCyc + 1) ⟨1, by decide⟩
+                            if v1 > v0 then
+                              let sc := v1 - v0
+                              let ok := Id.run do
+                                for pvTest in ([modCyc, modCyc + 1, modCyc + 4, modCyc + 8] : List Nat) do
+                                  for li in [0:64] do
+                                    if ((symE.evalWithParam pvTest li).toNat + o0) % 0x100000000 != (base0 + li * (pvTest * sc)) % 0x100000000 then
+                                      return false
+                                return true
+                              if ok then some (base0, sc) else none
+                            else none
+                          else none
+                        let goodSample? : Option (Nat × Array Nat) :=
+                          match analysis.goodResidues.head? with
+                          | some r0 =>
+                              let p0 := r0 + analysis.modulus
+                              some (p0, (Array.range 64).map fun li =>
+                                ((symE.evalWithParam p0 li).toNat + o0) % 0x100000000)
+                          | none => none
+                        parametricSites := parametricSites.push {
+                          pc := pc, opcode := opcode, width := w, isStore := (kind == .store), offset := o0,
+                          activeMask := execMask, activeLanes := popcount64 execMask, inLoop := inLp,
+                          paramName := analysis.paramName, modulus := analysis.modulus,
+                          alignStep := analysis.alignStep, verdict := analysis.verdict,
+                          precondition := preStr, goodResidues := analysis.goodResidues,
+                          badResidues := analysis.badResidues, worstWay := analysis.worstWay,
+                          worstWitness := analysis.worstWitness, sourceFile := curSourceFile,
+                          sourceLine := curSourceLine, kind := kind, sampleGoodAddrs? := goodSample?,
+                          affineColBase? := affCol?, periodicityProved := isPer, param2Name := none,
+                          proofMethod := proofMeth, bvCertExpr? := bvExpr?
+                        }
                 | some [p1, p2] =>
-                    let eval2 (v1 v2 : Nat) (l : Fin 64) : Nat :=
-                      ((symE.evalWithParam2 p1 p2 v1 v2 l.val).toNat + o0) % 0x100000000
-                    let al1 (v : Nat) : Bool := Id.run do
-                      for li in [0:64] do
-                        if execMask.testBit li then
-                          if (((symE.evalWithParam2 p1 p2 v modCyc li).toNat + o0) % alignReq) != 0 then return false
-                      return true
-                    let al2 (v : Nat) : Bool := Id.run do
-                      for li in [0:64] do
-                        if execMask.testBit li then
-                          if (((symE.evalWithParam2 p1 p2 modCyc v li).toNat + o0) % alignReq) != 0 then return false
-                      return true
-                    let step1 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => al1 (modCyc + s))).getD (max 4 alignReq)
-                    let step2 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => al2 (modCyc + s))).getD (max 4 alignReq)
-                    let effP1 : Nat :=
-                      if !isPer then modCyc
+                    let bvExpr2? :=
+                      match symE.toBv32Lean? [(p1, "p1"), (p2, "p2")] with
+                      | some se => some (if o0 == 0 then se else s!"({se} + {o0 % 0x100000000}#32)")
+                      | none => none
+                    let reqBits? := symE.reqParamBits needB
+                    let exactPeriod? : Option Nat :=
+                      match reqBits? with
+                      | some b => if b ≤ 8 then some (max modCyc (1 <<< b)) else none
+                      | none => none
+                    let uniformAbs2? : Option (ParamVerdict × Nat × Nat × Nat × Option Nat × String) :=
+                      if exactPeriod?.isSome then none
                       else
-                        let g1 := min modCyc (symE.paramMulPow2 p1)
-                        let bp := max step1 (modCyc / max 1 g1)
-                        if symE.isAdditiveUniformInParam p1 then (if g1 ≥ 4 then step1 else min bp (max step1 4))
-                        else bp
-                    let effP2 : Nat :=
-                      if !isPer then modCyc
-                      else
-                        let g2 := min modCyc (symE.paramMulPow2 p2)
-                        let bp := max step2 (modCyc / max 1 g2)
-                        if symE.isAdditiveUniformInParam p2 then (if g2 ≥ 4 then step2 else min bp (max step2 4))
-                        else bp
-                    let maxAx := if isPer then 16 else 4
-                    let a2 := analyzeAmdSymbolicParam2 p1 p2 arch kind w execMask eval2 step1 step2 effP1 effP2 maxAx
-                    let preStr :=
-                      if isPer then a2.precondition
-                      else a2.precondition ++ " (bounded sample — non-periodic op on param)"
-                    parametricSites := parametricSites.push {
-                      pc := pc, opcode := opcode, width := w, isStore := (kind == .store), offset := o0,
-                      activeMask := execMask, activeLanes := popcount64 execMask, inLoop := inLp,
-                      paramName := p1, modulus := a2.modulus,
-                      alignStep := a2.step1, verdict := a2.verdict,
-                      precondition := preStr, goodResidues := [], badResidues := [],
-                      worstWay := a2.worstWay, worstWitness := a2.worstWitness.map Prod.fst,
-                      sourceFile := curSourceFile, sourceLine := curSourceLine,
-                      kind := kind, sampleGoodAddrs? := none, affineColBase? := none,
-                      periodicityProved := isPer, param2Name := some p2
-                    }
+                        let (absE, absSubs) := symE.abstractUniformNonPeriodic needB
+                        if absSubs.isEmpty then none
+                        else
+                          match absE.reqParamBits needB, absE.paramVars? with
+                          | some bAbs, some [uVar] =>
+                              if bAbs ≤ 10 then
+                                let uPer := max modCyc (1 <<< bAbs)
+                                let uAl (v : Nat) : Bool := Id.run do
+                                  for li in [0:64] do
+                                    if execMask.testBit li then
+                                      if (((absE.evalWithParam v li).toNat + o0) % alignReq) != 0 then return false
+                                  return true
+                                let uStep := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => uAl (uPer + s))).getD (max 4 alignReq)
+                                let mulG := min uPer (absE.paramMulPow2 uVar)
+                                let baseP := max uStep (uPer / max 1 mulG)
+                                let effP :=
+                                  if absE.isAdditiveUniformInParam uVar then
+                                    if mulG ≥ 4 then uStep else min baseP (max uStep 4)
+                                  else baseP
+                                if effP / max 1 uStep ≤ 1024 then
+                                  let a := analyzeAmdSymbolicParam p1 arch kind w execMask
+                                    (fun uVal l => ((absE.evalWithParam uVal l.val).toNat + o0) % 0x100000000) uStep effP
+                                  if a.verdict == .alwaysBcf || a.verdict == .alwaysConflict then
+                                    let pre :=
+                                      if a.verdict == .alwaysBcf then
+                                        s!"∀ ({p1}, {p2}): always bank-conflict-free (proved via warp-uniform abstraction)"
+                                      else
+                                        "unsatisfiable (conflicts for every value; proved via warp-uniform abstraction)"
+                                    some (a.verdict, a.modulus, a.alignStep, a.worstWay, a.worstWitness, pre)
+                                  else none
+                                else none
+                              else none
+                          | _, _ => none
+                    match uniformAbs2? with
+                    | some (verd, modV, st1, wWay, wWit, preStr) =>
+                        parametricSites := parametricSites.push {
+                          pc := pc, opcode := opcode, width := w, isStore := (kind == .store), offset := o0,
+                          activeMask := execMask, activeLanes := popcount64 execMask, inLoop := inLp,
+                          paramName := p1, modulus := modV, alignStep := st1, verdict := verd,
+                          precondition := preStr, goodResidues := [], badResidues := [],
+                          worstWay := wWay, worstWitness := wWit, sourceFile := curSourceFile,
+                          sourceLine := curSourceLine, kind := kind, sampleGoodAddrs? := none,
+                          affineColBase? := none, periodicityProved := true, param2Name := some p2,
+                          proofMethod := "uniform_abstracted", bvCertExpr? := bvExpr2?
+                        }
+                    | none =>
+                        let basePeriod := exactPeriod?.getD modCyc
+                        let eval2 (v1 v2 : Nat) (l : Fin 64) : Nat :=
+                          ((symE.evalWithParam2 p1 p2 v1 v2 l.val).toNat + o0) % 0x100000000
+                        let al1 (v : Nat) : Bool := Id.run do
+                          for li in [0:64] do
+                            if execMask.testBit li then
+                              if (((symE.evalWithParam2 p1 p2 v basePeriod li).toNat + o0) % alignReq) != 0 then return false
+                          return true
+                        let al2 (v : Nat) : Bool := Id.run do
+                          for li in [0:64] do
+                            if execMask.testBit li then
+                              if (((symE.evalWithParam2 p1 p2 basePeriod v li).toNat + o0) % alignReq) != 0 then return false
+                          return true
+                        let step1 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => al1 (basePeriod + s))).getD (max 4 alignReq)
+                        let step2 := (([1, 2, 4, 8, 16] : List Nat).find? (fun s => al2 (basePeriod + s))).getD (max 4 alignReq)
+                        let effP1 : Nat :=
+                          match exactPeriod? with
+                          | none => modCyc
+                          | some bp =>
+                              if bp > modCyc then max step1 bp
+                              else
+                                let g1 := min modCyc (symE.paramMulPow2 p1)
+                                let p0 := max step1 (modCyc / max 1 g1)
+                                if symE.isAdditiveUniformInParam p1 then (if g1 ≥ 4 then step1 else min p0 (max step1 4))
+                                else p0
+                        let effP2 : Nat :=
+                          match exactPeriod? with
+                          | none => modCyc
+                          | some bp =>
+                              if bp > modCyc then max step2 bp
+                              else
+                                let g2 := min modCyc (symE.paramMulPow2 p2)
+                                let p0 := max step2 (modCyc / max 1 g2)
+                                if symE.isAdditiveUniformInParam p2 then (if g2 ≥ 4 then step2 else min p0 (max step2 4))
+                                else p0
+                        let n1 := max 1 (effP1 / max 1 step1)
+                        let n2 := max 1 (effP2 / max 1 step2)
+                        let isPer := exactPeriod?.isSome && n1 ≤ 32 && n2 ≤ 32 && n1 * n2 ≤ 256
+                        let maxAx := if isPer then 32 else 4
+                        let a2 := analyzeAmdSymbolicParam2 p1 p2 arch kind w execMask eval2 step1 step2 effP1 effP2 maxAx
+                        let proofMeth := if isPer then "periodic_exact" else "bounded_sample"
+                        let preStr :=
+                          if isPer then a2.precondition
+                          else a2.precondition ++ " (bounded sample — non-periodic op on param)"
+                        parametricSites := parametricSites.push {
+                          pc := pc, opcode := opcode, width := w, isStore := (kind == .store), offset := o0,
+                          activeMask := execMask, activeLanes := popcount64 execMask, inLoop := inLp,
+                          paramName := p1, modulus := a2.modulus,
+                          alignStep := a2.step1, verdict := a2.verdict,
+                          precondition := preStr, goodResidues := [], badResidues := [],
+                          worstWay := a2.worstWay, worstWitness := a2.worstWitness.map Prod.fst,
+                          sourceFile := curSourceFile, sourceLine := curSourceLine,
+                          kind := kind, sampleGoodAddrs? := none, affineColBase? := none,
+                          periodicityProved := isPer, param2Name := some p2,
+                          proofMethod := proofMeth, bvCertExpr? := bvExpr2?
+                        }
                 | _ => pure ()
             if kind == .load || kind == .atomic then
               if let some rng := dstInv? then
@@ -4144,6 +4515,7 @@ private def amdParamSiteToJson (p : AmdParamSiteResult) : String :=
     s!"\"modulus\":{p.modulus}",
     s!"\"align_step\":{p.alignStep}",
     s!"\"periodicity_proved\":{p.periodicityProved}",
+    s!"\"proof_method\":{jsonStr p.proofMethod}",
     s!"\"verdict\":{jsonStr p.verdict.toStr}",
     s!"\"precondition\":{jsonStr p.precondition}",
     s!"\"good_residues\":{jsonNatList p.goodResidues}",
@@ -4234,15 +4606,27 @@ private def extractFirstCycleAligned (reqCycle : Nat) :
     2. Per-site `MaskedAmdLdsConflictFree` / `MaskedAmdDualLdsConflictFree` theorems
        (carrying explicit hypotheses for all user `--assume` preconditions). -/
 def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : String := Id.run do
+  let hasBvCert := ks.any fun k =>
+    k.parametricSites.any fun ps =>
+      ps.affineColBase?.isNone && ps.verdict == .alwaysBcf && ps.kind != .atomic &&
+      ps.bvCertExpr?.isSome &&
+      (match k.arch, ps.width with
+        | .cdna3, .b8 | .cdna3, .b16 | .cdna3, .b32 => true
+        | .cdna4, .b8 | .cdna4, .b16 | .cdna4, .b32 | .cdna4, .b64 => true
+        | _, _ => false)
   let mut lines : Array String := #[
     "import TileCert.Hardware.AmdLdsModel",
     "import TileCert.Hardware.Parametric",
-    "import TileCert.Isa.Soundness",
+    "import TileCert.Isa.Soundness"
+  ]
+  if hasBvCert then
+    lines := lines.push "import Std.Tactic.BVDecide"
+  lines := lines ++ #[
     "",
     "/-!",
     "  Auto-generated TileCert Proof-Carrying AMDGPU Audit Certificate",
     "  Independently kernel-checkable via `lake env lean <this_file.lean>`.",
-    "  Zero `sorry`, zero `native_decide`, standard Lean axioms only.",
+    "  Zero `sorry`, zero `native_decide`.",
     "-/",
     "",
     "open TileCert.Hardware TileCert.Isa",
@@ -4406,17 +4790,50 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
                 paramEmitted := paramEmitted + 1
             | _, _ => pure ()
       | none =>
-          match ps.sampleGoodAddrs? with
-          | some (p0, addrs) =>
-              if addrs.size == 64 then
-                let arrStr := String.intercalate ", " (addrs.toList.map toString)
-                lines := lines.push s!"/-- Verified AMDGPU parametric witness `{pDoc} = {p0}` (`{preDoc}`) for `{ps.opcode}` at pc={ps.pc}. -/"
-                lines := lines.push s!"theorem {thmName}_witness :"
-                lines := lines.push s!"    MaskedAmdLdsConflictFree {archCtor} {kindCtor} {wCtor} {ps.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
-                lines := lines.push s!"  (fastMaskedAmdLdsStats_bcf_iff {archCtor} {kindCtor} {wCtor} {ps.activeMask} _).mp (by decide)"
-                lines := lines.push ""
-                paramEmitted := paramEmitted + 1
-          | none => pure ()
+          let emittedBv : Bool :=
+            if ps.verdict == .alwaysBcf && ps.kind != .atomic && ps.bvCertExpr?.isSome then
+              match k.arch, ps.width with
+              | .cdna3, .b8 | .cdna3, .b16 | .cdna3, .b32 => true
+              | .cdna4, .b8 | .cdna4, .b16 | .cdna4, .b32 | .cdna4, .b64 => true
+              | _, _ => false
+            else false
+          if emittedBv then
+            let bvExpr := ps.bvCertExpr?.getD "0#32"
+            let binders := match ps.param2Name with
+              | some _ => "(p1 p2 : BitVec 32)"
+              | none => "(p : BitVec 32)"
+            let bvFn := s!"(fun (l : BitVec 32) => {bvExpr})"
+            lines := lines.push s!"/-- Exact 32-bit `bv_decide` certificate over all `2^32` values of `{pDoc}` (`{preDoc}`, method={ps.proofMethod}) for `{ps.opcode}` at pc={ps.pc}. -/"
+            lines := lines.push s!"theorem {thmName}_bv32 {binders} :"
+            lines := lines.push s!"    MaskedAmdLdsConflictFree {archCtor} {kindCtor} {wCtor} {ps.activeMask} (fun l => ({bvFn} (BitVec.ofNat 32 l.val)).toNat) := by"
+            match k.arch, ps.width with
+            | .cdna3, .b8 | .cdna3, .b16 | .cdna3, .b32 =>
+                lines := lines.push s!"  apply maskedAmdLdsConflictFree_of_bv32_cdna3_w1 {kindCtor} (by decide) {wCtor} rfl rfl rfl rfl {ps.activeMask} {bvFn}"
+                lines := lines.push "  intro i j hph hi hj"
+                lines := lines.push "  bv_decide"
+            | .cdna4, .b8 | .cdna4, .b16 | .cdna4, .b32 =>
+                lines := lines.push s!"  apply maskedAmdLdsConflictFree_of_bv32_cdna4_w1 {kindCtor} (by decide) {wCtor} rfl rfl rfl rfl {ps.activeMask} {bvFn}"
+                lines := lines.push "  intro i j hph hi hj"
+                lines := lines.push "  bv_decide"
+            | .cdna4, .b64 =>
+                lines := lines.push s!"  apply maskedAmdLdsConflictFree_of_bv32_cdna4_b64 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                lines := lines.push "  intro i j wi wj hph hi hj"
+                lines := lines.push "  bv_decide"
+            | _, _ => pure ()
+            lines := lines.push ""
+            paramEmitted := paramEmitted + 1
+          else
+            match ps.sampleGoodAddrs? with
+            | some (p0, addrs) =>
+                if addrs.size == 64 then
+                  let arrStr := String.intercalate ", " (addrs.toList.map toString)
+                  lines := lines.push s!"/-- Verified AMDGPU parametric witness `{pDoc} = {p0}` (`{preDoc}`) for `{ps.opcode}` at pc={ps.pc}. -/"
+                  lines := lines.push s!"theorem {thmName}_witness :"
+                  lines := lines.push s!"    MaskedAmdLdsConflictFree {archCtor} {kindCtor} {wCtor} {ps.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+                  lines := lines.push s!"  (fastMaskedAmdLdsStats_bcf_iff {archCtor} {kindCtor} {wCtor} {ps.activeMask} _).mp (by decide)"
+                  lines := lines.push ""
+                  paramEmitted := paramEmitted + 1
+            | none => pure ()
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.AmdGpu"
   return String.intercalate "\n" lines.toList ++ "\n"

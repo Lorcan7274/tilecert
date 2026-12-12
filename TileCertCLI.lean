@@ -1556,16 +1556,28 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
   let (rawKernels, omittedVendor) := auditAmdAsmTextFiltered text archOpt o.constArgs o.alignedArgs o.firstPartyOnly
   let kernels :=
     if !o.strictMode then rawKernels
-    else rawKernels.map fun k =>
-      let errs1 :=
-        if k.ldsSitesTotal > k.ldsSitesSliced then
-          let unsliced := k.ldsSitesTotal - k.ldsSitesSliced
+    else rawKernels.map fun (k : AmdKernelResult) =>
+      let provedBcfParam : Nat := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict == .alwaysBcf).size
+      let condOrConfParam : Nat := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict != .alwaysBcf).size
+      let unprovedParam : Nat := (k.parametricSites.filter fun ps => !ps.periodicityProved).size
+      let covered : Nat := min k.ldsSitesTotal (k.ldsSitesSliced + provedBcfParam + condOrConfParam + unprovedParam)
+      let errs1 : Array String :=
+        if k.ldsSitesTotal > covered then
+          let unsliced := k.ldsSitesTotal - covered
           k.errors.push s!"strict mode: {unsliced} of {k.ldsSitesTotal} LDS site(s) could not be sliced/modeled"
         else k.errors
-      let errs2 :=
-        if k.unmodeledLdsOps > 0 then
-          errs1.push s!"strict mode: {k.unmodeledLdsOps} unmodeled ds_*/flat_* op(s) could touch LDS"
+      let errs1a : Array String :=
+        if condOrConfParam > 0 then
+          errs1.push s!"strict mode: {condOrConfParam} parametric LDS site(s) have unconstrained parameter preconditions (supply --assume or fix layout)"
         else errs1
+      let errs1b : Array String :=
+        if unprovedParam > 0 then
+          errs1a.push s!"strict mode: {unprovedParam} parametric LDS site(s) used bounded sampling (non-periodic op on param — use --emit-cert for BitVec 32 bv_decide proof)"
+        else errs1a
+      let errs2 : Array String :=
+        if k.unmodeledLdsOps > 0 then
+          errs1b.push s!"strict mode: {k.unmodeledLdsOps} unmodeled ds_*/flat_* op(s) could touch LDS"
+        else errs1b
       { k with errors := errs2 }
   if let some cp := o.certOut then
     let baseCert := emitAmdLeanCert kernels o.maxCertSites
@@ -1706,16 +1718,28 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
   let (rawKernels, omittedVendor) := auditPtxTextFiltered text arch o.maxSites o.alignedArgs o.constArgs o.firstPartyOnly
   let kernels :=
     if !o.strictMode then rawKernels
-    else rawKernels.map fun k =>
-      let errs1 :=
-        if k.smemSitesTotal > k.smemSitesSliced then
-          let unsliced := k.smemSitesTotal - k.smemSitesSliced
+    else rawKernels.map fun (k : PtxKernelResult) =>
+      let provedBcfParam : Nat := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict == .alwaysBcf).size
+      let condOrConfParam : Nat := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict != .alwaysBcf).size
+      let unprovedParam : Nat := (k.parametricSites.filter fun ps => !ps.periodicityProved).size
+      let covered : Nat := min k.smemSitesTotal (k.smemSitesSliced + provedBcfParam + condOrConfParam + unprovedParam)
+      let errs1 : Array String :=
+        if k.smemSitesTotal > covered then
+          let unsliced := k.smemSitesTotal - covered
           k.errors.push s!"strict mode: {unsliced} of {k.smemSitesTotal} SMEM site(s) could not be sliced/modeled"
         else k.errors
-      let errs2 :=
-        if k.unresolvedGenericMemOps > 0 then
-          errs1.push s!"strict mode: {k.unresolvedGenericMemOps} unresolved generic ld/st/atom/red op(s) could alias SMEM"
+      let errs1a : Array String :=
+        if condOrConfParam > 0 then
+          errs1.push s!"strict mode: {condOrConfParam} parametric SMEM site(s) have unconstrained parameter preconditions (supply --assume or fix layout)"
         else errs1
+      let errs1b : Array String :=
+        if unprovedParam > 0 then
+          errs1a.push s!"strict mode: {unprovedParam} parametric SMEM site(s) used bounded sampling (non-periodic op on param — use --emit-cert for BitVec 32 bv_decide proof)"
+        else errs1a
+      let errs2 : Array String :=
+        if k.unresolvedGenericMemOps > 0 then
+          errs1b.push s!"strict mode: {k.unresolvedGenericMemOps} unresolved generic ld/st/atom/red op(s) could alias SMEM"
+        else errs1b
       { k with errors := errs2 }
   if let some cp := o.certOut then
     let baseCert := emitPtxLeanCert kernels o.maxCertSites
