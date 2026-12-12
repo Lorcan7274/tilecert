@@ -106,12 +106,12 @@ jobs:
           }
           EOF
           cat > /tmp/tc_action_smoke/clean.s <<'EOF'
-          	.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
-          	.globl	clean_amd
+            .amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+            .globl clean_amd
           clean_amd:
-          	v_lshlrev_b32_e32 v3, 2, v0
-          	ds_read_b32 v4, v3
-          	s_endpgm
+            v_lshlrev_b32_e32 v3, 2, v0
+            ds_read_b32 v4, v3
+            s_endpgm
           .Lfunc_end0:
           EOF
           cat > /tmp/tc_action_smoke/clean.ttgir <<'EOF'
@@ -188,6 +188,108 @@ jobs:
           test "$CONFLICT_PASSED" = "false"
           test "$CONFLICT_NEW" -ge 1
           test -s /tmp/tc_action_smoke/baseline.json
+          test "$BASELINE_PASSED" = "true"
+          test "$BASELINE_NEW" = "0"
+          test "$BASELINE_UNCHANGED" -ge 1
+
+  action-release-smoke:
+    name: Smoke test published djsaunde/tilecert@v0 Action
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create smoke fixtures (PTX, AMDGPU, TTGIR, parametric grid)
+        run: |
+          mkdir -p tc_v0_smoke
+          cat > tc_v0_smoke/clean.ptx <<'EOF'
+          .version 8.7
+          .target sm_90a
+          .address_size 64
+          .visible .entry clean_k(.param .u32 p0) {
+              .reg .b32 %r<4>;
+              mov.u32 %r1, %tid.x;
+              shl.b32 %r2, %r1, 2;
+              st.shared.u32 [%r2], %r1;
+              ret;
+          }
+          EOF
+          cat > tc_v0_smoke/clean.s <<'EOF'
+            .amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+            .globl clean_amd
+          clean_amd:
+            v_lshlrev_b32_e32 v3, 2, v0
+            ds_read_b32 v4, v3
+            s_endpgm
+          .Lfunc_end0:
+          EOF
+          cat > tc_v0_smoke/clean.ttgir <<'EOF'
+          #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+          #smem = #ttg.shared_memory
+          module attributes {"ttg.num-warps" = 4 : i32, "ttg.target" = "cuda:100"} {
+            tt.func public @clean_ttgir(%a: !tt.ptr<bf16>) {
+              %smem_a = ttg.local_alloc : () -> !ttg.memdesc<64x64xbf16, #shared, #smem, mutable>
+              tt.return
+            }
+          }
+          EOF
+          cat > tc_v0_smoke/.tilecert-grid.json <<'EOF'
+          { "mode": "swizzle-grid", "arch": "sm90", "width": "b128", "b_cap": 3, "min_log_row": 7, "max_log_row": 10 }
+          EOF
+          cat > tc_v0_smoke/conflict_loop.ptx <<'EOF'
+          .version 8.7
+          .target sm_90a
+          .address_size 64
+          .visible .entry conflict_k(.param .u32 p0) {
+              .reg .b32 %r<4>;
+              .reg .pred %p<2>;
+              mov.u32 %r1, %tid.x;
+              shl.b32 %r2, %r1, 7;
+          LOOP:
+              ld.shared.u32 %r3, [%r2];
+              setp.ne.u32 %p1, %r3, 0;
+              @%p1 bra LOOP;
+              ret;
+          }
+          EOF
+
+      - name: Run published djsaunde/tilecert@v0 (clean + parametric grid)
+        id: v0-clean
+        uses: djsaunde/tilecert@v0
+        with:
+          files: 'tc_v0_smoke/clean.ptx tc_v0_smoke/clean.s tc_v0_smoke/clean.ttgir tc_v0_smoke/.tilecert-grid.json'
+          sarif-output: tc_v0_smoke/clean.sarif
+
+      - name: Run published djsaunde/tilecert@v0 (conflict + save-baseline)
+        id: v0-conflict
+        uses: djsaunde/tilecert@v0
+        with:
+          files: 'tc_v0_smoke/conflict_loop.ptx'
+          save-baseline: tc_v0_smoke/baseline.json
+          sarif-output: tc_v0_smoke/conflict.sarif
+          fail-on-findings: 'false'
+
+      - name: Run published djsaunde/tilecert@v0 (baseline diff-only pass)
+        id: v0-baseline
+        uses: djsaunde/tilecert@v0
+        with:
+          files: 'tc_v0_smoke/conflict_loop.ptx'
+          baseline: tc_v0_smoke/baseline.json
+          sarif-output: tc_v0_smoke/baseline.sarif
+
+      - name: Verify published @v0 outputs
+        env:
+          CLEAN_PASSED: ${{ steps.v0-clean.outputs.passed }}
+          CLEAN_NEW: ${{ steps.v0-clean.outputs.new-findings }}
+          CONFLICT_PASSED: ${{ steps.v0-conflict.outputs.passed }}
+          CONFLICT_NEW: ${{ steps.v0-conflict.outputs.new-findings }}
+          BASELINE_PASSED: ${{ steps.v0-baseline.outputs.passed }}
+          BASELINE_NEW: ${{ steps.v0-baseline.outputs.new-findings }}
+          BASELINE_UNCHANGED: ${{ steps.v0-baseline.outputs.unchanged-findings }}
+        run: |
+          test "$CLEAN_PASSED" = "true"
+          test "$CLEAN_NEW" = "0"
+          test -s tc_v0_smoke/clean.sarif
+          test "$CONFLICT_PASSED" = "false"
+          test "$CONFLICT_NEW" -ge 1
+          test -s tc_v0_smoke/baseline.json
           test "$BASELINE_PASSED" = "true"
           test "$BASELINE_NEW" = "0"
           test "$BASELINE_UNCHANGED" -ge 1

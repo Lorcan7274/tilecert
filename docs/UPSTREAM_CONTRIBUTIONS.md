@@ -10,14 +10,14 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
 | `vllm-project/vllm` | [#72290](https://github.com/vllm-project/vllm/pull/72290) | Approved | Vectorize BF16/FP16 `load_state4` and `store_state4` to 64-bit `uint2` in GDN decode (1.02x to 1.03x faster on H100 `S=4` MTP decode) |
 | `tile-ai/tilelang` | [#5290](https://github.com/tile-ai/tilelang/pull/5290) | Approved | Fix out-of-bounds AMD CDNA MFMA swizzle layout for non-power-of-two inner dimensions |
+| `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
+| `ROCm/aiter` | [#9318](https://github.com/ROCm/aiter/pull/9318) | Approved | Fix `BK=256` uninitialized LDS `NaN`, `K < BK` OOB reads, and LDS bank conflicts in `fused_split_gdr_update.cu` |
 | `NVIDIA/cuvs` | [#3180](https://github.com/NVIDIA/cuvs/pull/3180) | Open | Fix out-of-bounds SMEM read and shift UB in `compress_to_bits_kernel` and drop unused SMEM staging (1.2x to 7.25x faster on H100) |
 | `NVIDIA/cutlass` | [#3989](https://github.com/NVIDIA/cutlass/pull/3989) | Open | Fix 2-way SMEM bank conflicts in Ampere HSTU attention (1.47x faster on H100, 1.33x on A100) |
 | `NVIDIA/cutlass` | [#3990](https://github.com/NVIDIA/cutlass/pull/3990) | Open | Fix FP8 SMEM swizzle shift in Ampere `tensorop_gemm.py` (98.8% fewer H100 bank conflicts) |
 | `NVIDIA/cutlass` | [#3995](https://github.com/NVIDIA/cutlass/pull/3995) | Open | Validate `b >= 0`, `m >= 0`, `abs(s) >= b` in CuTeDSL `make_swizzle` and `base_dsl.Swizzle` |
 | `NVIDIA/cutlass` | [#3996](https://github.com/NVIDIA/cutlass/pull/3996) | Open | Fix `M == 6` (64B-base) TMA swizzle mapping in `copy_traits_sm90_tma_swizzle.hpp` (verified on RTX 5090) |
-| `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Open | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
 | `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Open | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +10.2% on streaming path on MI350X) |
-| `ROCm/aiter` | [#9318](https://github.com/ROCm/aiter/pull/9318) | Open | Fix `BK=256` uninitialized LDS `NaN`, `K < BK` OOB reads, and LDS bank conflicts in `fused_split_gdr_update.cu` |
 | `ROCm/aiter` | [#9333](https://github.com/ROCm/aiter/pull/9333) | Open | Replace padded V LDS layout with Gray-code XOR swizzle in `mha_native/fused` (removes scratch spills, up to 2.1% faster on MI300X) |
 | `ROCm/aiter` | [#9579](https://github.com/ROCm/aiter/pull/9579) | Open | Use block-striped `vec_f4` LDS staging in `situv2_and_mul_quant_kernel` (0 LDS bank conflicts, 1.05x to 1.10x faster on MI350X) |
 | `pytorch/FBGEMM` | [#6979](https://github.com/pytorch/FBGEMM/pull/6979) | Open | Add pair-preserving XOR swizzle and `float2` loads in `jagged_jagged_bmm_forward.cu` (1.09x faster on H100) |
