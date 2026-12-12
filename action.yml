@@ -266,6 +266,8 @@ runs:
                     matched_files.append(h)
 
         grid_files = _discover_grid_files(matched_files or [os.getcwd()])
+        grid_real = {os.path.realpath(gf) for gf in grid_files}
+        matched_files = [f for f in matched_files if os.path.realpath(f) not in grid_real]
 
         if not matched_files and not grid_files:
             print(f"::error::{gh_escape_msg(f'No kernel files matched input `files`: {raw_files}')}", file=sys.stderr)

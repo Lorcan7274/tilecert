@@ -231,7 +231,14 @@ jobs:
           }
           EOF
           cat > tc_v0_smoke/.tilecert-grid.json <<'EOF'
-          { "mode": "swizzle-grid", "arch": "sm90", "width": "b128", "b_cap": 3, "min_log_row": 7, "max_log_row": 10 }
+          {
+            "arch": "sm90",
+            "width": "b128",
+            "points": [
+              { "param_n": 128, "B": 3, "M": 4, "S": 3, "row_bytes": 128 },
+              { "param_n": 256, "B": 3, "M": 4, "S": 4, "row_bytes": 256 }
+            ]
+          }
           EOF
           cat > tc_v0_smoke/conflict_loop.ptx <<'EOF'
           .version 8.7

@@ -58,7 +58,14 @@ During `tilecert audit`, runtime-parameterized sites (`ld.param` in PTX, `s_load
 Any `.tilecert-grid.json` (or `tilecert-grid.json`) in the audited directory is also verified automatically:
 
 ```json
-{ "mode": "swizzle-grid", "arch": "sm90", "width": "b128", "elem_bytes": 2, "min_log_row": 7, "max_log_row": 11 }
+{
+  "arch": "sm90",
+  "width": "b128",
+  "points": [
+    { "param_n": 128, "B": 3, "M": 4, "S": 3, "row_bytes": 128 },
+    { "param_n": 256, "B": 3, "M": 4, "S": 4, "row_bytes": 256 }
+  ]
+}
 ```
 
 ### GitHub Action
