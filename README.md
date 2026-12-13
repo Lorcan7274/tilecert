@@ -116,3 +116,17 @@ make build && make test && make oracles
 - Gregory Blike et al., [*A Modular Static Cost Analysis for GPU Warp-Level Parallelism* (Pico, POPL 2026)](https://doi.org/10.1145/3776693)
 - TensorLean (Columbia and CertiK), [*TensorLean: Formal Verification of Production GPU Kernels* (`arXiv:2612.05654`)](https://arxiv.org/abs/2612.05654) ([GitHub](https://github.com/TensorLean/TensorLean))
 - Meta / Facebook Research, [*Lean Kernel Verify (`lean_kernel_verify`)*](https://github.com/facebookresearch/lean_kernel_verify)
+
+## Citation
+
+If you use TileCert or its silicon hardware models in research, please cite:
+
+```bibtex
+@software{saunders2026tilecert,
+  author  = {Saunders, Daniel},
+  title   = {{TileCert}: Static Analyzer and Lean 4 Verifier for GPU Memory Layouts},
+  year    = {2026},
+  version = {0.2.1},
+  url     = {https://github.com/djsaunde/tilecert}
+}
+```

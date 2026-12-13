@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: "TileCert: Static Analyzer and Lean 4 Verifier for GPU Memory Layouts"
+message: "If you use TileCert or its silicon hardware models in your research, please cite it using this metadata."
+type: software
+authors:
+  - given-names: Daniel
+    family-names: Saunders
+    alias: djsaunde
+repository-code: "https://github.com/djsaunde/tilecert"
+url: "https://github.com/djsaunde/tilecert"
+license: MIT
+version: "0.2.1"
+date-released: "2026-12-12"
+keywords:
+  - lean4
+  - formal-verification
+  - gpu
+  - cuda
+  - rocm
+  - ptx
+  - amdgcn
+  - cute
+  - bank-conflicts
