@@ -16,7 +16,7 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `NVIDIA/cutlass` | [#3990](https://github.com/NVIDIA/cutlass/pull/3990) | Open | Fix FP8 SMEM swizzle shift in Ampere `tensorop_gemm.py` (98.8% fewer H100 bank conflicts) |
 | `NVIDIA/cutlass` | [#3995](https://github.com/NVIDIA/cutlass/pull/3995) | Open | Validate `b >= 0`, `m >= 0`, `abs(s) >= b` in CuTeDSL `make_swizzle` and `base_dsl.Swizzle` |
 | `NVIDIA/cutlass` | [#3996](https://github.com/NVIDIA/cutlass/pull/3996) | Open | Fix `M == 6` (64B-base) TMA swizzle mapping in `copy_traits_sm90_tma_swizzle.hpp` (verified on RTX 5090) |
-| `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Open | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +10.2% on streaming path on MI350X) |
+| `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Open | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
 | `ROCm/aiter` | [#9333](https://github.com/ROCm/aiter/pull/9333) | Open | Replace padded V LDS layout with Gray-code XOR swizzle in `mha_native/fused` (removes scratch spills, up to 2.1% faster on MI300X) |
 | `ROCm/aiter` | [#9579](https://github.com/ROCm/aiter/pull/9579) | Open | Use block-striped `vec_f4` LDS staging in `situv2_and_mul_quant_kernel` (0 LDS bank conflicts, 1.05x to 1.10x faster on MI350X) |
 | `pytorch/pytorch` | [#209355](https://github.com/pytorch/pytorch/pull/209355) | Open | Replace bank-conflicted Sklansky SMEM scan with warp-shuffle scan in CUDA `cummax`/`cummin` (`ScanUtils.cuh`, 1.26x to 2.23x faster on H100, 0 bank conflicts) |
