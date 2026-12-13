@@ -754,7 +754,8 @@ def main(skus: str = "A100,A10G,L40S,B200,B300"):
         elif "error" in ncu_block:
             print(f"NCU ERROR ({s}): {ncu_block['error']}")
 
-        out_path = os.path.join(os.path.dirname(__file__), f"{s.lower()}_calibration.json")
+        out_path = os.path.join(os.path.dirname(__file__), "captures", f"{s.lower()}.json")
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
         payload = {
             "sku": s,
             "eff_arch": raw["eff_arch"],

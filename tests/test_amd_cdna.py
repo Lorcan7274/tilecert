@@ -189,8 +189,8 @@ def test_mi300x_and_mi350x_silicon_concordance_exact():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    for json_name, arch_norm, expected_n in [("mi300x_concordance.json", "cdna3", 20), ("mi350x_concordance.json", "cdna4", 24)]:
-        raw = json.loads(open(os.path.join(REPO_ROOT, "tests", "gpu_validation", json_name)).read())
+    for json_name, arch_norm, expected_n in [("mi300x.json", "cdna3", 20), ("mi350x.json", "cdna4", 24)]:
+        raw = json.loads(open(os.path.join(REPO_ROOT, "tests", "gpu_validation", "captures", json_name)).read())
         preds = mod.query_lean_predictions(arch_norm)
         rows = raw["results"]
         assert len(rows) == expected_n

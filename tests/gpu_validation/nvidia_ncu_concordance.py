@@ -541,7 +541,8 @@ try:
                 rows_out.append({"kernel": kname, "cat": cat, "pred": pred, "ncu_sectors": got_s, "ncu_reqs": got_r, "exact_ok": e_ok})
 
         print(f"\nSUMMARY ({gpu_name}): verdict={verdict}/{total}, exact={exact}/{total}")
-        out_path = out or os.path.join(os.path.dirname(__file__), f"{g.lower()}_ncu_concordance.json")
+        out_path = out or os.path.join(os.path.dirname(__file__), "captures", f"{g.lower()}.json")
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
         with open(out_path, "w") as f:
             json.dump({"gpu": gpu_name, "arch_flag": raw["arch_flag"], "verdict": verdict, "exact": exact, "total": total, "rows": rows_out}, f, indent=2)
         print(f"Saved results to {out_path}")

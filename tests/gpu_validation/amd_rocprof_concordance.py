@@ -19,8 +19,8 @@ positives and 0% false negatives between Lean 4 static verdicts and silicon coun
 
 Usage:
   # On a rented MI300X (gfx942) or MI350X (gfx950) box:
-  python3 tests/gpu_validation/amd_rocprof_concordance.py --arch gfx942 --out tests/gpu_validation/mi300x_concordance.json
-  python3 tests/gpu_validation/amd_rocprof_concordance.py --arch gfx950 --out tests/gpu_validation/mi350x_concordance.json
+  python3 tests/gpu_validation/amd_rocprof_concordance.py --arch gfx942 --out tests/gpu_validation/captures/mi300x.json
+  python3 tests/gpu_validation/amd_rocprof_concordance.py --arch gfx950 --out tests/gpu_validation/captures/mi350x.json
 
   # Local CPU-only dry-run (checks Lean 4 model predictions without GPU hardware):
   .venv/bin/python tests/gpu_validation/amd_rocprof_concordance.py --arch gfx942 --dry-run

@@ -325,31 +325,31 @@ def test_h100_and_b200_silicon_concordance_exact():
     spec.loader.exec_module(mod)
     preds = mod.query_lean_predictions(include_b256=False)
 
-    for json_name in ("h100_ncu_concordance.json", "b200_ncu_concordance.json"):
-        raw = json.loads(open(os.path.join(REPO_ROOT, "tests", "gpu_validation", json_name)).read())
-        rows = raw["rows"]
-        assert len(rows) == 22
+    captures_dir = os.path.join(REPO_ROOT, "tests", "gpu_validation", "captures")
+    for json_name, exp_n in (
+        ("h100.json", 22),
+        ("b200.json", 22),
+        ("a100.json", 20),
+        ("a10g.json", 20),
+        ("l40s.json", 20),
+        ("b300.json", 22),
+    ):
+        raw = json.loads(open(os.path.join(captures_dir, json_name)).read())
+        rows = raw.get("ncu_rows", raw.get("rows", []))
+        assert len(rows) == exp_n
+        if "ncu_exact" in raw:
+            assert raw["ncu_exact"] == exp_n
         for row in rows:
             pr = preds[row["kernel"]]
             if pr["cat"] == "gmem":
                 assert pr["pred_sectors"] == int(round(row["ncu_sectors"]))
             else:
                 assert pr["pred_excess_wf"] == int(round(row["ncu_conf"]))
+                if "ncu_wf" in row:
+                    assert pr["pred_total_wf"] == int(round(row["ncu_wf"]))
 
-    for json_name, exp_n in (("a100_calibration.json", 20), ("a10g_calibration.json", 20), ("l40s_calibration.json", 20), ("b300_calibration.json", 22)):
-        raw = json.loads(open(os.path.join(REPO_ROOT, "tests", "gpu_validation", json_name)).read())
-        rows = raw["ncu_rows"]
-        assert len(rows) == exp_n and raw["ncu_exact"] == exp_n
-        for row in rows:
-            pr = preds[row["kernel"]]
-            if pr["cat"] == "gmem":
-                assert pr["pred_sectors"] == int(round(row["ncu_sectors"]))
-            else:
-                assert pr["pred_excess_wf"] == int(round(row["ncu_conf"]))
-                assert pr["pred_total_wf"] == int(round(row["ncu_wf"]))
-
-    for json_name in ("b200_calibration.json", "b300_calibration.json", "rtxpro6000_calibration.json", "gb10_calibration.json"):
-        raw = json.loads(open(os.path.join(REPO_ROOT, "tests", "gpu_validation", json_name)).read())
+    for json_name in ("b200.json", "b300.json", "rtxpro6000.json", "gb10.json"):
+        raw = json.loads(open(os.path.join(captures_dir, json_name)).read())
         by_key = {(m["sid"], m["dir"]): m for m in raw["tma_modes"]}
         assert by_key[(4, "load")]["mismatches_S252"] == 0 and by_key[(4, "store")]["mismatches_S252"] == 0
         assert by_key[(5, "load")]["mismatches_flip8b"] == 0 and by_key[(5, "store")]["sync_rc"] == 715
