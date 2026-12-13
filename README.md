@@ -100,7 +100,7 @@ The unproved TCB consists of the text parsers and CFG slicers (`PtxIsa`, `AmdIsa
 
 ## Validation
 
-Hardware models are checked against `ncu` and `rocprofv3` counter captures on A100, A10G, L40S, H100, B200, B300, RTX PRO 6000 (`sm_120a`), RTX 5090 (`sm_120`), GB10 (`sm_121a`), MI300X, and MI350X ([docs/SILICON_HARDWARE_MODELS.md](docs/SILICON_HARDWARE_MODELS.md)), and differential-tested against PyCuTe, host C++20 CUTLASS, and Triton C++. Upstream bug reports and fixes are listed in [docs/UPSTREAM_CONTRIBUTIONS.md](docs/UPSTREAM_CONTRIBUTIONS.md).
+Hardware models are checked against `ncu` and `rocprofv3` counter captures on A100, A10G, L40S, H100, B200, B300, RTX PRO 6000 (`sm_120a`), RTX 5090 (`sm_120`), GB10 (`sm_121a`), MI300X, and MI350X ([docs/HARDWARE_MODELS.md](docs/HARDWARE_MODELS.md)), and differential-tested against PyCuTe, host C++20 CUTLASS, and Triton C++. Upstream bug reports and fixes are listed in [docs/UPSTREAM_CONTRIBUTIONS.md](docs/UPSTREAM_CONTRIBUTIONS.md).
 
 ## Build and test
 
