@@ -3,7 +3,7 @@ title: "TileCert: Static Analyzer and Lean 4 Verifier for GPU Memory Layouts"
 message: "If you use TileCert or its silicon hardware models in your research, please cite it using this metadata."
 type: software
 authors:
-  - given-names: Daniel
+  - given-names: Dan
     family-names: Saunders
     alias: djsaunde
 repository-code: "https://github.com/djsaunde/tilecert"

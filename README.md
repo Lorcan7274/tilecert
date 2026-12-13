@@ -123,7 +123,7 @@ If you use TileCert or its silicon hardware models in research, please cite:
 
 ```bibtex
 @software{saunders2026tilecert,
-  author  = {Saunders, Daniel},
+  author  = {Saunders, Dan},
   title   = {{TileCert}: Static Analyzer and Lean 4 Verifier for GPU Memory Layouts},
   year    = {2026},
   version = {0.2.1},
