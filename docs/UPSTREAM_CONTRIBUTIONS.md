@@ -1,22 +1,22 @@
 # Upstream Contributions
 
-Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-12.
+Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-14.
 
 | Repo | PR / Issue | Status | What it fixes |
 |---|---|---|---|
 | `Dao-AILab/quack` | [#288](https://github.com/Dao-AILab/quack/pull/288) | Merged | Fix Hadamard SMEM swizzle shift for `N=256` and `N=512` (1.22x faster at `N=256`, 1.06x at `N=512` on H100) |
 | `ROCm/aiter` | [#9332](https://github.com/ROCm/aiter/pull/9332) | Merged | Add XOR LDS swizzle in `mhc_fused_post_pre_gemm_sqrsum_kernel` (1.12x to 1.14x faster on MI300X, 99.7% fewer LDS bank conflicts) |
 | `turboderp-org/exllamav3` | [#732](https://github.com/turboderp-org/exllamav3/pull/732) | Merged to `dev` | Use warp-striped `float4` layout for `sh_c` in multi-row `threadblock_reduce` (1.05x to 1.06x faster on H100 MoE prefill, 99.9% fewer conflicts) |
+| `ROCm/aiter` | [#9318](https://github.com/ROCm/aiter/pull/9318) | Merged | Fix `BK=256` uninitialized LDS `NaN`, `K < BK` OOB reads, and LDS bank conflicts in `fused_split_gdr_update.cu` |
+| `vllm-project/vllm` | [#72290](https://github.com/vllm-project/vllm/pull/72290) | Merged | Vectorize BF16/FP16 `load_state4` and `store_state4` to 64-bit `uint2` in GDN decode (1.02x to 1.03x faster on H100 `S=4` MTP decode) |
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
-| `vllm-project/vllm` | [#72290](https://github.com/vllm-project/vllm/pull/72290) | Approved | Vectorize BF16/FP16 `load_state4` and `store_state4` to 64-bit `uint2` in GDN decode (1.02x to 1.03x faster on H100 `S=4` MTP decode) |
 | `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
-| `ROCm/aiter` | [#9318](https://github.com/ROCm/aiter/pull/9318) | Approved | Fix `BK=256` uninitialized LDS `NaN`, `K < BK` OOB reads, and LDS bank conflicts in `fused_split_gdr_update.cu` |
+| `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Approved | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
 | `NVIDIA/cuvs` | [#3180](https://github.com/NVIDIA/cuvs/pull/3180) | Open | Fix out-of-bounds SMEM read and shift UB in `compress_to_bits_kernel` and drop unused SMEM staging (1.2x to 7.25x faster on H100) |
 | `NVIDIA/cutlass` | [#3989](https://github.com/NVIDIA/cutlass/pull/3989) | Open | Fix 2-way SMEM bank conflicts in Ampere HSTU attention (1.47x faster on H100, 1.33x on A100) |
 | `NVIDIA/cutlass` | [#3990](https://github.com/NVIDIA/cutlass/pull/3990) | Open | Fix FP8 SMEM swizzle shift in Ampere `tensorop_gemm.py` (98.8% fewer H100 bank conflicts) |
 | `NVIDIA/cutlass` | [#3995](https://github.com/NVIDIA/cutlass/pull/3995) | Open | Validate `b >= 0`, `m >= 0`, `abs(s) >= b` in CuTeDSL `make_swizzle` and `base_dsl.Swizzle` |
 | `NVIDIA/cutlass` | [#3996](https://github.com/NVIDIA/cutlass/pull/3996) | Open | Fix `M == 6` (64B-base) TMA swizzle mapping in `copy_traits_sm90_tma_swizzle.hpp` (verified on RTX 5090) |
-| `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Open | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
 | `ROCm/aiter` | [#9333](https://github.com/ROCm/aiter/pull/9333) | Open | Replace padded V LDS layout with Gray-code XOR swizzle in `mha_native/fused` (removes scratch spills, up to 2.1% faster on MI300X) |
 | `ROCm/aiter` | [#9579](https://github.com/ROCm/aiter/pull/9579) | Open | Use block-striped `vec_f4` LDS staging in `situv2_and_mul_quant_kernel` (0 LDS bank conflicts, 1.05x to 1.10x faster on MI350X) |
 | `pytorch/pytorch` | [#209355](https://github.com/pytorch/pytorch/pull/209355) | Open | Replace bank-conflicted Sklansky SMEM scan with warp-shuffle scan in CUDA `cummax`/`cummin` (`ScanUtils.cuh`, 1.26x to 2.23x faster on H100, 0 bank conflicts) |
