@@ -702,14 +702,32 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
           let c := st.evalOperand ops[3 + off]!
           return setDst st dst (SassVal.mapTernary (fun x y z => x + y + z) a b c)
     return st
-  -- LEA / ULEA: `LEA Rd, [P0,] Ra, Rb, immShift` => `(Ra <<< immShift) + Rb` (for non-HI forms)
+  -- LEA / ULEA:
+  --   non-HI: `LEA Rd, [P0,] Ra, Rb, immShift` => `(Ra <<< immShift) + Rb`
+  --   .HI:    `LEA.HI Rd, [P0,] Ra, Rb, Rc, immShift` => `(Ra >>> (32 - immShift)) + (Rc <<< immShift) + Rb`
+  --           (used heavily by nvcc for signed `tid / 2^k` bias and 64-bit pointer high words)
   if base == "LEA" || base == "ULEA" then
-    if ops.size ≥ 4 && !fastHasSub op ".HI" then
+    if ops.size ≥ 4 then
       if let some dst := parseSassReg ops[0]! then
         let mut off := 0
         while 1 + off < ops.size && (parsePredToken ops[1 + off]!).isSome do
           off := off + 1
-        if ops.size ≥ 4 + off then
+        if fastHasSub op ".HI" then
+          if ops.size ≥ 5 + off then
+            let a := st.evalOperand ops[1 + off]!
+            let b := st.evalOperand ops[2 + off]!
+            let c := st.evalOperand ops[3 + off]!
+            match parseSassInt ops[4 + off]! with
+            | some sh =>
+                let s := sh.toNat % 32
+                let res := SassVal.mapTernary (fun va vb vc =>
+                  let loCarry := if s == 0 then 0 else va >>> UInt32.ofNat (32 - s)
+                  let hiShift := vc <<< UInt32.ofNat s
+                  loCarry + hiShift + vb) a b c
+                return setDst st dst res
+            | none =>
+                return setDst st dst .unknown
+        else if ops.size ≥ 4 + off then
           let a := st.evalOperand ops[1 + off]!
           let b := st.evalOperand ops[2 + off]!
           match parseSassInt ops[3 + off]! with

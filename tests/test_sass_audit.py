@@ -270,3 +270,26 @@ arch = sm_90a
     cmp_doc = json.loads(rc.stdout)
     assert cmp_doc["passed"] is False
     assert cmp_doc["kernels"][0]["vectorization_regression"] is True
+
+
+def test_sass_sm90a_leahi_signed_div_bias_fbgemm_pattern(tmp_path: Path):
+    """SM90a `SHF.R.S32.HI` + `LEA.HI` signed `tid / 2^k` division bias (FBGEMM#6979 pattern)."""
+    sass = """
+arch = sm_90a
+		Function : leahi_div_bias_kernel
+        /*0010*/  S2R R0, SR_TID.X ;
+        /*0020*/  SHF.R.S32.HI R3, RZ, 0x1f, R0 ;
+        /*0030*/  LEA.HI R2, R3, R0, RZ, 0x2 ;
+        /*0040*/  SHF.R.S32.HI R4, RZ, 0x2, R2 ;
+        /*0050*/  UMOV UR4, 0x400 ;
+        /*0060*/  LEA R7, R4, UR4, 0x7 ;
+        /*0070*/  LDS.128 R12, [R7] ;
+        /*0080*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert len(k["sites"]) == 1
+    assert k["sites"][0]["resolved"] is True
+    assert k["sites"][0]["max_way"] == 2
