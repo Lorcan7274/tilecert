@@ -764,3 +764,68 @@ def test_python_cli_sass_mode_cu_ptx_binary_and_wrap_nvcc(tmp_path: Path):
     reps = list(rep_dir.glob("*.json"))
     assert len(reps) == 1
     assert json.loads(reps[0].read_text())["kernels"][0]["name"] == "cli_sass_mode_kernel"
+
+
+def test_sass_loop_multi_iter_catches_k1_misalignment_and_respects_trip_bound(tmp_path: Path):
+    """Multi-iteration loop IV pass catches `k=1` misalignment (`LDS.64` +4B step) while respecting `k<1` exit."""
+    sass_bug = """
+	code for sm_90a
+		Function : loop_k1_misalign
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  MOV R4, RZ ;
+        /*0020*/  MOV R5, RZ ;
+        /*0030*/  LEA R7, R0, R4, 0x3 ;
+        /*0040*/  LDS.64 R8, [R7] ;
+        /*0050*/  IADD3 R4, R4, 0x4, RZ ;
+        /*0060*/  IADD3 R5, R5, 0x1, RZ ;
+        /*0070*/  ISETP.LT.U32.AND P0, PT, R5, 0x4, PT ;
+        /*0080*/  @P0 BRA 0x30 ;
+        /*0090*/  EXIT ;
+"""
+    r = run_sass(sass_bug, "--json", tmp_path=tmp_path)
+    assert r.returncode == 1, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 1
+    assert k["sites"][0]["misaligned"] is True
+
+    # Trip count = 1 (`R5 < 1` is false after k=0 -> R5=1): must NOT run k=1!
+    sass_one = sass_bug.replace("0x4, PT", "0x1, PT")
+    r2 = run_sass(sass_one, "--json", tmp_path=tmp_path)
+    assert r2.returncode == 0, r2.stderr
+    k2 = json.loads(r2.stdout)["kernels"][0]
+    assert k2["error_sites"] == 0
+    assert k2["sites"][0]["misaligned"] is False
+
+
+def test_sass_nonzero_tidy_and_warpid_feasible_probing(tmp_path: Path):
+    """Non-zero `SR_TID.Y=1` and `SR_WARPID=1` probes catch row/warp-stride traps without false-firing on warp-0-only blocks."""
+    sass = """
+	code for sm_100a
+		Function : tidy_and_warpid_probe
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  S2R R1, SR_TID.Y ;
+        /*0020*/  S2UR UR0, SR_WARPID ;
+        /*0030*/  IMAD R2, R1, 0x4, RZ ;
+        /*0040*/  LEA R3, R0, R2, 0x3 ;
+        /*0050*/  LDS.64 R4, [R3] ;
+        /*0060*/  UISETP.EQ.AND UP0, UPT, UR0, URZ, UPT ;
+        /*0070*/  BRA.U !UP0, 0xb0 ;
+        /*0080*/  IMAD R6, UR0, 0x4, RZ ;
+        /*0090*/  LEA R7, R0, R6, 0x3 ;
+        /*00a0*/  LDS.64 R8, [R7] ;
+        /*00a8*/  EXIT ;
+        /*00b0*/  IMAD R9, UR0, 0x80, RZ ;
+        /*00c0*/  IMAD R10, R0, 0x80, R9 ;
+        /*00d0*/  LDS R11, [R10] ;
+        /*00e0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 1, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert len(k["sites"]) == 3
+    # Site 0 (0x50): aligned for tid.y=0, MISALIGNED for tid.y=1 -> caught!
+    assert k["sites"][0]["pc"] == 0x50 and k["sites"][0]["misaligned"] is True
+    # Site 1 (0xa0): inside `warpid == 0`-only block -> NOT falsely flagged by warpid=1 probe!
+    assert k["sites"][1]["pc"] == 0xa0 and k["sites"][1]["misaligned"] is False and k["sites"][1]["bank_conflict_free"] is True
+    # Site 2 (0xd0): inside `warpid >= 1` consumer block -> 32-way bank conflict caught!
+    assert k["sites"][2]["pc"] == 0xd0 and k["sites"][2]["max_way"] == 32
