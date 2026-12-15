@@ -38,6 +38,7 @@ def _resolve_repo_root() -> str:
 
 
 REPO_ROOT = _resolve_repo_root()
+BUNDLED_LEAN_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "tilecert-lean")
 LEAN_CLI = os.path.join(REPO_ROOT, ".lake", "build", "bin", "tilecert-lean")
 
 AUDIT_EXTS = (".cu", ".hip", ".ptx", ".sass", ".s", ".amdgcn", ".ttgir")
@@ -138,9 +139,9 @@ def _is_executable_file(path: Optional[str]) -> bool:
 
 def _lean_cli_missing_msg() -> str:
     return (
-        f"ERROR: `tilecert-lean` executable not found (checked TILECERT_LEAN_CLI, {LEAN_CLI}, and PATH). "
-        "Download a prebuilt release tarball from https://github.com/djsaunde/tilecert/releases "
-        "or build from source with `LEAN_NUM_THREADS=2 lake build`."
+        f"ERROR: `tilecert-lean` executable not found (checked TILECERT_LEAN_CLI, {BUNDLED_LEAN_CLI}, {LEAN_CLI}, and PATH). "
+        "Install a prebuilt wheel (`pip install tilecert`), download a release tarball from "
+        "https://github.com/djsaunde/tilecert/releases, or build from source with `LEAN_NUM_THREADS=2 lake build`."
     )
 
 
@@ -148,10 +149,32 @@ def _find_lean_cli() -> Optional[str]:
     env_cli = os.environ.get("TILECERT_LEAN_CLI")
     if _is_executable_file(env_cli):
         return env_cli
+    if _is_executable_file(BUNDLED_LEAN_CLI):
+        return BUNDLED_LEAN_CLI
     if _is_executable_file(LEAN_CLI):
         return LEAN_CLI
     found = shutil.which("tilecert-lean")
-    return found if _is_executable_file(found) else None
+    if _is_executable_file(found):
+        try:
+            if sys.argv and os.path.realpath(found) == os.path.realpath(sys.argv[0]):
+                return None
+        except OSError:
+            pass
+        return found
+    return None
+
+
+def main_lean_proxy(argv: Optional[List[str]] = None) -> int:
+    """Console-script proxy so `pip install tilecert` also exposes `tilecert-lean` directly."""
+    cli = _find_lean_cli()
+    if not cli:
+        print(_lean_cli_missing_msg(), file=sys.stderr)
+        return 2
+    args = sys.argv[1:] if argv is None else list(argv)
+    if argv is None:
+        os.execv(cli, [cli, *args])
+    proc = subprocess.run([cli, *args], check=False)
+    return proc.returncode
 
 
 def _split_eq_flags(args: List[str]) -> List[str]:

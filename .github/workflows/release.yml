@@ -34,7 +34,7 @@ jobs:
       - name: Audit zero sorry / admit / axiom / native_decide & standard axioms
         run: python3 scripts/check_lean_hygiene.py --axioms
 
-      - name: Package tilecert-lean-linux-x86_64.tar.gz and SHA256SUMS.txt
+      - name: Package tarball, Python wheel, and SHA256SUMS.txt
         run: |
           set -euo pipefail
           mkdir -p dist/pkg dist/release
@@ -44,9 +44,13 @@ jobs:
           cp README.md dist/pkg/README.md
           tar -czf dist/release/tilecert-lean-linux-x86_64.tar.gz \
             -C dist/pkg tilecert-lean LICENSE README.md
+          python3 scripts/build_wheel.py \
+            --binary .lake/build/bin/tilecert-lean \
+            --out-dir dist/release \
+            --plat-tag manylinux_2_17_x86_64
           (
             cd dist/release
-            sha256sum tilecert-lean-linux-x86_64.tar.gz > SHA256SUMS.txt
+            sha256sum tilecert-lean-linux-x86_64.tar.gz tilecert-*-manylinux_2_17_x86_64.whl > SHA256SUMS.txt
           )
           ls -lh dist/release
           cat dist/release/SHA256SUMS.txt
@@ -59,7 +63,7 @@ jobs:
           set -euo pipefail
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
-          cp dist/release/tilecert-lean-linux-x86_64.tar.gz dist/release/SHA256SUMS.txt "$SMOKE_DIR/"
+          cp dist/release/tilecert-lean-linux-x86_64.tar.gz dist/release/*.whl dist/release/SHA256SUMS.txt "$SMOKE_DIR/"
           (
             cd "$SMOKE_DIR"
             sha256sum -c SHA256SUMS.txt
@@ -141,6 +145,25 @@ jobs:
           assert len(ks) == 1 and ks[0]["name"] == "smoke_sass" and ks[0]["conflict_sites"] == 0 and ks[0]["resolved_sites"] == 1, data
           print("Smoke-test audit-sass JSON OK:", ks[0]["name"])
           '
+            # Isolated-venv wheel smoke test (proves pip install tilecert works standalone without repo/Lean)
+            python3 -m venv "$SMOKE_DIR/venv"
+            "$SMOKE_DIR/venv/bin/pip" install --no-deps --no-index "$SMOKE_DIR"/*.whl
+            "$SMOKE_DIR/venv/bin/tilecert" --version
+            "$SMOKE_DIR/venv/bin/tilecert-lean" --version
+            "$SMOKE_DIR/venv/bin/tilecert" audit "$SMOKE_DIR/smoke.ptx" --json "$SMOKE_DIR/ptx.json" -q
+            python3 -c '
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d["files"][0]["kernels"][0]["ok"] is True, d
+          print("Smoke-test wheel audit PTX OK")
+          ' "$SMOKE_DIR/ptx.json"
+            "$SMOKE_DIR/venv/bin/tilecert" audit "$SMOKE_DIR/smoke.sass" --json "$SMOKE_DIR/sass.json" -q
+            python3 -c '
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d["files"][0]["kernels"][0]["conflict_sites"] == 0, d
+          print("Smoke-test wheel audit SASS OK")
+          ' "$SMOKE_DIR/sass.json"
           )
 
       - name: Upload release bundle as workflow artifact
@@ -149,6 +172,7 @@ jobs:
           name: tilecert-lean-linux-x86_64
           path: |
             dist/release/tilecert-lean-linux-x86_64.tar.gz
+            dist/release/tilecert-*.whl
             dist/release/SHA256SUMS.txt
 
   publish:
@@ -172,4 +196,32 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             dist/release/tilecert-lean-linux-x86_64.tar.gz
+            dist/release/tilecert-*.whl
             dist/release/SHA256SUMS.txt
+
+  publish-pypi:
+    name: Publish Wheel to PyPI (Trusted Publisher)
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '.') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-22.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/tilecert
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: tilecert-lean-linux-x86_64
+          path: dist/release
+
+      - name: Stage wheel for PyPI
+        run: |
+          mkdir -p dist/pypi
+          cp dist/release/tilecert-*.whl dist/pypi/
+
+      - name: Publish wheel to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi/

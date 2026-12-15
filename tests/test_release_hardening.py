@@ -370,3 +370,107 @@ def test_check_lean_hygiene_nested_comments_private_axiom_and_dotted_theorems(tm
         os.chdir(old_cwd)
     assert any("private axiom nope" in h for h in bad)
     assert "Foo.Bar.baz" in thms
+
+
+# ---------------------------------------------------------------------------
+# 5. Self-contained wheel packaging (bundled tilecert-lean binary)
+# ---------------------------------------------------------------------------
+
+def test_bundled_wheel_build_and_isolated_venv_install(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    import zipfile
+
+    out_dir = tmp_path / "dist"
+    r_build = subprocess.run(
+        [
+            PY,
+            str(REPO_ROOT / "scripts" / "build_wheel.py"),
+            "--binary",
+            str(LEAN_CLI),
+            "--out-dir",
+            str(out_dir),
+            "--plat-tag",
+            "manylinux_2_17_x86_64",
+        ],
+        cwd=str(REPO_ROOT),
+        text=True,
+        capture_output=True,
+    )
+    assert r_build.returncode == 0, r_build.stderr + r_build.stdout
+    wheels = list(out_dir.glob("tilecert-*-py3-none-manylinux_2_17_x86_64.whl"))
+    assert len(wheels) == 1, list(out_dir.iterdir())
+    whl = wheels[0]
+
+    # Verify PEP 427 structure, executable bit on bundled binary, and RECORD SHA256 hashes
+    with zipfile.ZipFile(whl) as zf:
+        names = set(zf.namelist())
+        assert "tilecert/bin/tilecert-lean" in names
+        assert "tilecert/__init__.py" in names
+        assert "tilecert/cli.py" in names
+        bin_info = zf.getinfo("tilecert/bin/tilecert-lean")
+        assert (bin_info.external_attr >> 16) & 0o111 == 0o111, "bundled binary must be 0755"
+
+        rec_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
+        for line in zf.read(rec_name).decode("utf-8").splitlines():
+            path, digest, size = line.split(",")
+            if path == rec_name:
+                assert digest == "" and size == ""
+                continue
+            raw = zf.read(path)
+            expected = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode("ascii")
+            assert digest == expected, f"RECORD mismatch for {path}"
+            assert int(size) == len(raw)
+
+    # Install into an isolated venv and run from tmp_path with no repo/PATH access to tilecert-lean
+    venv_dir = tmp_path / "venv"
+    subprocess.run([PY, "-m", "venv", str(venv_dir)], check=True, capture_output=True, text=True)
+    pip_bin = venv_dir / "bin" / "pip"
+    tc_bin = venv_dir / "bin" / "tilecert"
+    tcl_bin = venv_dir / "bin" / "tilecert-lean"
+
+    r_ins = subprocess.run(
+        [str(pip_bin), "install", "--no-deps", "--no-index", str(whl)],
+        cwd=str(tmp_path),
+        text=True,
+        capture_output=True,
+    )
+    assert r_ins.returncode == 0, r_ins.stderr + r_ins.stdout
+
+    clean_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+    }
+    from tilecert import __version__
+
+    r_v1 = subprocess.run([str(tc_bin), "--version"], cwd=str(tmp_path), env=clean_env, text=True, capture_output=True)
+    assert r_v1.returncode == 0, r_v1.stderr
+    assert r_v1.stdout.strip() == f"tilecert {__version__}"
+
+    r_v2 = subprocess.run([str(tcl_bin), "--version"], cwd=str(tmp_path), env=clean_env, text=True, capture_output=True)
+    assert r_v2.returncode == 0, r_v2.stderr
+    assert r_v2.stdout.strip() == f"tilecert-lean {__version__}"
+
+    sass_file = tmp_path / "smoke.sass"
+    sass_file.write_text(
+        "code for sm_90a\n"
+        "Function : wheel_smoke\n"
+        "  /*0000*/ S2R R0, SR_TID.X ;\n"
+        "  /*0010*/ LEA R1, R0, RZ, 0x2 ;\n"
+        "  /*0020*/ LDS R4, [R1] ;\n"
+        "  /*0030*/ EXIT ;\n"
+    )
+    out_json = tmp_path / "audit.json"
+    r_aud = subprocess.run(
+        [str(tc_bin), "audit", str(sass_file), "--json", str(out_json), "-q"],
+        cwd=str(tmp_path),
+        env=clean_env,
+        text=True,
+        capture_output=True,
+    )
+    assert r_aud.returncode == 0, r_aud.stderr + r_aud.stdout
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    k = doc["files"][0]["kernels"][0]
+    assert k["name"] == "wheel_smoke"
+    assert k["resolved_sites"] == 1
+    assert k["conflict_sites"] == 0

@@ -10,12 +10,17 @@ Read the write-up: **[Hunting GPU Memory Layout Bugs with Lean 4](https://djsaun
 
 ### Prebuilt CLI (Linux x86_64)
 
-Download `tilecert-lean` from the [v0.3.0 release](https://github.com/djsaunde/tilecert/releases/tag/v0.3.0) (no Lean install required):
+Install the self-contained Linux x86_64 wheel (bundles `tilecert` and `tilecert-lean`; no Lean install required) or download the standalone tarball from [Releases](https://github.com/djsaunde/tilecert/releases):
 
 ```bash
+# Option A: Python wheel (from GitHub Releases or PyPI once enabled)
+pip install https://github.com/djsaunde/tilecert/releases/download/v0.3.0/tilecert-0.3.0-py3-none-manylinux_2_17_x86_64.whl
+tilecert audit kernel.ptx --suggest-fix --emit-cert Cert.lean
+tilecert audit --sass kernel.sass --suggest-fix
+
+# Option B: Standalone native binary tarball
 curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.3.0/tilecert-lean-linux-x86_64.tar.gz
 tar -xzf tilecert-lean-linux-x86_64.tar.gz
-
 ./tilecert-lean audit-ptx kernel.ptx --arch sm_90a --suggest-fix --emit-cert Cert.lean
 ./tilecert-lean audit-sass kernel.sass --suggest-fix --emit-cert Cert.lean
 ./tilecert-lean audit-amdgpu kernel.s --arch gfx942 --suggest-fix
