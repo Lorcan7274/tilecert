@@ -1921,6 +1921,10 @@ private def sassCurrentFindingKeys (kernels : Array SassKernelResult) (hotOnly :
         keys := keys ++ [s!"{k.name}|alignment_trap|{s.opcode}"]
       if s.writeRace then
         keys := keys ++ [s!"{k.name}|write_race|{s.opcode}"]
+    for ps in k.parametricSites do
+      if hotOnly && !ps.inLoop then continue
+      if ps.verdict == .alwaysConflict then
+        keys := keys ++ [s!"{k.name}|bank_conflict|{ps.opcode}"]
   return keys
 
 private def cmdAuditSass (args : List String) : IO UInt32 := do
@@ -1953,10 +1957,12 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
     for k in kernels do
       for s in k.sites do
         if o.hotOnly && !s.inLoop then continue
+        let fUri := s.sourceFile.getD srcName
+        let fLine := s.sourceLine.getD 1
         if s.misaligned then
-          findings := findings ++ [{ ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} misaligned shared-memory access", uri := srcName, line := 1 }]
+          findings := findings ++ [{ ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} misaligned shared-memory access", uri := fUri, line := fLine }]
         if s.writeRace then
-          findings := findings ++ [{ ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} concurrent shared-memory write race", uri := srcName, line := 1 }]
+          findings := findings ++ [{ ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} concurrent shared-memory write race", uri := fUri, line := fLine }]
         if s.resolved && !s.bankConflictFree then
           let fixSuffix :=
             if o.suggestFix then
@@ -1964,7 +1970,15 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
-          findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} bank conflict (maxWay={s.maxWay}, excess={s.excessWavefronts}){fixSuffix}", uri := srcName, line := 1 }]
+          findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} bank conflict (maxWay={s.maxWay}, excess={s.excessWavefronts}){fixSuffix}", uri := fUri, line := fLine }]
+      for ps in k.parametricSites do
+        if o.hotOnly && !ps.inLoop then continue
+        let fUri := ps.sourceFile.getD srcName
+        let fLine := ps.sourceLine.getD 1
+        if ps.verdict == .alwaysConflict then
+          findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} unconditional parametric conflict over {ps.paramName} (worstWay={ps.worstWay})", uri := fUri, line := fLine }]
+        else if ps.verdict == .conditionalBcf then
+          findings := findings ++ [{ ruleId := "tilecert/parametric-precondition", level := "note", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} conditional BCF: {ps.precondition} (worstWay={ps.worstWay})", uri := fUri, line := fLine }]
       for w in k.warnings do
         findings := findings ++ [{ ruleId := "tilecert/sass-pattern", level := "note", message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
     IO.println (emitSarifJson findings)
@@ -1972,19 +1986,28 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
     let kJsons := kernels.toList.map sassKernelToJson
     IO.println ("{" ++ s!"\"file\":\"{jsonEscape srcName}\",\"kernels\":[{String.intercalate "," kJsons}]" ++ "}")
   else
+    let fmtLoc (sf : Option String) (sl : Option Nat) : String :=
+      match sf, sl with
+      | some f, some l => s!" @ {f}:{l}"
+      | some f, none   => s!" @ {f}"
+      | _, _           => ""
     for k in kernels do
-      let tag := if k.errorSites > 0 then "FAIL" else if k.conflictSites > 0 || !k.warnings.isEmpty then "WARN" else "PASS"
-      let resolvedCnt := k.sites.size - k.unresolvedSites
-      IO.println s!"[{tag}] {srcName} :: {k.name} ({k.arch}) instrs={k.totalInstrs} sites={resolvedCnt}/{k.sites.size} conflicts={k.conflictSites} errors={k.errorSites}"
+      let paramConf := k.parametricSites.foldl (fun acc ps => if ps.verdict == .alwaysConflict then acc + 1 else acc) 0
+      let tag := if k.errorSites > 0 then "FAIL" else if k.conflictSites + paramConf > 0 || !k.warnings.isEmpty then "WARN" else "PASS"
+      let totalSites := k.sites.size + k.parametricSites.size
+      let resolvedCnt := (k.sites.size - k.unresolvedSites) + k.parametricSites.size
+      let paramSuffix := if k.parametricSites.isEmpty then "" else s!" param={k.parametricSites.size}"
+      IO.println s!"[{tag}] {srcName} :: {k.name} ({k.arch}) instrs={k.totalInstrs} sites={resolvedCnt}/{totalSites}{paramSuffix} conflicts={k.conflictSites + paramConf} errors={k.errorSites}"
       let st := k.stats
       IO.println s!"  SASS SMEM: LDS.32={st.lds32} LDS.64={st.lds64} LDS.128={st.lds128} STS.32={st.sts32} STS.64={st.sts64} STS.128={st.sts128} LDSM={st.ldsm} STSM={st.stsm} LDGSTS={st.ldgsts} ATOMS={st.atoms} | SPILLS(LDL/STL)={st.ldlSpills}/{st.stlSpills}"
       for s in k.sites do
         if o.hotOnly && !s.inLoop then continue
         let pcHex := String.ofList (Nat.toDigits 16 s.pc)
+        let loc := fmtLoc s.sourceFile s.sourceLine
         if !s.resolved then
-          IO.println s!"  [UNRESOLVED] pc=0x{pcHex} {s.opcode} (active={s.activeLanes})"
+          IO.println s!"  [UNRESOLVED] pc=0x{pcHex} {s.opcode} (active={s.activeLanes}){loc}"
         else if s.misaligned || s.writeRace then
-          IO.println s!"  [ERR] pc=0x{pcHex} {s.opcode} misaligned={s.misaligned} writeRace={s.writeRace} maxWay={s.maxWay}"
+          IO.println s!"  [ERR] pc=0x{pcHex} {s.opcode} misaligned={s.misaligned} writeRace={s.writeRace} maxWay={s.maxWay}{loc}"
         else if !s.bankConflictFree then
           let fixSuffix :=
             if o.suggestFix then
@@ -1992,14 +2015,20 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
               | some f => s!" -> FIX: {f}"
               | none => ""
             else ""
-          IO.println s!"  [CONFLICT] pc=0x{pcHex} {s.opcode} maxWay={s.maxWay} excess={s.excessWavefronts} active={s.activeLanes}{fixSuffix}"
+          IO.println s!"  [CONFLICT] pc=0x{pcHex} {s.opcode} maxWay={s.maxWay} excess={s.excessWavefronts} active={s.activeLanes}{loc}{fixSuffix}"
         else
-          IO.println s!"  [BCF] pc=0x{pcHex} {s.opcode} ({reprStr s.accessWidth}, active={s.activeLanes})"
+          IO.println s!"  [BCF] pc=0x{pcHex} {s.opcode} ({reprStr s.accessWidth}, active={s.activeLanes}){loc}"
+      for ps in k.parametricSites do
+        if o.hotOnly && !ps.inLoop then continue
+        let pcHex := String.ofList (Nat.toDigits 16 ps.pc)
+        let loc := fmtLoc ps.sourceFile ps.sourceLine
+        IO.println s!"  [PARAM:{ps.verdict.toStr}] pc=0x{pcHex} {ps.opcode} ({ps.paramName}, worstWay={ps.worstWay}) {ps.precondition}{loc}"
       for g in k.globalSites do
         let pcHex := String.ofList (Nat.toDigits 16 g.pc)
+        let loc := fmtLoc g.sourceFile g.sourceLine
         if g.resolved then
           let gtag := if g.coalesced then "COALESCED" else "UNCOALESCED"
-          IO.println s!"  [GLOBAL:{gtag}] pc=0x{pcHex} {g.opcode} sectors={g.distinctSectors}/{g.optimalSectors}"
+          IO.println s!"  [GLOBAL:{gtag}] pc=0x{pcHex} {g.opcode} sectors={g.distinctSectors}/{g.optimalSectors}{loc}"
       for w in k.warnings do
         IO.println s!"  [WARN] {w}"
     if let some cp := o.certOut then

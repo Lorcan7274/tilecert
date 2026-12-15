@@ -435,3 +435,168 @@ def test_sass_unresolved_coverage_and_hot_only_exit(tmp_path):
         capture_output=True, text=True, check=False,
     )
     assert r_strict.returncode == 1
+
+
+def test_sass_imad_hi_barrett_division(tmp_path: Path):
+    """Exact 64-bit signed `IMAD.HI` and unsigned `IMAD.HI.U32` resolve magic-number div/mod."""
+    sass = """
+	code for sm_90a
+		Function : barrett_div_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.HI.U32 R1, R0, 0xaaaaaaab, RZ ;
+        /*0020*/  SHF.R.U32.HI R1, RZ, 0x1, R1 ;
+        /*0030*/  IMAD R2, -R1, 0x3, R0 ;
+        /*0040*/  LEA R3, R2, RZ, 0x2 ;
+        /*0050*/  LDS R4, [R3] ;
+        /*0060*/  IADD3 R5, R0, 0xb0, RZ ;
+        /*0070*/  IMAD.HI R6, R5, -0x4de9bd37, R5 ;
+        /*0080*/  SHF.R.S32.HI R6, RZ, 0x7, R6 ;
+        /*0090*/  LEA R7, R6, RZ, 0x2 ;
+        /*00a0*/  LDS R8, [R7] ;
+        /*00b0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert len(k["sites"]) == 2
+    # Both `tid % 3 * 4` (broadcasts across 3 words) and `(tid + 176) / 184 * 4` (0 or 4) are BCF!
+    assert k["conflict_sites"] == 0
+    assert all(s["resolved"] and s["bank_conflict_free"] for s in k["sites"])
+
+
+def test_sass_const_bank_param_no_zero_annihilation_and_parametric(tmp_path: Path):
+    """`c[0x0][off]` runtime stride never zero-annihilates and triggers exact mod-128B parametric check."""
+    sass = """
+	code for sm_90a
+		Function : param_stride_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDC R9, c[0x0][0x168] ;
+        /*0020*/  IMAD R4, R0, R9, RZ ;
+        /*0030*/  LEA R4, R4, RZ, 0x2 ;
+        /*0040*/  LDS R5, [R4] ;
+        /*0050*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["smem_sites_total"] == 1
+    assert k["smem_sites_sliced"] == 0
+    assert k["resolved_sites"] == 1
+    assert len(k["parametric_sites"]) == 1
+    ps = k["parametric_sites"][0]
+    assert ps["param_name"] == "c[0x0][0x168]"
+    assert ps["verdict"] == "CONDITIONAL_BCF"
+    assert ps["worst_way"] == 32
+    assert ps["periodicity_proved"] is True
+
+
+def test_sass_shfl_bfly_idx_up_down(tmp_path: Path):
+    """Concrete 32-lane `SHFL.{BFLY,IDX,UP,DOWN}` resolves shuffle-computed SMEM addresses."""
+    sass = """
+	code for sm_90a
+		Function : shfl_smem_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  SHFL.BFLY PT, R1, R0, 0x1, 0x1f ;
+        /*0020*/  LEA R2, R1, RZ, 0x2 ;
+        /*0030*/  LDS R4, [R2] ;
+        /*0040*/  SHFL.IDX PT, R3, R2, RZ, 0x1f ;
+        /*0050*/  LDS R5, [R3] ;
+        /*0060*/  SHFL.UP PT, R6, R0, 0x1, RZ ;
+        /*0070*/  SHFL.DOWN PT, R7, R0, 0x1, 0x1f ;
+        /*0080*/  LEA R8, R6, RZ, 0x2 ;
+        /*0090*/  LEA R9, R7, RZ, 0x2 ;
+        /*00a0*/  LDS R10, [R8] ;
+        /*00b0*/  LDS R11, [R9] ;
+        /*00c0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert len(k["sites"]) == 4
+    assert all(s["resolved"] and s["bank_conflict_free"] for s in k["sites"])
+
+
+def test_sass_cfg_diamond_join_dead_branch_and_warpspec(tmp_path: Path):
+    """CFG prevents post-EXIT poison, resolves warpspecialized BRA.U roles, and joins differing defs soundly."""
+    sass = """
+	code for sm_100a
+		Function : cfg_warpspec_and_join
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  S2UR UR0, SR_WARPID ;
+        /*0020*/  LEA R4, R0, RZ, 0x2 ;
+        /*0030*/  UISETP.EQ.AND UP0, UPT, UR0, URZ, UPT ;
+        /*0040*/  BRA.U !UP0, 0x80 ;
+        /*0050*/  LDS R4, [R4] ;
+        /*0060*/  MOV R4, R99 ;
+        /*0070*/  EXIT ;
+        /*0080*/  LDS R5, [R4] ;
+        /*0090*/  @P6 BRA 0xc0 ;
+        /*00a0*/  LEA R10, R0, RZ, 0x2 ;
+        /*00b0*/  BRA 0xd0 ;
+        /*00c0*/  LEA R10, R0, RZ, 0x3 ;
+        /*00d0*/  LDS R11, [R10] ;
+        /*00e0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    # Site 0 (0x50 producer) and Site 1 (0x80 consumer, NOT poisoned by 0x60/0x70 EXIT) both resolve BCF!
+    # Site 2 (0xd0 join of differing R10 defs under unknown P6) soundly stays unresolved.
+    assert len(k["sites"]) == 3
+    assert k["sites"][0]["pc"] == 0x50 and k["sites"][0]["resolved"] and k["sites"][0]["bank_conflict_free"]
+    assert k["sites"][1]["pc"] == 0x80 and k["sites"][1]["resolved"] and k["sites"][1]["bank_conflict_free"]
+    assert k["sites"][2]["pc"] == 0xd0 and not k["sites"][2]["resolved"]
+
+
+def test_sass_lineinfo_json_sarif_and_text(tmp_path: Path):
+    """`-lineinfo` `//## File "...", line N` maps SASS sites to source files in JSON, SARIF, and text."""
+    sass = """
+	code for sm_90a
+		Function : lineinfo_conflict_kernel
+	//## File "/workspace/kernels/my_gemm.cu", line 142
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+	//## File "/workspace/kernels/tile.cuh", line 88, inlined at "/workspace/kernels/my_gemm.cu", line 145
+        /*0020*/  LDS R4, [R1] ;
+        /*0030*/  EXIT ;
+"""
+    rj = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert rj.returncode == 0, rj.stderr
+    s0 = json.loads(rj.stdout)["kernels"][0]["sites"][0]
+    assert s0["source_file"] == "/workspace/kernels/tile.cuh"
+    assert s0["source_line"] == 88
+
+    rs = run_sass(sass, "--format", "sarif", tmp_path=tmp_path)
+    assert rs.returncode == 0, rs.stderr
+    sarif = json.loads(rs.stdout)
+    loc = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    assert loc["artifactLocation"]["uri"] == "/workspace/kernels/tile.cuh"
+    assert loc["region"]["startLine"] == 88
+
+    rt = run_sass(sass, tmp_path=tmp_path)
+    assert rt.returncode == 0, rt.stderr
+    assert "@ /workspace/kernels/tile.cuh:88" in rt.stdout
+
+
+def test_sass_lop3_pred_dst_and_isetp_combiner(tmp_path: Path):
+    """7-operand `LOP3.LUT P2, RZ, ...` writes predicate `P2` for subsequent `@!P2 LDS` masking."""
+    sass = """
+	code for sm_100a
+		Function : lop3_pred_dst_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LOP3.LUT P2, RZ, R0, 0x10, RZ, 0xc0, !PT ;
+        /*0020*/  @!P2 LEA R4, R0, RZ, 0x2 ;
+        /*0030*/  @!P2 LDS R5, [R4] ;
+        /*0040*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["sites"][0]["active_lanes"] == 16
+    assert k["sites"][0]["bank_conflict_free"] is True

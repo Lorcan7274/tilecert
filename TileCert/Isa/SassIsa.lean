@@ -16,6 +16,7 @@ import Std.Data.HashMap
 import TileCert.Hardware.BankModel
 import TileCert.Hardware.CoalesceModel
 import TileCert.Hardware.OptimizerModel
+import TileCert.Hardware.Parametric
 import TileCert.Isa.Common
 
 namespace TileCert.Isa
@@ -89,6 +90,32 @@ structure SassSiteResult where
   writeRace        : Bool
   hasParamBase     : Bool           -- address includes a uniform constant-bank base
   resolved         : Bool           -- true if concrete 32-lane address was recovered
+  sourceFile       : Option String := none
+  sourceLine       : Option Nat := none
+  deriving Repr
+
+/-- Parametric shared-memory access site whose address is affine in a `c[0x0][off]` runtime stride. -/
+structure SassParamSiteResult where
+  pc                : Nat
+  opcode            : String
+  kind              : AccessKind
+  accessWidth       : AccessWidth
+  accessBytes       : Nat
+  isStore           : Bool
+  activeMask        : Nat
+  activeLanes       : Nat
+  inLoop            : Bool
+  paramName         : String
+  modulus           : Nat
+  alignStep         : Nat
+  verdict           : ParamVerdict
+  precondition      : String
+  goodResidues      : List Nat
+  badResidues       : List Nat
+  worstWay          : Nat
+  worstWitness      : Option Nat
+  sourceFile        : Option String := none
+  sourceLine        : Option Nat := none
   deriving Repr
 
 /-- Global-memory access site result (32-byte sector coalescing via `CoalesceModel`). -/
@@ -102,6 +129,8 @@ structure SassGlobalSiteResult where
   optimalSectors  : Nat
   coalesced       : Bool
   resolved        : Bool
+  sourceFile      : Option String := none
+  sourceLine      : Option Nat := none
   deriving Repr
 
 /-- Per-kernel SASS instruction & `sass-king` anti-pattern summary. -/
@@ -140,6 +169,7 @@ structure SassKernelResult where
   arch             : String
   totalInstrs      : Nat
   sites            : Array SassSiteResult
+  parametricSites  : Array SassParamSiteResult := #[]
   globalSites      : Array SassGlobalSiteResult
   stats            : SassPatternStats
   conflictSites    : Nat
@@ -290,14 +320,45 @@ private def parsePredToken (raw : String) : Option (Bool × Bool × Nat) := Id.r
 
 /-- Parsed single SASS instruction. -/
 private structure SassInstr where
-  pc       : Nat
-  guard    : Option (Bool × Bool × Nat) -- optional `@P0` / `@!P0` / `@UP0`
-  opcode   : String
-  baseOp   : String                     -- prefix before first `.`
-  operands : Array String
-  deriving Repr
+  pc         : Nat
+  guard      : Option (Bool × Bool × Nat) -- optional `@P0` / `@!P0` / `@UP0`
+  opcode     : String
+  baseOp     : String                     -- prefix before first `.`
+  operands   : Array String
+  sourceFile : Option String := none
+  sourceLine : Option Nat := none
+  deriving Repr, Inhabited
 
-private def parseSassLine (line : String) : Option SassInstr := Id.run do
+/-- Parse `cuobjdump --dump-sass -lineinfo` / `nvdisasm -g` directive:
+    `//## File "/path/to/file.cu", line 142[, inlined at ...]` -/
+private def parseLineInfoComment (line : String) : Option (String × Nat) := Id.run do
+  let s := trimStr line
+  if !fastHasSub s "//## File \"" then return none
+  let parts := s.splitOn "//## File \""
+  if parts.length < 2 then return none
+  let rest := parts[1]!
+  let qParts := rest.splitOn "\""
+  if qParts.length < 2 then return none
+  let filePath := qParts[0]!
+  let afterFile := qParts[1]!
+  let lParts := afterFile.splitOn "line "
+  if lParts.length < 2 then return none
+  let numTail := trimStr lParts[1]!
+  let n := numTail.utf8ByteSize
+  let mut acc : Nat := 0
+  let mut digits := 0
+  for i in [0:n] do
+    let b := fastByteAt numTail i
+    if 48 ≤ b && b ≤ 57 then
+      acc := acc * 10 + (b.toNat - 48)
+      digits := digits + 1
+    else
+      break
+  if digits == 0 then return none
+  return some (filePath, acc)
+
+private def parseSassLine (line : String) (srcFile : Option String := none)
+    (srcLine : Option Nat := none) : Option SassInstr := Id.run do
   let s0 := trimStr line
   let some (pc, rest0) := parseLeadingPc s0 | return none
   let rest1 := stripSassTrail rest0
@@ -313,44 +374,66 @@ private def parseSassLine (line : String) : Option SassInstr := Id.run do
   if op.isEmpty then return none
   let baseOp := fastBeforeDot op
   let operands := if opStr.isEmpty then #[] else splitSassOps opStr
-  return some { pc, guard, opcode := op, baseOp, operands }
+  return some { pc, guard, opcode := op, baseOp, operands, sourceFile := srcFile, sourceLine := srcLine }
 
 /-! ### 4. Abstract 32-Lane Register Evaluator -/
 
-/-- 32-lane abstract value for NVIDIA SASS vector & uniform registers. -/
+/-- 32-lane abstract value for NVIDIA SASS vector & uniform registers.
+    `affine paramName base coeff` tracks exact linear dependence `base[l] + coeff[l] * P`
+    on a constant-bank runtime parameter `c[0x0][off]`. -/
 private inductive SassVal where
   | unif (v : UInt32) (paramBase : Bool := false)
   | vec (vals : Array UInt32) (paramBase : Bool := false)
+  | affine (paramName : String) (base : Array UInt32) (coeff : Array UInt32) (paramBase : Bool := true)
   | unknown
-  deriving Repr
+  deriving Repr, BEq
 
 namespace SassVal
 
 @[inline] def isParamBase : SassVal → Bool
-  | .unif _ pb | .vec _ pb => pb
+  | .unif _ pb | .vec _ pb | .affine _ _ _ pb => pb
   | .unknown => false
+
+/-- Return `some v` if all 32 elements of `a` equal `v`. -/
+def uniformElem? (a : Array UInt32) : Option UInt32 := Id.run do
+  if a.size != 32 then return none
+  let v0 := a[0]!
+  for i in [1:32] do
+    if a[i]! != v0 then return none
+  return some v0
+
+/-- Return `true` if all active lanes in `mask` share the same value in `a`. -/
+def uniformOnMask (mask : Nat) (a : Array UInt32) : Bool := Id.run do
+  if a.size != 32 then return false
+  let mut first : Option UInt32 := none
+  for i in [0:32] do
+    if mask.testBit i then
+      match first with
+      | none => first := some a[i]!
+      | some v0 => if a[i]! != v0 then return false
+  return true
+
+private def zip32 (f : UInt32 → UInt32 → UInt32) (a b : Array UInt32) : Array UInt32 := Id.run do
+  let mut out := Array.mkEmpty 32
+  for i in [0:32] do out := out.push (f a[i]! b[i]!)
+  return out
 
 def toVec32 : SassVal → Option (Array UInt32)
   | .unif v _ => some (Array.replicate 32 v)
   | .vec a _  => if a.size == 32 then some a else none
-  | .unknown  => none
+  | .affine _ _ _ _ | .unknown => none
 
 def mapUnary (f : UInt32 → UInt32) : SassVal → SassVal
   | .unif v pb => .unif (f v) pb
   | .vec a pb  => .vec (a.map f) pb
-  | .unknown   => .unknown
+  | .affine _ _ _ _ | .unknown => .unknown
 
 def mapBinary (f : UInt32 → UInt32 → UInt32) : SassVal → SassVal → SassVal
   | .unif a pa, .unif b pb => .unif (f a b) (pa || pb)
   | .unif a pa, .vec bs pb => .vec (bs.map (fun b => f a b)) (pa || pb)
   | .vec as pa, .unif b pb => .vec (as.map (fun a => f a b)) (pa || pb)
   | .vec as pa, .vec bs pb =>
-      if as.size == 32 && bs.size == 32 then
-        Id.run do
-          let mut out := Array.mkEmpty 32
-          for i in [0:32] do out := out.push (f as[i]! bs[i]!)
-          return .vec out (pa || pb)
-      else .unknown
+      if as.size == 32 && bs.size == 32 then .vec (zip32 f as bs) (pa || pb) else .unknown
   | _, _ => .unknown
 
 def mapTernary (f : UInt32 → UInt32 → UInt32 → UInt32) (x y z : SassVal) : SassVal :=
@@ -364,21 +447,70 @@ def mapTernary (f : UInt32 → UInt32 → UInt32 → UInt32) (x y z : SassVal) :
           return .vec out (x.isParamBase || y.isParamBase || z.isParamBase)
       | _, _, _ => .unknown
 
-/-- Multiplication that annihilates unknown/param operands when multiplied by `unif 0`
-    (critical for `IMAD R5, R9(ntid.x), UR4(ctaid.x=0), R0(tid.x)`). -/
-def mulZeroAnnihilate (x y : SassVal) : SassVal :=
+/-- Exact negation preserving 1-parameter affine form. -/
+def neg : SassVal → SassVal
+  | .affine pn b c pb => .affine pn (b.map (0 - ·)) (c.map (0 - ·)) pb
+  | v => v.mapUnary (0 - ·)
+
+/-- Exact constant left-shift (`* 2^s`) preserving 1-parameter affine form. -/
+def shlConst (x : SassVal) (s : UInt32) : SassVal :=
+  match x with
+  | .affine pn b c pb => .affine pn (b.map (· <<< s)) (c.map (· <<< s)) pb
+  | v => v.mapUnary (· <<< s)
+
+/-- Exact addition preserving 1-parameter affine constant-bank expressions. -/
+def add (x y : SassVal) : SassVal :=
   match x, y with
-  | .unif 0 _, _ => .unif 0 false
-  | _, .unif 0 _ => .unif 0 false
-  | _, _         => mapBinary (· * ·) x y
+  | .affine p1 b1 c1 pb1, .affine p2 b2 c2 pb2 =>
+      if p1 == p2 then
+        let b := zip32 (· + ·) b1 b2
+        let c := zip32 (· + ·) c1 c2
+        if uniformElem? c == some 0 then .vec b (pb1 || pb2)
+        else .affine p1 b c (pb1 || pb2)
+      else if (uniformElem? c1).isSome then
+        -- Uniform constant-bank base `p1` + strided `p2`: bank differences depend only on `p2`.
+        .affine p2 (zip32 (· + ·) b1 b2) c2 true
+      else if (uniformElem? c2).isSome then
+        .affine p1 (zip32 (· + ·) b1 b2) c1 true
+      else .unknown
+  | .affine pn b c pb, other =>
+      match other.toVec32 with
+      | some ov => .affine pn (zip32 (· + ·) b ov) c (pb || other.isParamBase)
+      | none    => .unknown
+  | other, .affine pn b c pb =>
+      match other.toVec32 with
+      | some ov => .affine pn (zip32 (· + ·) ov b) c (pb || other.isParamBase)
+      | none    => .unknown
+  | _, _ => mapBinary (· + ·) x y
+
+/-- Sound multiplication:
+    1. ONLY true constant `0` (`paramBase == false`, e.g. `RZ`/`URZ`/`SR_CTAID.X=0`) annihilates.
+       Constant-bank parameters (`c[0x0][off]`) NEVER annihilate!
+    2. Multiplying a concrete non-param value by a 1-parameter `.affine` preserves affine form. -/
+def mul (x y : SassVal) : SassVal :=
+  match x, y with
+  | .unif 0 false, _ => .unif 0 false
+  | _, .unif 0 false => .unif 0 false
+  | .affine pn b c _, other =>
+      if other.isParamBase then .unknown
+      else match other.toVec32 with
+        | some ov => .affine pn (zip32 (· * ·) b ov) (zip32 (· * ·) c ov) true
+        | none    => .unknown
+  | other, .affine pn b c _ =>
+      if other.isParamBase then .unknown
+      else match other.toVec32 with
+        | some ov => .affine pn (zip32 (· * ·) ov b) (zip32 (· * ·) ov c) true
+        | none    => .unknown
+  | _, _ => mapBinary (· * ·) x y
 
 end SassVal
 
 private structure SassState where
-  rRegs  : Std.HashMap Nat SassVal := {}
-  urRegs : Std.HashMap Nat SassVal := {}
-  pMasks : Std.HashMap Nat Nat     := {}  -- P0..P6 32-lane active masks
-  upVals : Std.HashMap Nat Bool    := {}  -- UP0..UP6 uniform predicates
+  rRegs          : Std.HashMap Nat SassVal := {}
+  urRegs         : Std.HashMap Nat SassVal := {}
+  pMasks         : Std.HashMap Nat Nat     := {}  -- P0..P6 32-lane active masks
+  upVals         : Std.HashMap Nat Bool    := {}  -- UP0..UP6 uniform predicates
+  seenCondBranch : Bool                    := false
 
 namespace SassState
 
@@ -427,15 +559,17 @@ private def regScaleFactor (tok : String) : UInt32 :=
 /-- Evaluate an atomic SASS operand (register with optional `.X4`/`.X8`/`.X16` scale, immediate, or `c[0x0][off]`). -/
 def evalAtomOperand (st : SassState) (s0 : String) : SassVal := Id.run do
   if s0.isEmpty then return .unknown
-  -- Constant-bank load operand `c[0x0][0x...]` (e.g. SM89 inline kernarg / ntid.x)
+  -- Constant-bank load operand `c[0x0][0x...]` (warp-uniform runtime parameter; never zero-annihilated).
   if fastHasSub s0 "c[" then
-    -- Treat as aligned warp-uniform parameter base (0 mod 128B)
-    return .unif 0 true
+    -- Reject lane-varying vector-register indexed constant loads like `c[0x0][R4]`.
+    if fastHasSub s0 "[R" || fastHasSub s0 "+R" || fastHasSub s0 "-R" then
+      return .unknown
+    return .affine s0 (Array.replicate 32 0) (Array.replicate 32 1) true
   -- Register (with optional `.X4`/`.X8`/`.X16` memory-operand scale)
   if let some reg := parseSassReg s0 then
     let v := st.getReg reg
     let sc := regScaleFactor s0
-    if sc != 1 then return v.mapUnary (fun x => x * sc)
+    if sc != 1 then return SassVal.mul v (.unif sc false)
     return v
   -- Integer immediate
   if let some k := parseSassInt s0 then
@@ -452,7 +586,7 @@ def evalOperand (st : SassState) (raw : String) : SassVal := Id.run do
   if b0 == 45 then -- '-'
     match parseSassInt s0 with
     | some k => return .unif (intToU32 k) false
-    | none   => return (st.evalAtomOperand (fastTrimSlice s0 1 s0.utf8ByteSize)).mapUnary (fun x => 0 - x)
+    | none   => return (st.evalAtomOperand (fastTrimSlice s0 1 s0.utf8ByteSize)).neg
   return st.evalAtomOperand s0
 
 /-- Resolve active 32-lane warp mask for an optional `@P0` / `@!P0` guard (`none` if predicate is unknown). -/
@@ -500,8 +634,8 @@ private def evalMemAddr (st : SassState) (raw : String) : SassVal := Id.run do
       let tok := fastTrimSlice inner termStart i
       if !tok.isEmpty then
         let tv := st.evalOperand tok
-        let signed := if termNeg then tv.mapUnary (fun x => 0 - x) else tv
-        acc := SassVal.mapBinary (· + ·) acc signed
+        let signed := if termNeg then tv.neg else tv
+        acc := SassVal.add acc signed
       termStart := i + 1
       termNeg := (b == 45)
     i := i + 1
@@ -622,6 +756,39 @@ private def evalSgxtU32 (x width : UInt32) (isUnsigned : Bool) : UInt32 :=
       let signBit : UInt32 := (1 : UInt32) <<< UInt32.ofNat (w - 1)
       if (lo &&& signBit) != 0 then lo ||| (~~~mask) else lo
 
+/-- Exact 64-bit high-word multiply-add for NVIDIA SASS `IMAD.HI` / `IMAD.HI.U32`:
+    returns `((a * b) >>> 32) + c` in 32-bit two's complement (signed or unsigned). -/
+private def evalImadHiU32 (a b c : UInt32) (isUnsigned : Bool) : UInt32 :=
+  let a64 : UInt64 :=
+    if !isUnsigned && (a &&& (0x80000000 : UInt32)) != 0 then
+      a.toUInt64 ||| (0xffffffff00000000 : UInt64)
+    else a.toUInt64
+  let b64 : UInt64 :=
+    if !isUnsigned && (b &&& (0x80000000 : UInt32)) != 0 then
+      b.toUInt64 ||| (0xffffffff00000000 : UInt64)
+    else b.toUInt64
+  let prod64 : UInt64 := a64 * b64
+  (prod64 >>> 32).toUInt32 + c
+
+/-- Exact NVIDIA SASS `SHFL.{IDX,BFLY,UP,DOWN}` lane selector.
+    Returns `(inBounds, srcLane)` for lane `l ∈ [0..31]`. -/
+private def evalSassShflLane (opcode : String) (l : Nat) (b c : UInt32) : Bool × Nat :=
+  let bval := (b.toNat) &&& 0x1f
+  let cval := (c.toNat) &&& 0x1f
+  let segMask := ((c.toNat) >>> 8) &&& 0x1f
+  let clampLane := (l &&& segMask) ||| (cval &&& (31 ^^^ segMask))
+  if fastHasSub opcode ".UP" then
+    if l ≥ bval && l - bval ≥ clampLane then (true, l - bval) else (false, l)
+  else if fastHasSub opcode ".DOWN" then
+    if l + bval ≤ clampLane then (true, l + bval) else (false, l)
+  else if fastHasSub opcode ".BFLY" then
+    let j := l ^^^ bval
+    if j ≤ clampLane then (true, j) else (false, l)
+  else
+    -- `SHFL.IDX`
+    let j := (l &&& segMask) ||| (bval &&& (31 ^^^ segMask))
+    if j ≤ clampLane then (true, j) else (false, l)
+
 /-- Exact NVIDIA SASS `BFE` / `BFE.U32` bitfield extract (`pos = desc[7:0], len = desc[15:8]`). -/
 private def evalBfeU32 (x desc : UInt32) (isUnsigned : Bool) : UInt32 :=
   let pos := (desc &&& 0xff).toNat
@@ -675,6 +842,25 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
     | some m => pure m
     | none =>
         -- Unknown predicate: soundly invalidate any destination register/predicate so stale values never leak.
+        if base == "LOP3" || base == "ULOP3" then
+          let mut s1 := st
+          let off := skipPredPrefix ops 0
+          if off ≥ 1 then
+            if let some (_, isUnif, idx) := parsePredToken ops[0]! then
+              if idx < 7 then
+                s1 := if isUnif then { s1 with upVals := s1.upVals.erase idx }
+                      else { s1 with pMasks := s1.pMasks.erase idx }
+          if ops.size > off then
+            if let some dst := parseSassReg ops[off]! then s1 := invalidateDst s1 dst false
+          return s1
+        if base == "SHFL" then
+          let mut s1 := st
+          if ops.size ≥ 1 then
+            if let some (_, isUnif, idx) := parsePredToken ops[0]! then
+              if !isUnif && idx < 7 then s1 := { s1 with pMasks := s1.pMasks.erase idx }
+          if ops.size ≥ 2 then
+            if let some dst := parseSassReg ops[1]! then s1 := invalidateDst s1 dst false
+          return s1
         if base == "ISETP" || base == "UISETP" || base == "VOTEU" || base == "VOTE" then
           if ops.size ≥ 1 then
             if let some (_, isUnif, idx) := parsePredToken ops[0]! then
@@ -723,13 +909,19 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
       if let some dst := parseSassReg ops[0]! then
         return setDst st dst (st.evalOperand ops[1]!)
     return st
-  -- Constant-bank loads: LDC / LDCU / ULDC (handle 64-bit pair writes for `.64`)
+  -- Constant-bank loads: LDC / LDCU / ULDC (track exact `c[0x0][off]` as 1-param affine)
   if base == "LDC" || base == "LDCU" || base == "ULDC" then
     if ops.size ≥ 2 then
       if let some dst := parseSassReg ops[0]! then
+        let srcTok := trimStr ops[1]!
+        let pVal : SassVal :=
+          if fastHasSub srcTok "c[" &&
+             !(fastHasSub srcTok "[R" || fastHasSub srcTok "+R" || fastHasSub srcTok "-R") then
+            .affine srcTok (Array.replicate 32 0) (Array.replicate 32 1) true
+          else .unknown
         if fastHasSub op ".64" then
-          return setDstPair st dst (.unif 0 true) (.unif 0 true)
-        return setDst st dst (.unif 0 true)
+          return setDstPair st dst pVal .unknown
+        return setDst st dst pVal
     return st
   -- VOTEU.ALL / VOTEU.ANY: `VOTEU.ALL UP0, P0`
   if base == "VOTEU" || base == "VOTE" then
@@ -746,16 +938,71 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
                   else false
                 return { st with upVals := st.upVals.insert dstIdx res }
     return st
-  -- IMAD / UIMAD (covers IMAD, IMAD.MOV.U32, IMAD.SHL.U32, IMAD.IADD, IMAD.WIDE)
+  -- SHFL.{IDX,BFLY,UP,DOWN}: `SHFL.<MODE> Pdst, Rd, Ra, b, c`
+  if base == "SHFL" then
+    if ops.size ≥ 5 then
+      let srcV := st.evalOperand ops[2]!
+      let bV := st.evalOperand ops[3]!
+      let cV := st.evalOperand ops[4]!
+      let mut stOut := st
+      -- Compute per-lane `(inBounds, srcLane)` if `b` and `c` are concrete (non-param).
+      let laneMap? : Option (Nat × Array Nat) :=
+        if bV.isParamBase || cV.isParamBase then none
+        else match bV.toVec32, cV.toVec32 with
+          | some bv, some cv => Id.run do
+              let mut pMask : Nat := 0
+              let mut lanes := Array.mkEmpty 32
+              for l in [0:32] do
+                let (ok, srcL) := evalSassShflLane op l bv[l]! cv[l]!
+                if ok then pMask := pMask ||| (1 <<< l)
+                lanes := lanes.push srcL
+              return some (pMask, lanes)
+          | _, _ => none
+      -- Update optional in-bounds predicate destination `ops[0]`.
+      if let some (_, isUnifP, pIdx) := parsePredToken ops[0]! then
+        if !isUnifP && pIdx < 7 then
+          stOut := match laneMap? with
+            | some (pm, _) => { stOut with pMasks := stOut.pMasks.insert pIdx pm }
+            | none         => { stOut with pMasks := stOut.pMasks.erase pIdx }
+      -- Update destination register `ops[1]`.
+      if let some dst := parseSassReg ops[1]! then
+        let res : SassVal :=
+          match srcV with
+          | .unif v pb => .unif v pb
+          | .vec a pb =>
+              match laneMap? with
+              | some (_, lanes) =>
+                  if a.size == 32 then
+                    .vec (Array.ofFn fun (i : Fin 32) => a[lanes[i.val]!]!) pb
+                  else .unknown
+              | none => .unknown
+          | .affine pn baseA coeffA pb =>
+              match laneMap? with
+              | some (_, lanes) =>
+                  if baseA.size == 32 && coeffA.size == 32 then
+                    .affine pn
+                      (Array.ofFn fun (i : Fin 32) => baseA[lanes[i.val]!]!)
+                      (Array.ofFn fun (i : Fin 32) => coeffA[lanes[i.val]!]!)
+                      pb
+                  else .unknown
+              | none => .unknown
+          | .unknown => .unknown
+        return setDst stOut dst res
+      return stOut
+    return st
+  -- IMAD / UIMAD (covers IMAD, IMAD.MOV.U32, IMAD.SHL.U32, IMAD.IADD, IMAD.WIDE, IMAD.HI[.U32])
   if base == "IMAD" || base == "UIMAD" then
     if ops.size ≥ 4 then
       if let some dst := parseSassReg ops[0]! then
-        if fastHasSub op ".HI" then
-          return setDst st dst .unknown
         let a := st.evalOperand ops[1]!
         let b := st.evalOperand ops[2]!
         let c := st.evalOperand ops[3]!
-        let res := SassVal.mapBinary (· + ·) (SassVal.mulZeroAnnihilate a b) c
+        if fastHasSub op ".HI" then
+          if a.isParamBase || b.isParamBase || c.isParamBase then
+            return setDst st dst .unknown
+          let isU := fastHasSub op ".U32"
+          return setDst st dst (SassVal.mapTernary (fun x y z => evalImadHiU32 x y z isU) a b c)
+        let res := SassVal.add (SassVal.mul a b) c
         let s1 := setDst st dst res
         if fastHasSub op ".WIDE" then
           match nextReg? dst with
@@ -767,7 +1014,7 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
   if base == "IADD" || base == "UIADD" || base == "VIADD" || base == "UVIADD" then
     if ops.size ≥ 3 then
       if let some dst := parseSassReg ops[0]! then
-        return setDst st dst (SassVal.mapBinary (· + ·) (st.evalOperand ops[1]!) (st.evalOperand ops[2]!))
+        return setDst st dst (SassVal.add (st.evalOperand ops[1]!) (st.evalOperand ops[2]!))
     return st
   -- IADD3 / UIADD3 (3-input; carry-in `.X` is conservative `.unknown`; skip 0..2 carry-out preds)
   if base == "IADD3" || base == "UIADD3" then
@@ -779,7 +1026,7 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
           let a := st.evalOperand ops[1 + off]!
           let b := st.evalOperand ops[2 + off]!
           let c := st.evalOperand ops[3 + off]!
-          return setDst st dst (SassVal.mapTernary (fun x y z => x + y + z) a b c)
+          return setDst st dst (SassVal.add (SassVal.add a b) c)
     return st
   -- LEA / ULEA:
   --   non-HI: `LEA Rd, [P0,] Ra, Rb, immShift` => `(Ra <<< immShift) + Rb`
@@ -826,8 +1073,7 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
           match parseSassInt ops[3 + off]! with
           | some sh =>
               let shU := UInt32.ofNat (sh.toNat % 32)
-              let shifted := a.mapUnary (fun x => x <<< shU)
-              return setDst st dst (SassVal.mapBinary (· + ·) shifted b)
+              return setDst st dst (SassVal.add (a.shlConst shU) b)
           | none =>
               return setDst st dst .unknown
     return st
@@ -879,19 +1125,40 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
               return setDst st dst res
           | _ => return setDst st dst .unknown
     return st
-  -- LOP3 / ULOP3: `LOP3.LUT Rd, Ra, Rb, Rc, immLut, !PT`
+  -- LOP3 / ULOP3: `LOP3.LUT [Pdst,] Rd, Ra, Rb, Rc, immLut, !PT`
   if base == "LOP3" || base == "ULOP3" then
-    if ops.size ≥ 5 then
-      if let some dst := parseSassReg ops[0]! then
-        let a := st.evalOperand ops[1]!
-        let b := st.evalOperand ops[2]!
-        let c := st.evalOperand ops[3]!
-        match parseSassInt ops[4]! with
+    let off := skipPredPrefix ops 0
+    if ops.size ≥ 5 + off then
+      let a := st.evalOperand ops[1 + off]!
+      let b := st.evalOperand ops[2 + off]!
+      let c := st.evalOperand ops[3 + off]!
+      let res : SassVal :=
+        match parseSassInt ops[4 + off]! with
         | some lutInt =>
             let lut := UInt8.ofNat (lutInt.toNat % 256)
-            return setDst st dst (SassVal.mapTernary (fun x y z => evalLop3U32 x y z lut) a b c)
-        | none =>
-            return setDst st dst .unknown
+            SassVal.mapTernary (fun x y z => evalLop3U32 x y z lut) a b c
+        | none => .unknown
+      let mut s1 := st
+      if let some dst := parseSassReg ops[off]! then
+        s1 := setDst s1 dst res
+      if off ≥ 1 then
+        if let some (_, isUnifP, pIdx) := parsePredToken ops[0]! then
+          if pIdx < 7 then
+            if !res.isParamBase then
+              match res.toVec32 with
+              | some rv =>
+                  let mut pm : Nat := 0
+                  for l in [0:32] do
+                    if rv[l]! != 0 then pm := pm ||| (1 <<< l)
+                  s1 := if isUnifP then { s1 with upVals := s1.upVals.insert pIdx (pm != 0) }
+                        else { s1 with pMasks := s1.pMasks.insert pIdx pm }
+              | none =>
+                  s1 := if isUnifP then { s1 with upVals := s1.upVals.erase pIdx }
+                        else { s1 with pMasks := s1.pMasks.erase pIdx }
+            else
+              s1 := if isUnifP then { s1 with upVals := s1.upVals.erase pIdx }
+                    else { s1 with pMasks := s1.pMasks.erase pIdx }
+      return s1
     return st
   -- SHF / USHF: funnel shift `SHF.L.U32 Rd, Ra, sh, Rb` / `SHF.R.U32.HI Rd, Ra, sh, Rb`
   if base == "SHF" || base == "USHF" then
@@ -901,6 +1168,9 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
         let shv := st.evalOperand ops[2]!
         let hi := st.evalOperand ops[3]!
         if fastHasSub op ".L." then
+          if !fastHasSub op ".HI" then
+            if let .unif sh false := shv then
+              return setDst st dst (lo.shlConst (UInt32.ofNat (sh.toNat % 32)))
           let res := SassVal.mapTernary (fun a sh b =>
             let s := sh.toNat % 32
             if fastHasSub op ".HI" then
@@ -935,24 +1205,43 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
             return setDst st dst (.vec merged (va.isParamBase || vb.isParamBase))
         | _, _ => return setDst st dst .unknown
     return st
-  -- ISETP / UISETP: track warp-active predicate masks on lane-dependent comparisons
+  -- ISETP / UISETP: track warp-active predicate masks on lane-dependent comparisons (with `.AND`/`.OR`/`.XOR` combiner)
   if base == "ISETP" || base == "UISETP" then
     if ops.size ≥ 4 then
       let va := st.evalOperand ops[2]!
       let vb := st.evalOperand ops[3]!
+      let combMask? : Option Nat :=
+        if ops.size ≥ 5 then st.evalGuardMask (parsePredToken ops[4]!)
+        else some fullWarpMask32
+      let mut s1 := st
+      let effMask? : Option Nat := do
+        let m ← evalIsetpMask op va vb
+        let cm ← combMask?
+        if fastHasSub op ".OR" then pure (m ||| cm)
+        else if fastHasSub op ".XOR" then pure (m ^^^ cm)
+        else pure (m &&& cm)
       if let some (neg, isUnif, idx) := parsePredToken ops[0]! then
         if idx < 7 then
-          if let some m := evalIsetpMask op va vb then
-            let eff := if neg then fullWarpMask32 ^^^ m else m
-            if isUnif then
-              return { st with upVals := st.upVals.insert idx (eff != 0) }
-            else
-              return { st with pMasks := st.pMasks.insert idx eff }
-          else
-            if isUnif then
-              return { st with upVals := st.upVals.erase idx }
-            else
-              return { st with pMasks := st.pMasks.erase idx }
+          s1 := match effMask? with
+            | some m =>
+                let eff := if neg then fullWarpMask32 ^^^ m else m
+                if isUnif then { s1 with upVals := s1.upVals.insert idx (eff != 0) }
+                else { s1 with pMasks := s1.pMasks.insert idx eff }
+            | none =>
+                if isUnif then { s1 with upVals := s1.upVals.erase idx }
+                else { s1 with pMasks := s1.pMasks.erase idx }
+      if let some (neg2, isUnif2, idx2) := parsePredToken ops[1]! then
+        if idx2 < 7 then
+          s1 := match effMask? with
+            | some m =>
+                let inv := fullWarpMask32 ^^^ m
+                let eff := if neg2 then fullWarpMask32 ^^^ inv else inv
+                if isUnif2 then { s1 with upVals := s1.upVals.insert idx2 (eff != 0) }
+                else { s1 with pMasks := s1.pMasks.insert idx2 eff }
+            | none =>
+                if isUnif2 then { s1 with upVals := s1.upVals.erase idx2 }
+                else { s1 with pMasks := s1.pMasks.erase idx2 }
+      return s1
     return st
   -- Any other instruction writing a vector/uniform destination register invalidates it
   if !isNonRegWriteOp base then
@@ -1015,180 +1304,381 @@ private def detectSassLoops (instrs : Array SassInstr) : Array (Nat × Nat) := I
 private def pcInLoop (loops : Array (Nat × Nat)) (pc : Nat) : Bool :=
   loops.any fun (lo, hi) => lo ≤ pc && pc ≤ hi
 
+/-! ### 5.5. Basic-Block CFG, Sound Join & Dead-Branch Pruning -/
+
+/-- Sound lattice join of two abstract `SassState`s at a CFG merge point:
+    entries agreeing across both predecessors survive; differing or missing entries drop to `.unknown`. -/
+private def joinSassState (s1 s2 : SassState) : SassState := Id.run do
+  let mut rRegs : Std.HashMap Nat SassVal := {}
+  for (k, v1) in s1.rRegs.toList do
+    if let some v2 := s2.rRegs.get? k then
+      if v1 == v2 then rRegs := rRegs.insert k v1
+  let mut urRegs : Std.HashMap Nat SassVal := {}
+  for (k, v1) in s1.urRegs.toList do
+    if let some v2 := s2.urRegs.get? k then
+      if v1 == v2 then urRegs := urRegs.insert k v1
+  let mut pMasks : Std.HashMap Nat Nat := {}
+  for (k, m1) in s1.pMasks.toList do
+    if let some m2 := s2.pMasks.get? k then
+      if m1 == m2 then pMasks := pMasks.insert k m1
+  let mut upVals : Std.HashMap Nat Bool := {}
+  for (k, b1) in s1.upVals.toList do
+    if let some b2 := s2.upVals.get? k then
+      if b1 == b2 then upVals := upVals.insert k b1
+  return {
+    rRegs, urRegs, pMasks, upVals,
+    seenCondBranch := s1.seenCondBranch || s2.seenCondBranch
+  }
+
+/-- Merge `incoming` into an optional accumulated block-entry state. -/
+private def mergeIntoOpt (cur : Option SassState) (inc : SassState) : Option SassState :=
+  match cur with
+  | none    => some inc
+  | some s0 => some (joinSassState s0 inc)
+
+/-- Extract `(targetPc?, hasFallthrough, condPred?)` for a block terminator (`BRA`/`EXIT`/`RET`). -/
+private def analyzeTerminator (ins : SassInstr) :
+    Option (Option Nat × Bool × Option (Bool × Bool × Nat)) :=
+  let b := ins.baseOp
+  if b == "EXIT" || b == "RET" then
+    let cond? := ins.guard
+    some (none, cond?.isSome, cond?)
+  else if b == "BRA" then
+    let tgt? : Option Nat :=
+      if ins.operands.size ≥ 1 then
+        match parseSassInt ins.operands[ins.operands.size - 1]! with
+        | some k => if k ≥ 0 then some k.toNat else none
+        | none   => none
+      else none
+    -- `BRA.U [!]UP0, 0x...` carries its uniform predicate in operand 0; `@P0 BRA 0x...` in `ins.guard`.
+    let cond? : Option (Bool × Bool × Nat) :=
+      match ins.guard with
+      | some g => some g
+      | none   => if ins.operands.size ≥ 2 then parsePredToken ins.operands[0]! else none
+    let falls := cond?.isSome || fastHasSub ins.opcode ".DIV"
+    some (tgt?, falls, cond?)
+  else
+    none
+
+/-- Refine a uniform predicate (`UP0..UP6`) along the taken or fallthrough edge of a conditional branch. -/
+private def refineUnifPred (st : SassState) (pred? : Option (Bool × Bool × Nat))
+    (taken : Bool) : SassState :=
+  match pred? with
+  | some (neg, true, idx) =>
+      if idx < 7 then
+        let val := if taken then !neg else neg
+        { st with upVals := st.upVals.insert idx val }
+      else st
+  | _ => st
+
+/-- Split a SASS instruction array into basic blocks `(blocks, pcToBlockIdx)` at `BRA` targets
+    and immediately after `BRA`/`EXIT`/`RET` terminators. -/
+private def buildSassBlocks (instrs : Array SassInstr) :
+    Array (Array SassInstr) × Std.HashMap Nat Nat := Id.run do
+  if instrs.isEmpty then return (#[], {})
+  let mut pcToIdx : Std.HashMap Nat Nat := {}
+  for i in [0:instrs.size] do
+    pcToIdx := pcToIdx.insert instrs[i]!.pc i
+  let mut isLeader : Array Bool := Array.replicate instrs.size false
+  isLeader := isLeader.set! 0 true
+  for i in [0:instrs.size] do
+    let ins := instrs[i]!
+    if let some (tgt?, _, _) := analyzeTerminator ins then
+      if let some tpc := tgt? then
+        if let some tidx := pcToIdx.get? tpc then
+          isLeader := isLeader.set! tidx true
+      if i + 1 < instrs.size then
+        isLeader := isLeader.set! (i + 1) true
+  let mut blocks : Array (Array SassInstr) := #[]
+  let mut pcToBlk : Std.HashMap Nat Nat := {}
+  let mut cur : Array SassInstr := #[]
+  for i in [0:instrs.size] do
+    if i > 0 && isLeader[i]! && !cur.isEmpty then
+      let bIdx := blocks.size
+      pcToBlk := pcToBlk.insert cur[0]!.pc bIdx
+      blocks := blocks.push cur
+      cur := #[]
+    cur := cur.push instrs[i]!
+  if !cur.isEmpty then
+    let bIdx := blocks.size
+    pcToBlk := pcToBlk.insert cur[0]!.pc bIdx
+    blocks := blocks.push cur
+  return (blocks, pcToBlk)
+
+/-- Resolve a `SassVal` to concrete 32-lane addresses `(addrsU32, isUniformAddr)` when either
+    concrete or uniform-coefficient affine (uniform constant-bank base offset). -/
+private def resolveConcreteAddr? (mask : Nat) (aval : SassVal) : Option (Array UInt32 × Bool) :=
+  match aval with
+  | .unif v _ => some (Array.replicate 32 v, true)
+  | .vec a _  => if a.size == 32 then some (a, false) else none
+  | .affine _ base coeff _ =>
+      if base.size == 32 && coeff.size == 32 && SassVal.uniformOnMask mask coeff then
+        some (base, SassVal.uniformOnMask mask base)
+      else none
+  | .unknown => none
+
 /-! ### 6. Main SASS Kernel & File Auditor -/
 
-/-- Audit one parsed SASS function and produce bank-conflict, coalescing, and anti-pattern findings. -/
+/-- Audit one parsed SASS function and produce bank-conflict, parametric, coalescing, and anti-pattern findings. -/
 def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal : Bool := false) :
     SassKernelResult := Id.run do
   let mut instrs : Array SassInstr := #[]
+  let mut curFile : Option String := none
+  let mut curLine : Option Nat := none
   for ln in lines do
-    if let some ins := parseSassLine ln then
+    if let some (sf, sl) := parseLineInfoComment ln then
+      curFile := some sf
+      curLine := some sl
+    else if let some ins := parseSassLine ln curFile curLine then
       instrs := instrs.push ins
   let loops := detectSassLoops instrs
-  let mut st : SassState := {}
+  let (blocks, pcToBlk) := buildSassBlocks instrs
+  let numBlks := blocks.size
+  -- Forward DAG dataflow tables: feasible incoming states + structural fallback for warpspecialized blocks.
+  let mut feasIn   : Array (Option SassState) := Array.replicate numBlks none
+  let mut structIn : Array (Option SassState) := Array.replicate numBlks none
+  if numBlks > 0 then
+    feasIn := feasIn.set! 0 (some {})
+    structIn := structIn.set! 0 (some {})
+
   let mut sites : Array SassSiteResult := #[]
+  let mut parametricSites : Array SassParamSiteResult := #[]
   let mut globalSites : Array SassGlobalSiteResult := #[]
   let mut stats : SassPatternStats := {}
   let mut conflictSites : Nat := 0
   let mut unresolvedSites : Nat := 0
   let mut errorSites : Nat := 0
   let mut warnings : Array String := #[]
-  -- Track previous LDS/STS `(pc, sampleAddrs)` to flag `ptxas` split-load patterns
-  let mut prevLds32 : Option (Nat × Array Nat) := none
-  -- Track whether conditional branch / warp-leader election has occurred (guards uniform `STS [UR*]`)
-  let mut seenCondBranch : Bool := false
 
-  for ins in instrs do
-    -- Skip statically dead `@!PT` / `@!UPT` hardware delay/padding ops (e.g. `@!PT LDS RZ, [RZ]`)
-    let deadGuard :=
-      match ins.guard with
-      | some (true, _, 7) => true
-      | _ => false
-    if deadGuard then continue
-    let inLoop := pcInLoop loops ins.pc
-    let b := ins.baseOp
-    let op := ins.opcode
-    if b == "BRA" || b == "ELECT" || b == "BSSY" || b == "BSYNC" then
-      seenCondBranch := true
+  for bi in [0:numBlks] do
+    let blk := blocks[bi]!
+    let mut st : SassState :=
+      match feasIn[bi]! with
+      | some s => s
+      | none   => (structIn[bi]!).getD {}
+    -- Track previous LDS/STS `(pc, sampleAddrs)` within a basic block to flag `ptxas` split-load patterns.
+    let mut prevLds32 : Option (Nat × Array Nat) := none
 
-    -- Update `sass-king` pattern counters
-    if b == "LDS" then
-      match sassLdsStsWidth op with
-      | .b128 => stats := { stats with lds128 := stats.lds128 + 1 }
-      | .b64  => stats := { stats with lds64 := stats.lds64 + 1 }
-      | .b16  => stats := { stats with lds16 := stats.lds16 + 1 }
-      | .b8   => stats := { stats with lds8 := stats.lds8 + 1 }
-      | _     => stats := { stats with lds32 := stats.lds32 + 1 }
-    else if b == "STS" then
-      match sassLdsStsWidth op with
-      | .b128 => stats := { stats with sts128 := stats.sts128 + 1 }
-      | .b64  => stats := { stats with sts64 := stats.sts64 + 1 }
-      | .b16  => stats := { stats with sts16 := stats.sts16 + 1 }
-      | .b8   => stats := { stats with sts8 := stats.sts8 + 1 }
-      | _     => stats := { stats with sts32 := stats.sts32 + 1 }
-    else if b == "LDSM" then stats := { stats with ldsm := stats.ldsm + 1 }
-    else if b == "STSM" then stats := { stats with stsm := stats.stsm + 1 }
-    else if b == "LDGSTS" then stats := { stats with ldgsts := stats.ldgsts + 1 }
-    else if b == "ATOMS" || b == "REDS" then stats := { stats with atoms := stats.atoms + 1 }
-    else if b == "LDG" then
-      if fastHasSub op ".128" then stats := { stats with ldg128 := stats.ldg128 + 1 }
-      else if fastHasSub op ".64" then stats := { stats with ldg64 := stats.ldg64 + 1 }
-      else stats := { stats with ldg32 := stats.ldg32 + 1 }
-    else if b == "STG" then
-      if fastHasSub op ".128" then stats := { stats with stg128 := stats.stg128 + 1 }
-      else if fastHasSub op ".64" then stats := { stats with stg64 := stats.stg64 + 1 }
-      else stats := { stats with stg32 := stats.stg32 + 1 }
-    else if b == "LDL" then
-      stats := { stats with ldlSpills := stats.ldlSpills + 1,
-                            hotSpills := stats.hotSpills + (if inLoop then 1 else 0) }
-    else if b == "STL" then
-      stats := { stats with stlSpills := stats.stlSpills + 1,
-                            hotSpills := stats.hotSpills + (if inLoop then 1 else 0) }
-    else if b == "MUFU" then stats := { stats with mufuOps := stats.mufuOps + 1 }
-    else if b == "CALL" then stats := { stats with localCalls := stats.localCalls + 1 }
-    else if b == "HMMA" || b == "QMMA" || b == "OMMA" || b == "IMMA" || b == "DMMA" ||
-            fastHasSub b "WGMMA" || fastHasSub b "UTCMMA" || fastHasSub b "UTCQMMA" then
-      stats := { stats with mmaOps := stats.mmaOps + 1 }
+    for ins in blk do
+      -- Skip statically dead `@!PT` / `@!UPT` hardware delay/padding ops (e.g. `@!PT LDS RZ, [RZ]`)
+      let deadGuard :=
+        match ins.guard with
+        | some (true, _, 7) => true
+        | _ => false
+      if deadGuard then continue
+      let inLoop := pcInLoop loops ins.pc
+      let b := ins.baseOp
+      let op := ins.opcode
+      if b == "BRA" || b == "ELECT" || b == "BSSY" || b == "BSYNC" then
+        st := { st with seenCondBranch := true }
 
-    -- Audit shared-memory access sites
-    if let some (kind, width) := classifySassSmemOp op b then
-      -- Locate the `[...]` address operand
-      let addrOp? := ins.operands.find? (fun tok => fastHasSub tok "[")
-      -- Hardware-accurate pointer-lane mask for `LDSM`/`STSM`: x1 uses lanes 0..7, x2 uses lanes 0..15.
-      let rawMask := st.guardMask ins.guard
-      let mask :=
-        match width with
-        | .ldmatrix_x1 => rawMask &&& 0xff
-        | .ldmatrix_x2 => rawMask &&& 0xffff
-        | _ => rawMask
-      let actLanes := popcount32 mask
-      match addrOp? with
-      | some addrTok =>
-          let aval := evalMemAddr st addrTok
-          match aval.toVec32 with
-          | some addrsU32 =>
-              let addrsNat := addrsU32.map UInt32.toNat
-              let (bcf, mw, ex) := fastMaskedBankStatsArr kind width mask addrsNat
-              let alignBytes := width.bytesPerAccess
-              let mut mis := false
-              for i in [0:32] do
-                if mask.testBit i && alignBytes > 1 && addrsNat[i]! % alignBytes != 0 then
-                  mis := true
-              let isUnifAddr :=
-                match aval with
-                | .unif _ _ => true
-                | _ => false
-              let wr :=
-                if kind == .store then
-                  if isUnifAddr && (seenCondBranch || ins.guard.isSome) then false
-                  else !fastCheckMaskedWarpByteWriteRaceFreeArr width mask addrsNat
-                else false
-              if !bcf then conflictSites := conflictSites + 1
-              if mis || wr then errorSites := errorSites + 1
-              -- Detect split `LDS.32` pairs (e.g. `FBGEMM#6979` broken `LDS.64` alignment)
-              if b == "LDS" && width == .b32 then
-                match prevLds32 with
-                | some (prevPc, prevAddrs) =>
-                    let mut allAdj4 := true
-                    for i in [0:32] do
-                      if addrsNat[i]! != prevAddrs[i]! + 4 then allAdj4 := false
-                    if allAdj4 && ins.pc ≤ prevPc + 0x40 then
-                      warnings := warnings.push s!"pc=0x{Nat.toDigits 16 prevPc |> String.ofList}/0x{Nat.toDigits 16 ins.pc |> String.ofList}: consecutive 32-bit `LDS` at +4B offset (possible `ptxas` `LDS.64` de-vectorization)"
-                | none => pure ()
-                prevLds32 := some (ins.pc, addrsNat)
-              else
-                prevLds32 := none
-              sites := sites.push {
-                pc := ins.pc, opcode := op, kind, accessWidth := width,
-                activeMask := mask, activeLanes := actLanes, inLoop,
-                sampleAddrs := addrsNat, bankConflictFree := bcf,
-                maxWay := mw, excessWavefronts := ex,
-                misaligned := mis, writeRace := wr,
-                hasParamBase := aval.isParamBase, resolved := true
-              }
-          | none =>
-              unresolvedSites := unresolvedSites + 1
-              sites := sites.push {
-                pc := ins.pc, opcode := op, kind, accessWidth := width,
-                activeMask := mask, activeLanes := actLanes, inLoop,
-                sampleAddrs := #[], bankConflictFree := true,
-                maxWay := 1, excessWavefronts := 0,
-                misaligned := false, writeRace := false,
-                hasParamBase := false, resolved := false
-              }
-      | none =>
-          unresolvedSites := unresolvedSites + 1
+      -- Update `sass-king` pattern counters
+      if b == "LDS" then
+        match sassLdsStsWidth op with
+        | .b128 => stats := { stats with lds128 := stats.lds128 + 1 }
+        | .b64  => stats := { stats with lds64 := stats.lds64 + 1 }
+        | .b16  => stats := { stats with lds16 := stats.lds16 + 1 }
+        | .b8   => stats := { stats with lds8 := stats.lds8 + 1 }
+        | _     => stats := { stats with lds32 := stats.lds32 + 1 }
+      else if b == "STS" then
+        match sassLdsStsWidth op with
+        | .b128 => stats := { stats with sts128 := stats.sts128 + 1 }
+        | .b64  => stats := { stats with sts64 := stats.sts64 + 1 }
+        | .b16  => stats := { stats with sts16 := stats.sts16 + 1 }
+        | .b8   => stats := { stats with sts8 := stats.sts8 + 1 }
+        | _     => stats := { stats with sts32 := stats.sts32 + 1 }
+      else if b == "LDSM" then stats := { stats with ldsm := stats.ldsm + 1 }
+      else if b == "STSM" then stats := { stats with stsm := stats.stsm + 1 }
+      else if b == "LDGSTS" then stats := { stats with ldgsts := stats.ldgsts + 1 }
+      else if b == "ATOMS" || b == "REDS" then stats := { stats with atoms := stats.atoms + 1 }
+      else if b == "LDG" then
+        if fastHasSub op ".128" then stats := { stats with ldg128 := stats.ldg128 + 1 }
+        else if fastHasSub op ".64" then stats := { stats with ldg64 := stats.ldg64 + 1 }
+        else stats := { stats with ldg32 := stats.ldg32 + 1 }
+      else if b == "STG" then
+        if fastHasSub op ".128" then stats := { stats with stg128 := stats.stg128 + 1 }
+        else if fastHasSub op ".64" then stats := { stats with stg64 := stats.stg64 + 1 }
+        else stats := { stats with stg32 := stats.stg32 + 1 }
+      else if b == "LDL" then
+        stats := { stats with ldlSpills := stats.ldlSpills + 1,
+                              hotSpills := stats.hotSpills + (if inLoop then 1 else 0) }
+      else if b == "STL" then
+        stats := { stats with stlSpills := stats.stlSpills + 1,
+                              hotSpills := stats.hotSpills + (if inLoop then 1 else 0) }
+      else if b == "MUFU" then stats := { stats with mufuOps := stats.mufuOps + 1 }
+      else if b == "CALL" then stats := { stats with localCalls := stats.localCalls + 1 }
+      else if b == "HMMA" || b == "QMMA" || b == "OMMA" || b == "IMMA" || b == "DMMA" ||
+              fastHasSub b "WGMMA" || fastHasSub b "UTCMMA" || fastHasSub b "UTCQMMA" then
+        stats := { stats with mmaOps := stats.mmaOps + 1 }
 
-    -- Optional global-memory 32B sector coalescing audit
-    if checkGlobal then
-      if let some (isSt, bpl) := classifySassGlobalOp op b then
+      -- Audit shared-memory access sites
+      if let some (kind, width) := classifySassSmemOp op b then
         let addrOp? := ins.operands.find? (fun tok => fastHasSub tok "[")
+        -- Hardware-accurate pointer-lane mask for `LDSM`/`STSM`: x1 uses lanes 0..7, x2 uses lanes 0..15.
+        let rawMask := st.guardMask ins.guard
+        let mask :=
+          match width with
+          | .ldmatrix_x1 => rawMask &&& 0xff
+          | .ldmatrix_x2 => rawMask &&& 0xffff
+          | _ => rawMask
+        let actLanes := popcount32 mask
         match addrOp? with
         | some addrTok =>
             let aval := evalMemAddr st addrTok
-            match aval.toVec32 with
-            | some addrsU32 =>
+            match resolveConcreteAddr? mask aval with
+            | some (addrsU32, isUnifAddr) =>
                 let addrsNat := addrsU32.map UInt32.toNat
-                let fn : Fin 32 → Nat := fun l => addrsNat[l.val]!
-                let secs := (touchedSectors bpl fn).length
-                let opt := optimalSectorCount bpl
-                globalSites := globalSites.push {
-                  pc := ins.pc, opcode := op, isStore := isSt,
-                  bytesPerLane := bpl, inLoop,
-                  distinctSectors := secs, optimalSectors := opt,
-                  coalesced := secs ≤ opt, resolved := true
+                let (bcf, mw, ex) := fastMaskedBankStatsArr kind width mask addrsNat
+                let alignBytes := width.bytesPerAccess
+                let mut mis := false
+                for i in [0:32] do
+                  if mask.testBit i && alignBytes > 1 && addrsNat[i]! % alignBytes != 0 then
+                    mis := true
+                let wr :=
+                  if kind == .store then
+                    if isUnifAddr && (st.seenCondBranch || ins.guard.isSome) then false
+                    else !fastCheckMaskedWarpByteWriteRaceFreeArr width mask addrsNat
+                  else false
+                if !bcf then conflictSites := conflictSites + 1
+                if mis || wr then errorSites := errorSites + 1
+                -- Detect split `LDS.32` pairs (e.g. `FBGEMM#6979` broken `LDS.64` alignment)
+                if b == "LDS" && width == .b32 then
+                  match prevLds32 with
+                  | some (prevPc, prevAddrs) =>
+                      let mut allAdj4 := true
+                      for i in [0:32] do
+                        if addrsNat[i]! != prevAddrs[i]! + 4 then allAdj4 := false
+                      if allAdj4 && ins.pc ≤ prevPc + 0x40 then
+                        warnings := warnings.push s!"pc=0x{Nat.toDigits 16 prevPc |> String.ofList}/0x{Nat.toDigits 16 ins.pc |> String.ofList}: consecutive 32-bit `LDS` at +4B offset (possible `ptxas` `LDS.64` de-vectorization)"
+                  | none => pure ()
+                  prevLds32 := some (ins.pc, addrsNat)
+                else
+                  prevLds32 := none
+                sites := sites.push {
+                  pc := ins.pc, opcode := op, kind, accessWidth := width,
+                  activeMask := mask, activeLanes := actLanes, inLoop,
+                  sampleAddrs := addrsNat, bankConflictFree := bcf,
+                  maxWay := mw, excessWavefronts := ex,
+                  misaligned := mis, writeRace := wr,
+                  hasParamBase := aval.isParamBase, resolved := true,
+                  sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
                 }
             | none =>
-                globalSites := globalSites.push {
-                  pc := ins.pc, opcode := op, isStore := isSt,
-                  bytesPerLane := bpl, inLoop,
-                  distinctSectors := 0, optimalSectors := optimalSectorCount bpl,
-                  coalesced := true, resolved := false
-                }
-        | none => pure ()
+                -- Check if `aval` is a 1-parameter strided affine `c[0x0][off]` expression;
+                -- verify universally over all `P : Nat` via mod-128B periodicity (`Parametric.lean`).
+                match aval with
+                | .affine pname baseA coeffA _ =>
+                    if baseA.size == 32 && coeffA.size == 32 then
+                      let alignReq := width.bytesPerAccess
+                      let evalAt (pVal : Nat) (l : Fin 32) : Nat :=
+                        (baseA[l.val]! + coeffA[l.val]! * UInt32.ofNat pVal).toNat
+                      let allAlignedAt (pVal : Nat) : Bool := Id.run do
+                        for li in [0:32] do
+                          if mask.testBit li then
+                            if (baseA[li]! + coeffA[li]! * UInt32.ofNat pVal).toNat % alignReq != 0 then
+                              return false
+                        return true
+                      let paramStep :=
+                        (([1, 2, 4, 8, 16] : List Nat).find? (fun s => allAlignedAt (128 + s))).getD (max 4 alignReq)
+                      let coeffGcd := Id.run do
+                        let mut g : Nat := 128
+                        for li in [0:32] do
+                          if mask.testBit li then g := Nat.gcd g coeffA[li]!.toNat
+                        return max 1 g
+                      let effPeriod := max paramStep (128 / coeffGcd)
+                      let analysis := analyzeNvidiaSymbolicParam pname kind width mask evalAt paramStep effPeriod
+                      parametricSites := parametricSites.push {
+                        pc := ins.pc, opcode := op, kind, accessWidth := width,
+                        accessBytes := alignReq, isStore := kind == .store,
+                        activeMask := mask, activeLanes := actLanes, inLoop,
+                        paramName := analysis.paramName, modulus := analysis.modulus,
+                        alignStep := analysis.alignStep, verdict := analysis.verdict,
+                        precondition := analysis.precondition,
+                        goodResidues := analysis.goodResidues, badResidues := analysis.badResidues,
+                        worstWay := analysis.worstWay, worstWitness := analysis.worstWitness,
+                        sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+                      }
+                    else
+                      unresolvedSites := unresolvedSites + 1
+                      sites := sites.push {
+                        pc := ins.pc, opcode := op, kind, accessWidth := width,
+                        activeMask := mask, activeLanes := actLanes, inLoop,
+                        sampleAddrs := #[], bankConflictFree := true,
+                        maxWay := 1, excessWavefronts := 0,
+                        misaligned := false, writeRace := false,
+                        hasParamBase := false, resolved := false,
+                        sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+                      }
+                | _ =>
+                    unresolvedSites := unresolvedSites + 1
+                    sites := sites.push {
+                      pc := ins.pc, opcode := op, kind, accessWidth := width,
+                      activeMask := mask, activeLanes := actLanes, inLoop,
+                      sampleAddrs := #[], bankConflictFree := true,
+                      maxWay := 1, excessWavefronts := 0,
+                      misaligned := false, writeRace := false,
+                      hasParamBase := false, resolved := false,
+                      sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+                    }
+        | none =>
+            unresolvedSites := unresolvedSites + 1
 
-    -- Advance register / predicate state
-    st := stepSassState st ins
+      -- Optional global-memory 32B sector coalescing audit
+      if checkGlobal then
+        if let some (isSt, bpl) := classifySassGlobalOp op b then
+          let addrOp? := ins.operands.find? (fun tok => fastHasSub tok "[")
+          match addrOp? with
+          | some addrTok =>
+              let aval := evalMemAddr st addrTok
+              match resolveConcreteAddr? fullWarpMask32 aval with
+              | some (addrsU32, _) =>
+                  let addrsNat := addrsU32.map UInt32.toNat
+                  let fn : Fin 32 → Nat := fun l => addrsNat[l.val]!
+                  let secs := (touchedSectors bpl fn).length
+                  let opt := optimalSectorCount bpl
+                  globalSites := globalSites.push {
+                    pc := ins.pc, opcode := op, isStore := isSt,
+                    bytesPerLane := bpl, inLoop,
+                    distinctSectors := secs, optimalSectors := opt,
+                    coalesced := secs ≤ opt, resolved := true,
+                    sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+                  }
+              | none =>
+                  globalSites := globalSites.push {
+                    pc := ins.pc, opcode := op, isStore := isSt,
+                    bytesPerLane := bpl, inLoop,
+                    distinctSectors := 0, optimalSectors := optimalSectorCount bpl,
+                    coalesced := true, resolved := false,
+                    sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+                  }
+          | none => pure ()
+
+      -- Advance register / predicate state
+      st := stepSassState st ins
+
+    -- Propagate block-exit state along forward CFG edges (ignoring back-edges to preserve loop-entry state).
+    let term? := if blk.isEmpty then none else analyzeTerminator blk[blk.size - 1]!
+    match term? with
+    | none =>
+        if bi + 1 < numBlks then
+          feasIn := feasIn.set! (bi + 1) (mergeIntoOpt feasIn[bi + 1]! st)
+          structIn := structIn.set! (bi + 1) (mergeIntoOpt structIn[bi + 1]! st)
+    | some (tgt?, falls, cond?) =>
+        let gMask? := st.evalGuardMask cond?
+        let takenFeasible := match gMask? with | some 0 => false | _ => true
+        let fallFeasible := falls && (match gMask? with | some m => m != fullWarpMask32 | none => true)
+        if let some tpc := tgt? then
+          if let some dstBlk := pcToBlk.get? tpc then
+            if dstBlk > bi then
+              let stTaken := refineUnifPred st cond? true
+              structIn := structIn.set! dstBlk (mergeIntoOpt structIn[dstBlk]! stTaken)
+              if takenFeasible then
+                feasIn := feasIn.set! dstBlk (mergeIntoOpt feasIn[dstBlk]! stTaken)
+        if falls && bi + 1 < numBlks then
+          let stFall := refineUnifPred st cond? false
+          structIn := structIn.set! (bi + 1) (mergeIntoOpt structIn[bi + 1]! stFall)
+          if fallFeasible then
+            feasIn := feasIn.set! (bi + 1) (mergeIntoOpt feasIn[bi + 1]! stFall)
 
   if stats.hotSpills > 0 then
     warnings := warnings.push s!"PATTERN-09: {stats.hotSpills} local-memory register spill op(s) (`LDL`/`STL`) inside detected loop(s)"
@@ -1197,7 +1687,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
 
   return {
     name, arch, totalInstrs := instrs.size,
-    sites, globalSites, stats,
+    sites, parametricSites, globalSites, stats,
     conflictSites, unresolvedSites, errorSites, warnings
   }
 
@@ -1270,6 +1760,43 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
 
 /-! ### 8. JSON Serialization -/
 
+private def optJsonStr : Option String → String
+  | some s => s!"\"{jsonEscape s}\""
+  | none   => "null"
+
+private def optJsonNat : Option Nat → String
+  | some n => toString n
+  | none   => "null"
+
+private def sassParamSiteToJson (p : SassParamSiteResult) : String :=
+  let kindStr := match p.kind with | .load => "load" | .store => "store" | .atomic => "atomic"
+  let goodJson := "[" ++ String.intercalate "," (p.goodResidues.map toString) ++ "]"
+  let badJson := "[" ++ String.intercalate "," (p.badResidues.map toString) ++ "]"
+  "{" ++
+  s!"\"pc\":{p.pc}," ++
+  s!"\"opcode\":\"{jsonEscape p.opcode}\"," ++
+  s!"\"kind\":\"{kindStr}\"," ++
+  s!"\"access_bytes\":{p.accessBytes}," ++
+  s!"\"is_store\":{p.isStore}," ++
+  s!"\"active_mask\":{p.activeMask}," ++
+  s!"\"active_lanes\":{p.activeLanes}," ++
+  s!"\"in_loop\":{p.inLoop}," ++
+  s!"\"param_name\":\"{jsonEscape p.paramName}\"," ++
+  s!"\"param2_name\":null," ++
+  s!"\"modulus\":{p.modulus}," ++
+  s!"\"align_step\":{p.alignStep}," ++
+  s!"\"periodicity_proved\":true," ++
+  s!"\"proof_method\":\"periodic_exact\"," ++
+  s!"\"verdict\":\"{p.verdict.toStr}\"," ++
+  s!"\"precondition\":\"{jsonEscape p.precondition}\"," ++
+  s!"\"good_residues\":{goodJson}," ++
+  s!"\"bad_residues\":{badJson}," ++
+  s!"\"worst_way\":{p.worstWay}," ++
+  s!"\"worst_witness\":{optJsonNat p.worstWitness}," ++
+  s!"\"source_file\":{optJsonStr p.sourceFile}," ++
+  s!"\"source_line\":{optJsonNat p.sourceLine}" ++
+  "}"
+
 def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let siteJsons := k.sites.toList.map fun s =>
     let isSt := s.kind == .store
@@ -1286,8 +1813,11 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"max_way\":{s.maxWay}," ++
     s!"\"excess_wavefronts\":{s.excessWavefronts}," ++
     s!"\"misaligned\":{s.misaligned}," ++
-    s!"\"write_race\":{s.writeRace}" ++
+    s!"\"write_race\":{s.writeRace}," ++
+    s!"\"source_file\":{optJsonStr s.sourceFile}," ++
+    s!"\"source_line\":{optJsonNat s.sourceLine}" ++
     "}"
+  let paramJsons := k.parametricSites.toList.map sassParamSiteToJson
   let mut errList : List String := []
   for s in k.sites do
     let pcHex := String.ofList (Nat.toDigits 16 s.pc)
@@ -1306,7 +1836,9 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"resolved\":{g.resolved}," ++
     s!"\"distinct_sectors\":{g.distinctSectors}," ++
     s!"\"optimal_sectors\":{g.optimalSectors}," ++
-    s!"\"coalesced\":{g.coalesced}" ++
+    s!"\"coalesced\":{g.coalesced}," ++
+    s!"\"source_file\":{optJsonStr g.sourceFile}," ++
+    s!"\"source_line\":{optJsonNat g.sourceLine}" ++
     "}"
   let warnJsons := k.warnings.toList.map (fun w => s!"\"{jsonEscape w}\"")
   let st := k.stats
@@ -1314,7 +1846,9 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let opsB64 := st.lds64 + st.sts64
   let opsB128 := st.lds128 + st.sts128 + st.ldsm + st.stsm + st.ldgsts
   let spillOps := st.ldlSpills + st.stlSpills
-  let resolvedCnt := k.sites.size - k.unresolvedSites
+  let resolvedConcrete := k.sites.size - k.unresolvedSites
+  let totalSmemSites := k.sites.size + k.parametricSites.size
+  let resolvedTotal := resolvedConcrete + k.parametricSites.size
   let statsJson :=
     "{" ++
     s!"\"lds_32\":{st.lds32},\"lds_64\":{st.lds64},\"lds_128\":{st.lds128}," ++
@@ -1326,6 +1860,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"mufu\":{st.mufuOps},\"local_calls\":{st.localCalls},\"mma\":{st.mmaOps}" ++
     "}"
   let sitesArr := "[" ++ String.intercalate "," siteJsons ++ "]"
+  let paramArr := "[" ++ String.intercalate "," paramJsons ++ "]"
   return "{" ++
     s!"\"name\":\"{jsonEscape k.name}\"," ++
     s!"\"arch\":\"{jsonEscape k.arch}\"," ++
@@ -1333,9 +1868,9 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"conflict_sites\":{k.conflictSites}," ++
     s!"\"unresolved_sites\":{k.unresolvedSites}," ++
     s!"\"error_sites\":{k.errorSites}," ++
-    s!"\"smem_sites_total\":{k.sites.size}," ++
-    s!"\"smem_sites_sliced\":{resolvedCnt}," ++
-    s!"\"resolved_sites\":{resolvedCnt}," ++
+    s!"\"smem_sites_total\":{totalSmemSites}," ++
+    s!"\"smem_sites_sliced\":{resolvedConcrete}," ++
+    s!"\"resolved_sites\":{resolvedTotal}," ++
     s!"\"smem_sites_bank_conflicts\":{k.conflictSites}," ++
     s!"\"smem_ops_b32\":{opsB32}," ++
     s!"\"smem_ops_b64\":{opsB64}," ++
@@ -1344,6 +1879,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"errors\":[{String.intercalate "," errJsons}]," ++
     s!"\"stats\":{statsJson}," ++
     s!"\"sites\":{sitesArr}," ++
+    s!"\"parametric_sites\":{paramArr}," ++
     s!"\"global_sites\":[{String.intercalate "," gJsons}]," ++
     s!"\"warnings\":[{String.intercalate "," warnJsons}]" ++
     "}"
