@@ -1385,3 +1385,34 @@ def test_sass_predicated_r2ur_invalidates_stale_ur_descriptor(tmp_path: Path):
     k = json.loads(r.stdout)["kernels"][0]
     assert k["error_sites"] == 0
     assert k["descriptor_sites"][0]["status"] == "unresolved"
+
+
+def test_sass_idempotent_shfl_bfly_reduction_sts_vs_real_write_race(tmp_path: Path):
+    """Post-`SHFL.BFLY` identical-value warp/sub-warp reduction `STS` is idempotent; partial/non-reduced collides."""
+    sass = """
+	code for sm_90a
+		Function : triton_bfly_reduction_sts
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LOP3.LUT R11, R0, 0x18, RZ, 0xc0, !PT ;
+        /*0020*/  SHFL.BFLY PT, R7, R6, 0x4, 0x1f ;
+        /*0030*/  FADD R7, R6, R7 ;
+        /*0040*/  SHFL.BFLY PT, R4, R7, 0x2, 0x1f ;
+        /*0050*/  FADD R10, R7, R4 ;
+        /*0060*/  SHFL.BFLY PT, R13, R10, 0x1, 0x1f ;
+        /*0070*/  FADD R13, R10, R13 ;
+        /*0080*/  STS [R11], R13 ;
+        /*0090*/  STS [R11], R10 ;
+        /*00a0*/  STS [R11], R0 ;
+        /*00b0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 1
+    k = json.loads(r.stdout)["kernels"][0]
+    # pc=0x80: R13 reduced across XOR bits 4|2|1 = 0x7 matching 8-lane groups (R11 = tid & 0x18) -> idempotent!
+    # pc=0x90: R10 only reduced across XOR bits 4|2 = 0x6 (missing bit 0!) -> REAL write race!
+    # pc=0xa0: R0 = tid.x (not reduced at all) -> REAL write race!
+    assert len(k["sites"]) == 3
+    assert k["sites"][0]["pc"] == 0x80 and k["sites"][0]["write_race"] is False
+    assert k["sites"][1]["pc"] == 0x90 and k["sites"][1]["write_race"] is True
+    assert k["sites"][2]["pc"] == 0xa0 and k["sites"][2]["write_race"] is True
+    assert k["error_sites"] == 2

@@ -824,15 +824,17 @@ def mul (x y : SassVal) : SassVal :=
 end SassVal
 
 private structure SassState where
-  rRegs          : Std.HashMap Nat SassVal     := {}
-  urRegs         : Std.HashMap Nat SassVal     := {}
-  urKb           : Std.HashMap Nat KnownBits32 := {}  -- 32-bit known bits for `UR0..UR63`
-  pMasks         : Std.HashMap Nat Nat         := {}  -- P0..P6 32-lane active masks
-  upVals         : Std.HashMap Nat Bool        := {}  -- UP0..UP6 uniform predicates
-  localMem       : Std.HashMap Nat SassVal     := {}  -- stack slots `[R1+off]` from `STL`/`LDL`
-  activeWarpMask : Nat                         := fullWarpMask32
-  seenCondBranch : Bool                        := false
-  sttmPending    : Bool                        := false  -- `STTM` issued without intervening TMEM fence/sync
+  rRegs          : Std.HashMap Nat SassVal       := {}
+  urRegs         : Std.HashMap Nat SassVal       := {}
+  urKb           : Std.HashMap Nat KnownBits32   := {}  -- 32-bit known bits for `UR0..UR63`
+  bflySym        : Std.HashMap Nat Nat           := {}  -- 5-bit lane-XOR symmetry mask (`0..0x1f`) for `R0..R255`
+  bflyPartner    : Std.HashMap Nat (Nat × Nat)   := {}  -- `Rdst -> (Rsrc, dist)` from `SHFL.BFLY`
+  pMasks         : Std.HashMap Nat Nat           := {}  -- P0..P6 32-lane active masks
+  upVals         : Std.HashMap Nat Bool          := {}  -- UP0..UP6 uniform predicates
+  localMem       : Std.HashMap Nat SassVal       := {}  -- stack slots `[R1+off]` from `STL`/`LDL`
+  activeWarpMask : Nat                           := fullWarpMask32
+  seenCondBranch : Bool                          := false
+  sttmPending    : Bool                          := false  -- `STTM` issued without intervening TMEM fence/sync
 
 private instance : Inhabited SassState := ⟨{}⟩
 
@@ -1295,8 +1297,118 @@ private def isNonRegWriteOp (base : String) : Bool :=
   base == "UTMAPF" || base == "UTMACMDFLUSH" || base == "WARPGROUP" || base == "SYNCS" ||
   base == "UCGABAR_ARV" || base == "UCGABAR_WAIT" || base == "UVIRTCOUNT"
 
+/-- 5-bit lane-XOR symmetry mask of a vector register (`0x1f` = warp-uniform, `0x7` = 8-lane butterfly-reduced). -/
+private def getRegBflySym (st : SassState) (idx : Nat) : Nat :=
+  match st.rRegs.get? idx with
+  | some (.unif _ _) => 0x1f
+  | _ => st.bflySym.getD idx 0
+
+/-- Strip unary SASS arithmetic modifiers (`-`, `|...|`, `~`) to recover a bare register token. -/
+private def stripArithWrap (raw : String) : String := Id.run do
+  let mut s := trimStr raw
+  if s.utf8ByteSize ≥ 1 && (fastByteAt s 0 == 45 || fastByteAt s 0 == 126) then
+    s := fastTrimSlice s 1 s.utf8ByteSize
+  if s.utf8ByteSize ≥ 2 && fastByteAt s 0 == 124 && fastByteAt s (s.utf8ByteSize - 1) == 124 then
+    s := fastTrimSlice s 1 (s.utf8ByteSize - 1)
+  return s
+
+private def getOpBflySym (st : SassState) (raw : String) : Nat :=
+  let s := stripArithWrap raw
+  if fastHasSub s "c[" then
+    if fastHasSub s "[R" || fastHasSub s "+R" || fastHasSub s "-R" then 0 else 0x1f
+  else match parseSassReg s with
+  | some .rz | some .urz | some (.ur _) => 0x1f
+  | some (.r idx) => getRegBflySym st idx
+  | none =>
+      if (parseSassInt s).isSome || (parsePredToken s).isSome then 0x1f else 0
+
+private def isBflyCombineOp (base : String) : Bool :=
+  base == "FADD" || base == "FMNMX" || base == "FMUL" || base == "DADD" || base == "HADD2" ||
+  base == "IADD" || base == "IADD3" || base == "VIADD" || base == "IMNMX" ||
+  base == "VIMNMX" || base == "LOP3"
+
+private def isPureLaneIndepOp (base : String) : Bool :=
+  isBflyCombineOp base ||
+  base == "MOV" || base == "FFMA" || base == "F2F" || base == "F2FP" || base == "F2I" ||
+  base == "I2F" || base == "MUFU" || base == "DMUL" || base == "DFMA" || base == "HMUL2" ||
+  base == "HFMA2" || base == "IMAD" || base == "LEA" || base == "SHF" || base == "PRMT" ||
+  base == "SGXT" || base == "BFE" || base == "POPC" || base == "FLO" || base == "VIADDMNMX"
+
+private def eraseBflyReg (sym : Std.HashMap Nat Nat) (part : Std.HashMap Nat (Nat × Nat))
+    (idx : Nat) : Std.HashMap Nat Nat × Std.HashMap Nat (Nat × Nat) := Id.run do
+  let sym' := sym.erase idx
+  let mut part' := part.erase idx
+  for (k, (srcIdx, _)) in part.toList do
+    if srcIdx == idx then part' := part'.erase k
+  return (sym', part')
+
+/-- Soundly track 5-bit lane-XOR symmetry across `SHFL.BFLY` butterfly warp-reduction chains
+    and pure lane-independent ALU/FP instructions. -/
+private def stepBflySym (pre post : SassState) (ins : SassInstr) : SassState := Id.run do
+  let base := ins.baseOp
+  let op := ins.opcode
+  let ops := ins.operands
+  if isNonRegWriteOp base then return post
+  let fullWarp := pre.evalGuardMask ins.guard == some fullWarpMask32
+  -- `SHFL.BFLY Pdst, Rd, Ra, dist, clamp`
+  if base == "SHFL" then
+    if ops.size ≥ 5 then
+      if let some (.r dstIdx) := parseSassReg ops[1]! then
+        let (sym0, part0) := eraseBflyReg post.bflySym post.bflyPartner dstIdx
+        if fullWarp && fastHasSub op ".BFLY" then
+          if let (some (.r srcIdx), .unif dU false, .unif cU false) :=
+              (parseSassReg ops[2]!, pre.evalOperand ops[3]!, pre.evalOperand ops[4]!) then
+            let d := dU.toNat
+            let c := cU.toNat
+            if c == 0x1f && (d == 1 || d == 2 || d == 4 || d == 8 || d == 16) then
+              let sSym := getRegBflySym pre srcIdx
+              let sym1 := if sSym == 0 then sym0 else sym0.insert dstIdx sSym
+              let part1 := part0.insert dstIdx (srcIdx, d)
+              return { post with bflySym := sym1, bflyPartner := part1 }
+        return { post with bflySym := sym0, bflyPartner := part0 }
+    return post
+  let off := skipPredPrefix ops 0
+  if ops.size ≤ off then return post
+  let some (.r dstIdx) := parseSassReg ops[off]! | return post
+  let isWide := fastHasSub op ".64" || fastHasSub op ".128" || fastHasSub op ".WIDE" || base == "CS2R"
+  let (sym0Init, part0Init) := eraseBflyReg post.bflySym post.bflyPartner dstIdx
+  let mut sym0 := sym0Init
+  let mut part0 := part0Init
+  if isWide then
+    let words := if fastHasSub op ".128" then 4 else 2
+    for w in [1:words] do
+      let (s', p') := eraseBflyReg sym0 part0 (dstIdx + w)
+      sym0 := s'; part0 := p'
+  if !fullWarp || isWide || !isPureLaneIndepOp base then
+    return { post with bflySym := sym0, bflyPartner := part0 }
+  let srcStart := off + 1 + skipPredPrefix ops (off + 1)
+  if srcStart ≥ ops.size then
+    return { post with bflySym := sym0, bflyPartner := part0 }
+  -- Check for a butterfly combine `(src, SHFL.BFLY(src, dist))`
+  let mut newSym : Option Nat := none
+  if isBflyCombineOp base then
+    let mut srcRIdxs : Array Nat := #[]
+    for j in [srcStart:ops.size] do
+      if let some (.r rIdx) := parseSassReg (stripArithWrap ops[j]!) then
+        srcRIdxs := srcRIdxs.push rIdx
+    for aIdx in srcRIdxs do
+      if let some (origIdx, dist) := pre.bflyPartner.get? aIdx then
+        if srcRIdxs.any (· == origIdx) then
+          newSym := some (getRegBflySym pre origIdx ||| dist)
+          break
+  let finalSym : Nat :=
+    match newSym with
+    | some m => m &&& 0x1f
+    | none => Id.run do
+        let mut m := 0x1f
+        for j in [srcStart:ops.size] do
+          m := m &&& getOpBflySym pre ops[j]!
+        return m
+  let sym1 := if finalSym == 0 then sym0 else sym0.insert dstIdx finalSym
+  return { post with bflySym := sym1, bflyPartner := part0 }
+
 /-- Step abstract SASS state over one instruction (pure register/predicate update). -/
-private def stepSassState (st : SassState) (ins : SassInstr)
+private def stepSassStateCore (st : SassState) (ins : SassInstr)
     (tidY : UInt32 := 0) (warpId : UInt32 := 0) : SassState := Id.run do
   let op := ins.opcode
   let base := ins.baseOp
@@ -1866,6 +1978,11 @@ private def stepSassState (st : SassState) (ins : SassInstr)
         return invalidateDst st dst is64
   return st
 
+private def stepSassState (st : SassState) (ins : SassInstr)
+    (tidY : UInt32 := 0) (warpId : UInt32 := 0) : SassState :=
+  let post := stepSassStateCore st ins tidY warpId
+  stepBflySym st post ins
+
 /-! ### 5. Function Splitter & Loop Detector -/
 
 /-- Parse `EF_CUDA_SM<N>` architecture tag from an `nvdisasm` `.headerflags` line. -/
@@ -2002,6 +2119,15 @@ private def joinSassState (s1 s2 : SassState) : SassState := Id.run do
     if let some kb2 := s2.urKb.get? k then
       let j := kb32Join kb1 kb2
       if j.mask != 0 then urKb := urKb.insert k j
+  let mut bflySym : Std.HashMap Nat Nat := {}
+  for (k, m1) in s1.bflySym.toList do
+    if let some m2 := s2.bflySym.get? k then
+      let m := m1 &&& m2
+      if m != 0 then bflySym := bflySym.insert k m
+  let mut bflyPartner : Std.HashMap Nat (Nat × Nat) := {}
+  for (k, p1) in s1.bflyPartner.toList do
+    if let some p2 := s2.bflyPartner.get? k then
+      if p1 == p2 then bflyPartner := bflyPartner.insert k p1
   let mut pMasks : Std.HashMap Nat Nat := {}
   for (k, m1) in s1.pMasks.toList do
     if let some m2 := s2.pMasks.get? k then
@@ -2015,7 +2141,7 @@ private def joinSassState (s1 s2 : SassState) : SassState := Id.run do
     if let some v2 := s2.localMem.get? k then
       if v1 == v2 then localMem := localMem.insert k v1
   return {
-    rRegs, urRegs, urKb, pMasks, upVals, localMem,
+    rRegs, urRegs, urKb, bflySym, bflyPartner, pMasks, upVals, localMem,
     activeWarpMask := s1.activeWarpMask ||| s2.activeWarpMask,
     seenCondBranch := s1.seenCondBranch || s2.seenCondBranch,
     sttmPending := s1.sttmPending || s2.sttmPending
@@ -2158,10 +2284,39 @@ private def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
   for i in [0:32] do
     if mask.testBit i && alignBytes > 1 && addrsNat[i]! % alignBytes != 0 then
       mis := true
+  let evalStoreValSym (valTok : String) (w : AccessWidth) : Nat :=
+    match parseSassReg valTok with
+    | some .rz | some .urz | some (.ur _) => 0x1f
+    | some (.r idx) =>
+        let words := match w with | .b128 => 4 | .b64 => 2 | _ => 1
+        Id.run do
+          let mut m := 0x1f
+          for k in [0:words] do m := m &&& getRegBflySym st (idx + k)
+          return m
+    | none => 0
+  let isIdempotentBroadcastStore (redMask : Nat) : Bool :=
+    if redMask == 0 then false
+    else Id.run do
+      let bytes := width.bytesPerAccess
+      let nonRed := 0x1f ^^^ redMask
+      for i in [0:32] do
+        if mask.testBit i then
+          let ai := addrsNat[i]!
+          for j in [i + 1:32] do
+            if mask.testBit j then
+              let aj := addrsNat[j]!
+              -- Check byte-range overlap `[ai, ai+bytes)` vs `[aj, aj+bytes)`
+              if ai < aj + bytes && aj < ai + bytes then
+                if ai != aj || ((i ^^^ j) &&& nonRed) != 0 then
+                  return false
+      return true
   let wr :=
     if kind == .store then
       if hasUnknownGuard || electedUnif then false
-      else !fastCheckMaskedWarpByteWriteRaceFreeArr width mask addrsNat
+      else if fastCheckMaskedWarpByteWriteRaceFreeArr width mask addrsNat then false
+      else if ins.baseOp == "STS" && ins.operands.size ≥ 2 &&
+              isIdempotentBroadcastStore (evalStoreValSym ins.operands[1]! width) then false
+      else true
     else false
   return some {
     addrsNat, bankConflictFree := bcf, maxWay := mw, excessWavefronts := ex,
