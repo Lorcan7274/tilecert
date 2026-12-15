@@ -24,7 +24,7 @@ tar -xzf tilecert-lean-linux-x86_64.tar.gz
 
 **Which frontend to use:**
 - `audit-ptx`: Best default during NVIDIA kernel development — gives source `file:line` locations, parametric `ld.param` stride preconditions, and TMA/WGMMA/TMEM descriptor checks.
-- `audit-sass`: Best for post-`ptxas` verification and stripped production binaries (`.cubin`/`.so` without embedded PTX) — audits final `sm_80`–`sm_121a` machine code (with `-lineinfo` `file:line` locations and parametric `c[0x0]` stride checks) to catch `ptxas` de-vectorization (`LDS.64` splits), hot-loop `LDL`/`STL` register spills, and real post-compiler bank conflicts.
+- `audit-sass` (or `tilecert audit --sass kernel.cu|kernel.ptx|libfoo.so`): Best for post-`ptxas` verification and stripped production binaries (`.cubin`/`.so` without embedded PTX) — audits final `sm_80`–`sm_121a` machine code (with `-lineinfo` `file:line` locations and parametric `c[0x0]` stride checks) to catch `ptxas` de-vectorization (`LDS.64` splits), hot-loop `LDL`/`STL` register spills, and real post-compiler bank conflicts.
 - `audit-amdgpu`: For AMD CDNA3/CDNA4 (`.s` / `.hsaco`), which is already final machine ISA.
 - `audit-ttgir`: For Triton/Gluon shared-memory and TMEM layout encodings before LLVM lowering.
 

@@ -204,17 +204,34 @@ def _find_tool(env_var: str, candidates: Tuple[str, ...]) -> Optional[str]:
     return None
 
 
-def _nvcc_candidates() -> Tuple[str, ...]:
-    cands: List[str] = ["nvcc"]
+def _cuda_tool_candidates(tool: str, pip_pkg: str) -> Tuple[str, ...]:
+    cands: List[str] = [tool]
     for env_key in ("CUDA_HOME", "CUDA_PATH"):
         base = os.environ.get(env_key)
         if base:
-            cands.append(os.path.join(base, "bin", "nvcc"))
+            cands.append(os.path.join(base, "bin", tool))
     cands.extend([
-        os.path.expanduser("~/.local/cuda/bin/nvcc"),
-        "/usr/local/cuda/bin/nvcc",
+        os.path.expanduser(f"~/.local/cuda/bin/{tool}"),
+        f"/usr/local/cuda/bin/{tool}",
     ])
+    cands.extend(sorted(glob.glob(os.path.join(REPO_ROOT, f".venv/lib/python*/site-packages/nvidia/{pip_pkg}/bin/{tool}"))))
     return tuple(cands)
+
+
+def _nvcc_candidates() -> Tuple[str, ...]:
+    return _cuda_tool_candidates("nvcc", "cuda_nvcc")
+
+
+def _ptxas_candidates() -> Tuple[str, ...]:
+    return _cuda_tool_candidates("ptxas", "cuda_nvcc")
+
+
+def _cuobjdump_candidates() -> Tuple[str, ...]:
+    return _cuda_tool_candidates("cuobjdump", "cuda_cuobjdump")
+
+
+def _nvdisasm_candidates() -> Tuple[str, ...]:
+    return _cuda_tool_candidates("nvdisasm", "cuda_nvdisasm")
 
 
 def _hipcc_candidates() -> Tuple[str, ...]:
@@ -314,20 +331,41 @@ def parse_sass_smem_ops(sass_text: str) -> Dict[str, Dict[str, int]]:
     return kernels
 
 
+def _disassemble_binary_to_sass(fpath: str, out_sass: str) -> Tuple[bool, str]:
+    """Disassemble an NVIDIA binary (`.cubin`/`.fatbin`/`.so`/`.o`/`.a`) to SASS text.
+    Prefers `nvdisasm -g` on `.cubin` to preserve `-lineinfo` (`//## File "...", line N`),
+    falling back to `cuobjdump --dump-sass`."""
+    nvdisasm = _find_tool("TILECERT_NVDISASM", _nvdisasm_candidates())
+    cuobjdump = _find_tool("TILECERT_CUOBJDUMP", _cuobjdump_candidates())
+    last_err = ""
+    if nvdisasm and fpath.lower().endswith(".cubin"):
+        for extra in (["-g"], []):
+            r = subprocess.run([nvdisasm] + extra + [fpath], text=True, capture_output=True)
+            if r.returncode == 0 and r.stdout.strip():
+                Path(out_sass).write_text(r.stdout, encoding="utf-8")
+                return True, ""
+            last_err = (r.stderr or r.stdout).strip()
+    if cuobjdump:
+        r = subprocess.run([cuobjdump, "--dump-sass", fpath], text=True, capture_output=True)
+        if r.returncode == 0 and ("Function :" in r.stdout or "/*" in r.stdout):
+            Path(out_sass).write_text(r.stdout, encoding="utf-8")
+            return True, ""
+        last_err = (r.stderr or r.stdout).strip()
+    if not nvdisasm and not cuobjdump:
+        return False, "neither cuobjdump nor nvdisasm found to disassemble NVIDIA binary to SASS"
+    return False, last_err or f"no SASS sections found in {fpath}"
+
+
 def _extract_sass_smem_ops(fpath: str) -> Optional[Dict[str, Dict[str, int]]]:
     """Disassemble an NVIDIA binary (`.cubin`/`.o`/`.so`) via `cuobjdump --dump-sass` or `nvdisasm`."""
-    cuobjdump = _find_tool("TILECERT_CUOBJDUMP", (
-        "cuobjdump", "/usr/local/cuda/bin/cuobjdump",
-        os.path.join(REPO_ROOT, ".venv/lib/python3.13/site-packages/nvidia/cuda_cuobjdump/bin/cuobjdump"),
-        os.path.join(REPO_ROOT, ".venv/lib/python3.12/site-packages/nvidia/cuda_cuobjdump/bin/cuobjdump"),
-    ))
+    cuobjdump = _find_tool("TILECERT_CUOBJDUMP", _cuobjdump_candidates())
     if cuobjdump:
         r = subprocess.run([cuobjdump, "--dump-sass", fpath], text=True, capture_output=True)
         if r.returncode == 0 and r.stdout.strip():
             parsed = parse_sass_smem_ops(r.stdout)
             if parsed:
                 return parsed
-    nvdisasm = _find_tool("TILECERT_NVDISASM", ("nvdisasm", "/usr/local/cuda/bin/nvdisasm"))
+    nvdisasm = _find_tool("TILECERT_NVDISASM", _nvdisasm_candidates())
     if nvdisasm and fpath.lower().endswith(".cubin"):
         r = subprocess.run([nvdisasm, fpath], text=True, capture_output=True)
         if r.returncode == 0 and r.stdout.strip():
@@ -482,6 +520,101 @@ def compile_cu_to_ptx(
     if nvcc_err:
         return False, eff_arch, f"nvcc failed:\n{nvcc_err}\nclang++ fallback failed:\n{last_err}"
     return False, eff_arch, last_err
+
+
+def compile_ptx_to_sass(
+    ptx_path: str,
+    out_sass: str,
+    arch: str = "auto",
+) -> Tuple[bool, str, str]:
+    """Assemble `.ptx` to `.cubin` with `ptxas` (CPU-only) and disassemble to SASS."""
+    eff_arch = _detect_ptx_arch(Path(ptx_path).read_text(errors="replace")) if arch == "auto" else arch
+    ptxas_bin = _find_tool("TILECERT_PTXAS", _ptxas_candidates())
+    if not ptxas_bin:
+        return False, eff_arch, "ptxas not found to assemble .ptx to SASS"
+    with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as tf:
+        tmp_cubin = tf.name
+    try:
+        arch_cands = [eff_arch] + ([eff_arch[:-1]] if eff_arch.endswith("a") else [])
+        last_err = ""
+        compiled = False
+        for ca in arch_cands:
+            for extra in (["-lineinfo"], []):
+                r = subprocess.run(
+                    [ptxas_bin, "-O2", f"-arch={ca}"] + extra + [ptx_path, "-o", tmp_cubin],
+                    text=True, capture_output=True,
+                )
+                if r.returncode == 0 and os.path.isfile(tmp_cubin) and os.path.getsize(tmp_cubin) > 0:
+                    eff_arch = ca
+                    compiled = True
+                    break
+                last_err = (r.stderr or r.stdout).strip()
+            if compiled:
+                break
+        if not compiled:
+            return False, eff_arch, f"ptxas failed:\n{last_err}"
+        ok, derr = _disassemble_binary_to_sass(tmp_cubin, out_sass)
+        if not ok:
+            return False, eff_arch, derr
+        return True, eff_arch, ""
+    finally:
+        if os.path.exists(tmp_cubin):
+            os.unlink(tmp_cubin)
+
+
+def compile_cu_to_sass(
+    cu_path: str,
+    out_sass: str,
+    arch: str = "sm_90a",
+    compiler: str = "auto",
+    std: str = "c++20",
+    includes: Optional[List[str]] = None,
+    defines: Optional[List[str]] = None,
+    extra_flags: Optional[List[str]] = None,
+) -> Tuple[bool, str, str]:
+    """Compile `.cu` to `.cubin` with `-lineinfo` (CPU-only) and disassemble to SASS.
+    Uses `nvcc -cubin` when available, or falls back to `clang++ -> PTX -> ptxas -> SASS`."""
+    inc_flags = [f"-I{d}" for d in (includes or [])]
+    def_flags = [f"-D{d}" for d in (defines or [])]
+    x_flags = list(extra_flags or [])
+    eff_arch = "sm_90a" if arch == "auto" else arch
+    if compiler == "hipcc":
+        return False, eff_arch, "compiler 'hipcc' cannot compile CUDA .cu files; use nvcc, clang, or auto"
+
+    nvcc_bin = _find_tool("TILECERT_REAL_NVCC", _nvcc_candidates())
+    nvcc_err = ""
+    if compiler == "nvcc" or (compiler == "auto" and nvcc_bin):
+        if not nvcc_bin:
+            return False, eff_arch, "nvcc not found"
+        with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as tf:
+            tmp_cubin = tf.name
+        try:
+            cmd = [nvcc_bin, "-cubin", "-O2", "-lineinfo", f"-std={std}", f"-arch={eff_arch}"] + inc_flags + def_flags + x_flags + [cu_path, "-o", tmp_cubin]
+            res = subprocess.run(cmd, text=True, capture_output=True)
+            if res.returncode == 0 and os.path.isfile(tmp_cubin):
+                ok, derr = _disassemble_binary_to_sass(tmp_cubin, out_sass)
+                if ok:
+                    return True, eff_arch, ""
+                return False, eff_arch, derr
+            nvcc_err = (res.stderr or res.stdout).strip()
+            if compiler == "nvcc":
+                return False, eff_arch, nvcc_err
+        finally:
+            if os.path.exists(tmp_cubin):
+                os.unlink(tmp_cubin)
+
+    with tempfile.NamedTemporaryFile(suffix=".ptx", delete=False) as tf:
+        tmp_ptx = tf.name
+    try:
+        ok, ea, err = compile_cu_to_ptx(
+            cu_path, tmp_ptx, eff_arch, compiler, std, includes, defines, extra_flags,
+        )
+        if not ok:
+            return False, ea, (f"nvcc failed:\n{nvcc_err}\n{err}" if nvcc_err else err)
+        return compile_ptx_to_sass(tmp_ptx, out_sass, ea)
+    finally:
+        if os.path.exists(tmp_ptx):
+            os.unlink(tmp_ptx)
 
 
 def compile_hip_to_asm(
@@ -892,8 +1025,10 @@ def _expand_targets(raw_targets: List[str], include_bins: bool = True) -> List[s
     return files
 
 
-def _unpack_binary(fpath: str, tmpdir: str, idx: int, arch: str) -> Tuple[List[Tuple[str, str, str]], Optional[str]]:
-    """Unpack `.cubin`/`.so`/`.o` via `cuobjdump` or `.hsaco`/`.co` via `llvm-objdump`.
+def _unpack_binary(
+    fpath: str, tmpdir: str, idx: int, arch: str, prefer_sass: bool = False
+) -> Tuple[List[Tuple[str, str, str]], Optional[str]]:
+    """Unpack `.cubin`/`.so`/`.o` via `cuobjdump`/`nvdisasm` or `.hsaco`/`.co` via `llvm-objdump`.
     Returns `(list of (subcmd, artifact_path, eff_arch), error_msg)`."""
     low = fpath.lower()
     if low.endswith(AMD_BIN_EXTS):
@@ -907,11 +1042,14 @@ def _unpack_binary(fpath: str, tmpdir: str, idx: int, arch: str) -> Tuple[List[T
         Path(out_s).write_text(r.stdout)
         return [("audit-amdgpu", out_s, "gfx942" if arch == "auto" else arch)], None
 
-    cuobjdump = _find_tool("TILECERT_CUOBJDUMP", (
-        "cuobjdump", "/usr/local/cuda/bin/cuobjdump",
-        os.path.join(REPO_ROOT, ".venv/lib/python3.13/site-packages/nvidia/cuda_cuobjdump/bin/cuobjdump"),
-        os.path.join(REPO_ROOT, ".venv/lib/python3.12/site-packages/nvidia/cuda_cuobjdump/bin/cuobjdump"),
-    ))
+    if prefer_sass:
+        out_sass = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.sass")
+        ok, err = _disassemble_binary_to_sass(fpath, out_sass)
+        if not ok:
+            return [], f"SASS disassembly failed on {fpath}: {err}"
+        return [("audit-sass", out_sass, arch)], None
+
+    cuobjdump = _find_tool("TILECERT_CUOBJDUMP", _cuobjdump_candidates())
     if not cuobjdump:
         return [], f"cuobjdump not found to unpack {fpath}"
     r = subprocess.run([cuobjdump, "--dump-ptx", fpath], text=True, capture_output=True)
@@ -926,10 +1064,9 @@ def _unpack_binary(fpath: str, tmpdir: str, idx: int, arch: str) -> Tuple[List[T
     # Fallback for stripped NVIDIA `.cubin`/`.so`/`.o` binaries with no embedded PTX:
     # disassemble directly to SASS and audit via `tilecert-lean audit-sass`.
     if not out:
-        rs = subprocess.run([cuobjdump, "--dump-sass", fpath], text=True, capture_output=True)
-        if rs.returncode == 0 and "Function :" in rs.stdout:
-            out_sass = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.sass")
-            Path(out_sass).write_text(rs.stdout)
+        out_sass = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.sass")
+        ok, _ = _disassemble_binary_to_sass(fpath, out_sass)
+        if ok:
             out.append(("audit-sass", out_sass, arch))
     return out, None
 
@@ -951,6 +1088,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
     p.add_argument("--hot-only", action="store_true", help="Report only loop-hot bank conflicts")
     p.add_argument("--first-party-only", action="store_true", help="Omit vendor CUB/Thrust/rocPRIM template kernels")
     p.add_argument("--check-global", action="store_true", help="Report uncoalesced global memory accesses")
+    p.add_argument("--sass", action="store_true", help="Audit compiled NVIDIA SASS (compile .cu/.ptx via nvcc/ptxas or force SASS on .cubin/.so)")
     p.add_argument("--strict", action="store_true", help="Fail on unverified/opaque memory sites")
     p.add_argument("--lean", action="store_true", help="(always enabled; kept for CLI compatibility)")
     p.add_argument("--assume", action="append", default=[], help="Symbolic assumption: name=val or name%%mod=0")
@@ -1004,17 +1142,29 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
             jobs: List[Tuple[str, str, str]] = []
             sass_ops: Optional[Dict[str, Dict[str, int]]] = None
             if low.endswith(".cu"):
-                out_ptx = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.ptx")
                 cc_inc, cc_def, cc_std = _load_compile_commands_flags(args.compile_commands, fpath)
-                ok, ea, err = compile_cu_to_ptx(
-                    fpath, out_ptx, args.arch, args.compiler,
-                    cc_std or args.std, cc_inc + args.include, cc_def + args.define,
-                )
-                if not ok:
-                    print(f"[FAIL] {fpath}: CUDA->PTX compilation failed:\n{err}", file=sys.stderr)
-                    compile_errors += 1
-                    continue
-                jobs = [("audit-ptx", out_ptx, ea)]
+                if args.sass:
+                    out_sass = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.sass")
+                    ok, ea, err = compile_cu_to_sass(
+                        fpath, out_sass, args.arch, args.compiler,
+                        cc_std or args.std, cc_inc + args.include, cc_def + args.define,
+                    )
+                    if not ok:
+                        print(f"[FAIL] {fpath}: CUDA->SASS compilation failed:\n{err}", file=sys.stderr)
+                        compile_errors += 1
+                        continue
+                    jobs = [("audit-sass", out_sass, ea)]
+                else:
+                    out_ptx = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.ptx")
+                    ok, ea, err = compile_cu_to_ptx(
+                        fpath, out_ptx, args.arch, args.compiler,
+                        cc_std or args.std, cc_inc + args.include, cc_def + args.define,
+                    )
+                    if not ok:
+                        print(f"[FAIL] {fpath}: CUDA->PTX compilation failed:\n{err}", file=sys.stderr)
+                        compile_errors += 1
+                        continue
+                    jobs = [("audit-ptx", out_ptx, ea)]
             elif low.endswith(".hip"):
                 out_s = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.s")
                 cc_inc, cc_def, cc_std = _load_compile_commands_flags(args.compile_commands, fpath)
@@ -1028,8 +1178,17 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                     continue
                 jobs = [("audit-amdgpu", out_s, ea)]
             elif low.endswith(".ptx"):
-                ea = _detect_ptx_arch(Path(fpath).read_text(errors="replace")) if args.arch == "auto" else args.arch
-                jobs = [("audit-ptx", fpath, ea)]
+                if args.sass:
+                    out_sass = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.sass")
+                    ok, ea, err = compile_ptx_to_sass(fpath, out_sass, args.arch)
+                    if not ok:
+                        print(f"[FAIL] {fpath}: PTX->SASS assembly failed:\n{err}", file=sys.stderr)
+                        compile_errors += 1
+                        continue
+                    jobs = [("audit-sass", out_sass, ea)]
+                else:
+                    ea = _detect_ptx_arch(Path(fpath).read_text(errors="replace")) if args.arch == "auto" else args.arch
+                    jobs = [("audit-ptx", fpath, ea)]
             elif low.endswith(".sass"):
                 jobs = [("audit-sass", fpath, args.arch)]
             elif low.endswith((".s", ".amdgcn")):
@@ -1037,7 +1196,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
             elif low.endswith(".ttgir"):
                 jobs = [("audit-ttgir", fpath, args.arch)]
             elif low.endswith(NVIDIA_BIN_EXTS + AMD_BIN_EXTS) or ".so." in low:
-                jobs, err = _unpack_binary(fpath, tmpdir, idx, args.arch)
+                jobs, err = _unpack_binary(fpath, tmpdir, idx, args.arch, prefer_sass=args.sass)
                 if low.endswith(NVIDIA_BIN_EXTS) or ".so." in low:
                     sass_ops = _extract_sass_smem_ops(fpath)
                 if err:
@@ -1586,6 +1745,7 @@ def _cmd_wrap_compiler(argv: List[str], kind: str) -> int:
     real_bin = os.environ.get(env_key)
     report_dir = os.environ.get("TILECERT_REPORT_DIR", ".tilecert_reports")
     strict = os.environ.get("TILECERT_STRICT", "0") == "1"
+    use_sass = (not is_hip) and os.environ.get("TILECERT_SASS", "0") == "1"
 
     comp_args: List[str] = []
     i = 0
@@ -1604,6 +1764,10 @@ def _cmd_wrap_compiler(argv: List[str], kind: str) -> int:
             continue
         if a == "--strict":
             strict = True
+            i += 1
+            continue
+        if a == "--sass" and not is_hip:
+            use_sass = True
             i += 1
             continue
         if a in ("--lean", "--no-smem-sites"):
@@ -1653,27 +1817,47 @@ def _cmd_wrap_compiler(argv: List[str], kind: str) -> int:
             continue
         sidecar.append(a)
 
-    suf = ".s" if is_hip else ".ptx"
+    suf = ".s" if is_hip else (".cubin" if use_sass else ".ptx")
     with tempfile.NamedTemporaryFile(suffix=suf, delete=False) as tf:
         tmp_out = tf.name
+    tmp_sass: Optional[str] = None
     try:
-        scmd = ([tool, "--cuda-device-only", "-S", "-gline-tables-only"] if is_hip else [tool, "-ptx", "-lineinfo"]) + sidecar + ["-o", tmp_out]
+        if is_hip:
+            scmd = [tool, "--cuda-device-only", "-S", "-gline-tables-only"] + sidecar + ["-o", tmp_out]
+        elif use_sass:
+            scmd = [tool, "-cubin", "-lineinfo"] + sidecar + ["-o", tmp_out]
+        else:
+            scmd = [tool, "-ptx", "-lineinfo"] + sidecar + ["-o", tmp_out]
         sres = subprocess.run(scmd, text=True, capture_output=True)
         if sres.returncode != 0 or not os.path.isfile(tmp_out):
             if strict:
                 print(f"[TileCert wrap-{kind}] WARNING: sidecar IR emission failed for {inputs[0]}: {(sres.stderr or sres.stdout).strip()[:200]}", file=sys.stderr)
             return 0
         src_label = inputs[0]
-        subcmd = "audit-amdgpu" if is_hip else "audit-ptx"
+        audit_target = tmp_out
+        if is_hip:
+            subcmd = "audit-amdgpu"
+        elif use_sass:
+            subcmd = "audit-sass"
+            with tempfile.NamedTemporaryFile(suffix=".sass", delete=False) as stf:
+                tmp_sass = stf.name
+            ok_s, err_s = _disassemble_binary_to_sass(tmp_out, tmp_sass)
+            if not ok_s:
+                if strict:
+                    print(f"[TileCert wrap-{kind}] WARNING: SASS disassembly failed for {src_label}: {err_s[:200]}", file=sys.stderr)
+                return 0
+            audit_target = tmp_sass
+        else:
+            subcmd = "audit-ptx"
         arch: Optional[str] = None
         if is_hip:
             for a in comp_args:
                 if a.startswith("--offload-arch="):
                     arch = a.split("=", 1)[1].split(":")[0]
                     break
-        else:
+        elif not use_sass:
             arch = _detect_ptx_arch(Path(tmp_out).read_text(errors="replace"))
-        lrc, j_obj, _, _ = _run_lean_audit(lean_cli, subcmd, tmp_out, arch, True, False, strict, [], None, False)
+        lrc, j_obj, _, _ = _run_lean_audit(lean_cli, subcmd, audit_target, arch, True, False, strict, [], None, False)
         if j_obj is None:
             return 0
         os.makedirs(report_dir, exist_ok=True)
@@ -1690,6 +1874,8 @@ def _cmd_wrap_compiler(argv: List[str], kind: str) -> int:
     finally:
         if os.path.exists(tmp_out):
             os.unlink(tmp_out)
+        if tmp_sass and os.path.exists(tmp_sass):
+            os.unlink(tmp_sass)
 
 
 def _first_positional(argv: List[str]) -> Optional[str]:

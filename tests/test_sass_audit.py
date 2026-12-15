@@ -679,3 +679,88 @@ def test_sass_stl_ldl_stack_slot_forwarding(tmp_path: Path):
     assert k["stats"]["stl_spills"] == 1
     assert k["stats"]["ldl_spills"] == 1
     assert k["sites"][0]["resolved"] and k["sites"][0]["bank_conflict_free"]
+
+
+def test_python_cli_sass_mode_cu_ptx_binary_and_wrap_nvcc(tmp_path: Path):
+    """`tilecert audit --sass` works seamlessly on `.cu`, `.ptx`, `.so` (forcing SASS over PTX), and `wrap-nvcc --sass`."""
+    import os
+    import stat
+
+    sample_sass = """
+	code for sm_90a
+		Function : cli_sass_mode_kernel
+	//## File "/workspace/src/my_kernel.cu", line 77
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x2 ;
+        /*0020*/  LDS R4, [R1] ;
+        /*0030*/  EXIT ;
+"""
+    # Tiny stub binaries simulating nvcc, ptxas, nvdisasm -g, and cuobjdump
+    def make_exec(name: str, body: str) -> str:
+        p = tmp_path / name
+        p.write_text("#!/usr/bin/env bash\nset -e\n" + body + "\n")
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+        return str(p)
+
+    fake_nvcc = make_exec(
+        "fake_nvcc",
+        'out=""\nwhile [ $# -gt 0 ]; do\n  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n  shift\ndone\n[ -n "$out" ] && printf "FAKE_CUBIN" > "$out"\n',
+    )
+    fake_ptxas = make_exec(
+        "fake_ptxas",
+        'out=""\nwhile [ $# -gt 0 ]; do\n  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n  shift\ndone\n[ -n "$out" ] && printf "FAKE_CUBIN" > "$out"\n',
+    )
+    fake_nvdisasm = make_exec("fake_nvdisasm", f"cat <<'EOF'\n{sample_sass}\nEOF")
+    fake_cuobjdump = make_exec(
+        "fake_cuobjdump",
+        f'if [ "$1" = "--dump-sass" ]; then cat <<\'EOF\'\n{sample_sass}\nEOF\nelse echo ".version 8.0"; fi',
+    )
+
+    env = os.environ.copy()
+    env.update({
+        "TILECERT_REAL_NVCC": fake_nvcc,
+        "TILECERT_PTXAS": fake_ptxas,
+        "TILECERT_NVDISASM": fake_nvdisasm,
+        "TILECERT_CUOBJDUMP": fake_cuobjdump,
+    })
+    py = str(REPO_ROOT / ".venv" / "bin" / "tilecert")
+
+    cu_f = tmp_path / "k.cu"
+    cu_f.write_text("__global__ void cli_sass_mode_kernel() {}\n")
+    ptx_f = tmp_path / "k.ptx"
+    ptx_f.write_text(".version 8.4\n.target sm_90a\n.address_size 64\n")
+    so_f = tmp_path / "libdual.so"
+    so_f.write_bytes(b"FAKE_ELF")
+
+    # 1. `.cu` with `--sass` preserves `-lineinfo` via nvdisasm -g
+    j_cu = tmp_path / "cu.json"
+    r1 = subprocess.run([py, "audit", "--sass", str(cu_f), "--json", str(j_cu)], env=env, capture_output=True, text=True)
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    k1 = json.loads(j_cu.read_text())["files"][0]["kernels"][0]
+    assert k1["name"] == "cli_sass_mode_kernel"
+    assert k1["sites"][0]["source_file"] == "/workspace/src/my_kernel.cu"
+    assert k1["sites"][0]["source_line"] == 77
+
+    # 2. `.ptx` with `--sass` assembles via ptxas and audits SASS
+    j_ptx = tmp_path / "ptx.json"
+    r2 = subprocess.run([py, "audit", "--sass", str(ptx_f), "--json", str(j_ptx)], env=env, capture_output=True, text=True)
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert json.loads(j_ptx.read_text())["files"][0]["kernels"][0]["name"] == "cli_sass_mode_kernel"
+
+    # 3. `.so` with `--sass` forces SASS even if PTX exists
+    j_so = tmp_path / "so.json"
+    r3 = subprocess.run([py, "audit", "--sass", str(so_f), "--json", str(j_so)], env=env, capture_output=True, text=True)
+    assert r3.returncode == 0, r3.stdout + r3.stderr
+    assert json.loads(j_so.read_text())["files"][0]["kernels"][0]["name"] == "cli_sass_mode_kernel"
+
+    # 4. `wrap-nvcc --sass` writes SASS audit report
+    rep_dir = tmp_path / "wrap_reps"
+    obj_out = tmp_path / "k.o"
+    r4 = subprocess.run(
+        [py, "wrap-nvcc", "--sass", "--report-dir", str(rep_dir), "--", "-c", str(cu_f), "-o", str(obj_out)],
+        env=env, capture_output=True, text=True,
+    )
+    assert r4.returncode == 0, r4.stdout + r4.stderr
+    reps = list(rep_dir.glob("*.json"))
+    assert len(reps) == 1
+    assert json.loads(reps[0].read_text())["kernels"][0]["name"] == "cli_sass_mode_kernel"

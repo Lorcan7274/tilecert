@@ -57,6 +57,10 @@ inputs:
     description: 'Only report bank conflicts inside loops'
     required: false
     default: 'true'
+  sass:
+    description: 'Audit compiled NVIDIA SASS (compile .cu/.ptx via nvcc/ptxas or force SASS on .cubin/.so even when PTX is embedded)'
+    required: false
+    default: 'false'
   fail-on-findings:
     description: 'Fail the workflow step when new findings are detected (set to false for warn-only or baseline generation)'
     required: false
@@ -170,6 +174,7 @@ runs:
         INPUT_FIRST_PARTY_ONLY: ${{ inputs.first-party-only }}
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_HOT_ONLY: ${{ inputs.hot-only }}
+        INPUT_SASS: ${{ inputs.sass }}
         INPUT_EMIT_CERT_DIR: ${{ inputs.emit-cert-dir }}
       run: |
         set -euo pipefail
@@ -197,11 +202,14 @@ runs:
             write_baseline,
         )
         from tilecert.cli import (
+            _disassemble_binary_to_sass,
             _discover_grid_files,
             _find_tool,
             _split_cuobjdump_ptx,
             compile_cu_to_ptx,
+            compile_cu_to_sass,
             compile_hip_to_asm,
+            compile_ptx_to_sass,
         )
 
         def gh_escape_prop(s: str) -> str:
@@ -224,6 +232,7 @@ runs:
             sys.exit(2)
         upload_sarif = os.environ.get("INPUT_UPLOAD_SARIF", "false").strip().lower() == "true"
         fail_on_findings = os.environ.get("INPUT_FAIL_ON_FINDINGS", "true").strip().lower() == "true"
+        prefer_sass = os.environ.get("INPUT_SASS", "false").strip().lower() == "true"
         raw_compiler_flags = os.environ.get("INPUT_COMPILER_FLAGS", "").strip()
         try:
             compiler_flags = shlex.split(raw_compiler_flags) if raw_compiler_flags else []
@@ -347,17 +356,27 @@ runs:
 
                 if low.endswith(".cu"):
                     cu_arch = arch_opt if (not arch_opt or arch_opt.lower() == "auto" or is_nvidia_arch(arch_opt)) else "auto"
-                    out_ptx = os.path.join(tmpdir, f"{idx}_{Path(fp).stem}.ptx")
-                    ok, eff_arch, err = compile_cu_to_ptx(
-                        fp, out_ptx, arch=cu_arch or "auto", extra_flags=compiler_flags
-                    )
-                    if not ok:
-                        hint = ""
-                        if "not found" in err.lower() or "no cuda compiler" in err.lower():
-                            hint = " (Tip: run inside a CUDA container, or pass pre-compiled .ptx/.ttgir/.so files on a CPU runner.)"
-                        print(f"::error::{gh_escape_msg(f'CUDA->PTX compilation failed for {fp}: {err}{hint}')}", file=sys.stderr)
-                        sys.exit(2)
-                    reports.append(run_lean_audit("audit-ptx", out_ptx, eff_arch, fp, idx))
+                    if prefer_sass:
+                        out_sass = os.path.join(tmpdir, f"{idx}_{Path(fp).stem}.sass")
+                        ok, eff_arch, err = compile_cu_to_sass(
+                            fp, out_sass, arch=cu_arch or "auto", extra_flags=compiler_flags
+                        )
+                        if not ok:
+                            print(f"::error::{gh_escape_msg(f'CUDA->SASS compilation failed for {fp}: {err}')}", file=sys.stderr)
+                            sys.exit(2)
+                        reports.append(run_lean_audit("audit-sass", out_sass, eff_arch, fp, idx))
+                    else:
+                        out_ptx = os.path.join(tmpdir, f"{idx}_{Path(fp).stem}.ptx")
+                        ok, eff_arch, err = compile_cu_to_ptx(
+                            fp, out_ptx, arch=cu_arch or "auto", extra_flags=compiler_flags
+                        )
+                        if not ok:
+                            hint = ""
+                            if "not found" in err.lower() or "no cuda compiler" in err.lower():
+                                hint = " (Tip: run inside a CUDA container, or pass pre-compiled .ptx/.ttgir/.so files on a CPU runner.)"
+                            print(f"::error::{gh_escape_msg(f'CUDA->PTX compilation failed for {fp}: {err}{hint}')}", file=sys.stderr)
+                            sys.exit(2)
+                        reports.append(run_lean_audit("audit-ptx", out_ptx, eff_arch, fp, idx))
 
                 elif low.endswith(".hip"):
                     hip_arch = arch_opt if (not arch_opt or arch_opt.lower() == "auto" or is_amd_arch(arch_opt)) else "auto"
@@ -379,7 +398,15 @@ runs:
                         if (not arch_opt or arch_opt.lower() == "auto" or is_amd_arch(arch_opt))
                         else arch_opt
                     )
-                    reports.append(run_lean_audit("audit-ptx", fp, ptx_arch, fp, idx))
+                    if prefer_sass:
+                        out_sass = os.path.join(tmpdir, f"{idx}_{Path(fp).stem}.sass")
+                        ok, eff_arch, err = compile_ptx_to_sass(fp, out_sass, arch=ptx_arch)
+                        if not ok:
+                            print(f"::error::{gh_escape_msg(f'PTX->SASS assembly failed for {fp}: {err}')}", file=sys.stderr)
+                            sys.exit(2)
+                        reports.append(run_lean_audit("audit-sass", out_sass, eff_arch, fp, idx))
+                    else:
+                        reports.append(run_lean_audit("audit-ptx", fp, ptx_arch, fp, idx))
 
                 elif low.endswith(".sass"):
                     sass_arch = (
@@ -401,6 +428,19 @@ runs:
                     reports.append(run_lean_audit("audit-ttgir", fp, arch_opt, fp, idx))
 
                 elif low.endswith((".so", ".o", ".a", ".cubin", ".fatbin")) or is_so_ver:
+                    if prefer_sass:
+                        sass_path = os.path.join(tmpdir, f"{idx}_{Path(fp).stem}.sass")
+                        ok, err = _disassemble_binary_to_sass(fp, sass_path)
+                        if not ok:
+                            print(f"::error::{gh_escape_msg(f'SASS disassembly failed for {fp}: {err}')}", file=sys.stderr)
+                            sys.exit(2)
+                        eff_arch = (
+                            "auto"
+                            if (not arch_opt or arch_opt.lower() == "auto" or is_amd_arch(arch_opt))
+                            else arch_opt
+                        )
+                        reports.append(run_lean_audit("audit-sass", sass_path, eff_arch, fp, idx))
+                        continue
                     cuobjdump = _find_tool(
                         "TILECERT_CUOBJDUMP",
                         ("cuobjdump", "/usr/local/cuda/bin/cuobjdump", os.path.expanduser("~/.local/cuda/bin/cuobjdump")),
@@ -417,10 +457,9 @@ runs:
                         sys.exit(2)
                     sections = _split_cuobjdump_ptx(dump.stdout)
                     if not sections:
-                        sass_dump = subprocess.run([cuobjdump, "--dump-sass", fp], text=True, capture_output=True)
-                        if sass_dump.returncode == 0 and "Function :" in sass_dump.stdout:
-                            sass_path = os.path.join(tmpdir, f"{idx}_{Path(fp).stem}.sass")
-                            Path(sass_path).write_text(sass_dump.stdout, encoding="utf-8")
+                        sass_path = os.path.join(tmpdir, f"{idx}_{Path(fp).stem}.sass")
+                        ok_s, _ = _disassemble_binary_to_sass(fp, sass_path)
+                        if ok_s:
                             eff_arch = (
                                 "auto"
                                 if (not arch_opt or arch_opt.lower() == "auto" or is_amd_arch(arch_opt))
