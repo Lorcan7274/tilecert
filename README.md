@@ -23,8 +23,8 @@ tar -xzf tilecert-lean-linux-x86_64.tar.gz
 ```
 
 **Which frontend to use:**
-- `audit-ptx`: Best default during NVIDIA kernel development — gives source `file:line` locations, parametric `ld.param` stride preconditions, and TMA/WGMMA/TMEM descriptor checks.
-- `audit-sass` (or `tilecert audit --sass kernel.cu|kernel.ptx|libfoo.so`): Best for post-`ptxas` verification and stripped production binaries (`.cubin`/`.so` without embedded PTX) — audits final `sm_80`–`sm_121a` machine code (with `-lineinfo` `file:line` locations and parametric `c[0x0]` stride checks) to catch `ptxas` de-vectorization (`LDS.64` splits), hot-loop `LDL`/`STL` register spills, and real post-compiler bank conflicts.
+- `audit-ptx`: Default for NVIDIA kernel development — gives `file:line` locations, parametric `ld.param` stride preconditions, and TMA/WGMMA/TMEM descriptor checks.
+- `audit-sass` (or `tilecert audit --sass`): For post-`ptxas` verification and stripped `.cubin`/`.so` binaries — audits final `sm_80`–`sm_121a` machine code (`-lineinfo` locations, parametric `c[0x0]` strides, `LDS.64` splits, hot-loop `LDL`/`STL` spills, and bank conflicts).
 - `audit-amdgpu`: For AMD CDNA3/CDNA4 (`.s` / `.hsaco`), which is already final machine ISA.
 - `audit-ttgir`: For Triton/Gluon shared-memory and TMEM layout encodings before LLVM lowering.
 
@@ -38,7 +38,7 @@ Example output:
 
 ### GitHub Action (CPU CI gate)
 
-Audit `.ptx`, `.sass`, AMDGPU `.s`, `.ttgir`, `.cu`/`.hip`, or compiled GPU binaries (`.so`, `.cubin`, `.fatbin`, `.hsaco`) on plain Linux CPU runners (stripped NVIDIA binaries without embedded PTX automatically fall back to `cuobjdump --dump-sass` + `audit-sass`):
+Audit `.ptx`, `.sass`, AMDGPU `.s`, `.ttgir`, `.cu`/`.hip`, or compiled GPU binaries (`.so`, `.cubin`, `.fatbin`, `.hsaco`) on plain Linux CPU runners (set `sass: 'true'` to force compiled SASS; stripped NVIDIA binaries without embedded PTX fall back to `audit-sass` automatically):
 
 ```yaml
 - uses: djsaunde/tilecert@v0
@@ -59,11 +59,12 @@ python3 -m venv .venv && .venv/bin/pip install --no-deps -e .
 ```
 
 ```bash
-# Audit CUDA/HIP sources, PTX, AMDGPU asm, TTGIR, or fatbins (SARIF + certificates)
+# Audit CUDA/HIP sources, PTX, SASS, AMDGPU asm, TTGIR, or fatbins (SARIF + certificates)
 .venv/bin/tilecert audit kernels/*.cu kernels/*.hip --sarif report.sarif --emit-cert certs/
+.venv/bin/tilecert audit --sass kernels/*.cu libfoo.so --sarif sass.sarif
 .venv/bin/tilecert audit-triton -- python my_triton_kernel.py
 
-# Compare before/after PTX, AMDGPU .s, or .ttgir for conflicts, de-vectorization, or spills
+# Compare before/after PTX, SASS, AMDGPU .s, or .ttgir for conflicts, de-vectorization, or spills
 .venv/bin/tilecert compare before.ptx after.ptx --arch sm_90a
 
 # Independently typecheck emitted Lean proof certificates
@@ -106,13 +107,13 @@ During `tilecert audit`, runtime-parameterized sites (`ld.param` in PTX, `s_load
 | Alignment, races, global | Alignment faults, intra-warp write-write races, 32B NVIDIA and 64B AMD global coalescing, post-`ptxas` SASS bank conflicts / `LDS.64` splits / `LDL`/`STL` spills | [PtxIsa.lean](TileCert/Isa/PtxIsa.lean), [SassIsa.lean](TileCert/Isa/SassIsa.lean), [AmdIsa.lean](TileCert/Isa/AmdIsa.lean), [CoalesceModel.lean](TileCert/Hardware/CoalesceModel.lean) |
 | Triton / Gluon `.ttgir` | `#ttg.{swizzled,amd_rotating,nvmma,padded,shared_linear}` and `#ttng.tensor_memory_encoding` | [Ttgir.lean](TileCert/Isa/Ttgir.lean) |
 | Rewrite synthesis | Conflict-free swizzles (preserving vector alignment `MBase`), row padding, and dual-arch CDNA3+CDNA4 GF(2) XOR rules, with C++20 export | [OptimizerModel.lean](TileCert/Hardware/OptimizerModel.lean), [Parametric.lean](TileCert/Hardware/Parametric.lean), [CppExporter.lean](TileCert/Bridge/CppExporter.lean) |
-| Parametric verification | Universal `∀ base stride` NVIDIA/AMD lifting, unbounded `∀ logRowB` swizzle proofs, runtime-param precondition synthesis (1–2 params via exact bit-window periodicity and warp-uniform abstraction), `BitVec 32` `bv_decide` certificates (`--emit-cert`), and JSON parameter grid checks | [Parametric.lean](TileCert/Hardware/Parametric.lean), [PtxIsa.lean](TileCert/Isa/PtxIsa.lean), [AmdIsa.lean](TileCert/Isa/AmdIsa.lean) |
+| Parametric verification | Universal `∀ base stride` NVIDIA/AMD lifting, unbounded `∀ logRowB` swizzle proofs, runtime-param precondition synthesis (1–2 params via exact bit-window periodicity and warp-uniform abstraction), `BitVec 32` `bv_decide` certificates (`--emit-cert`), and JSON parameter grid checks | [Parametric.lean](TileCert/Hardware/Parametric.lean), [PtxIsa.lean](TileCert/Isa/PtxIsa.lean), [SassIsa.lean](TileCert/Isa/SassIsa.lean), [AmdIsa.lean](TileCert/Isa/AmdIsa.lean) |
 
 ## Trust boundary
 
 The layout algebra, hardware bank/descriptor/TMEM models, and abstract-interpreter soundness ([Soundness.lean](TileCert/Isa/Soundness.lean)) are proved in Lean 4 using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`). Emitted `.lean` certificates typecheck independently via `lake env lean` (most by Lean's kernel alone; 32-bit parametric proofs use `bv_decide`, which also trusts Lean's compiled LRAT checker).
 
-The unproved TCB consists of the text parsers and abstract evaluators (`PtxIsa`, `SassIsa`, `AmdIsa`, `Ttgir`), C++ printer, optional Python wrappers, and (for PTX audits) `ptxas` lowering from PTX to SASS. AMDGPU `.s` is final machine ISA; on NVIDIA, run `audit-sass` (or `tilecert compare` on `.sass` / `cuobjdump --dump-sass`) to audit final compiled `sm_80`–`sm_121a` machine code and catch post-`ptxas` bank conflicts, `LDS.64` splits, and hot-loop `LDL`/`STL` spills, and confirm wall-clock speedups with `ncu`. Pass `--strict` to fail closed on unsliced/unresolved ops, unconstrained parametric preconditions, or bounded-sample sites (use `--assume` to supply runtime constraints or `--emit-cert` for full `BitVec 32` `bv_decide` proofs). TileCert does not verify full functional equivalence, cross-warp memory-model races, or `mbarrier` protocols; see [docs/SCOPE_AND_LANDSCAPE.md](docs/SCOPE_AND_LANDSCAPE.md).
+The unproved TCB consists of the text parsers and abstract evaluators (`PtxIsa`, `SassIsa`, `AmdIsa`, `Ttgir`), C++ printer, optional Python wrappers, and (for PTX audits) `ptxas` lowering to SASS. AMDGPU `.s` is already final machine ISA; on NVIDIA, run `audit-sass` (or `tilecert audit --sass`) to verify compiled `sm_80`–`sm_121a` machine code directly and confirm wall-clock speedups with `ncu`. Pass `--strict` to fail closed on unsliced/unresolved ops, unconstrained parametric preconditions, or bounded-sample sites (use `--assume` to supply runtime constraints or `--emit-cert` for full `BitVec 32` `bv_decide` proofs). TileCert does not verify full functional equivalence, cross-warp memory-model races, or `mbarrier` protocols; see [docs/SCOPE_AND_LANDSCAPE.md](docs/SCOPE_AND_LANDSCAPE.md).
 
 ## Validation
 

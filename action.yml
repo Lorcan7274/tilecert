@@ -1,5 +1,5 @@
 name: 'TileCert GPU Memory-Layout Verifier'
-description: 'Verify CUDA, HIP, PTX, AMDGPU, and Triton GPU kernels for bank conflicts, bounds, TMA/TMEM, and layout bugs with Lean 4.'
+description: 'Verify CUDA, HIP, PTX, SASS, AMDGPU, and Triton GPU kernels for bank conflicts, bounds, TMA/TMEM, and layout bugs with Lean 4.'
 
 branding:
   icon: 'shield'

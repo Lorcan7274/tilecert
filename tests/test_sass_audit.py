@@ -1051,3 +1051,86 @@ Function : k_param
     ps = json.loads(rs.stdout)["kernels"][0]["parametric_sites"][0]
     assert pp["verdict"] == ps["verdict"] == "CONDITIONAL_BCF"
     assert pp["worst_way"] == ps["worst_way"] == 32
+
+
+def test_sass_cert_skips_elected_atomic_and_strict_fails_conditional_param(tmp_path: Path):
+    """`--emit-cert` skips heuristically-suppressed elected `ATOMS` so Lean typechecks,
+    and `--strict` fails closed on `CONDITIONAL_BCF` parametric `c[0x0]` strides."""
+    sass_atom = """
+	code for sm_100a
+		Function : elected_atomic_plus_clean_lds
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  UMOV UR4, 0x400 ;
+        /*0020*/  @!P4 BRA 0x50 ;
+        /*0030*/  ATOMS.OR RZ, [UR4], R6 ;
+        /*0040*/  LEA R1, R0, UR4, 0x2 ;
+        /*0050*/  LDS R4, [R1] ;
+        /*0060*/  EXIT ;
+"""
+    cert_path = tmp_path / "ElectedCert.lean"
+    r = run_sass(sass_atom, "--emit-cert", str(cert_path), tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    tc = subprocess.run(
+        ["lake", "env", "lean", str(cert_path)],
+        cwd=str(REPO_ROOT), capture_output=True, text=True, check=False,
+    )
+    assert tc.returncode == 0, tc.stdout + tc.stderr
+
+    sass_param = """
+	code for sm_90a
+		Function : strict_param_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDC R9, c[0x0][0x168] ;
+        /*0020*/  IMAD R4, R0, R9, RZ ;
+        /*0030*/  LEA R4, R4, RZ, 0x2 ;
+        /*0040*/  LDS R5, [R4] ;
+        /*0050*/  EXIT ;
+"""
+    rs = run_sass(sass_param, "--strict", "--json", tmp_path=tmp_path)
+    assert rs.returncode == 1
+
+
+def test_sass_simt_early_exit_and_divergent_bra_reconvergence(tmp_path: Path):
+    """`@P0 EXIT` narrows `activeWarpMask` to surviving lanes (CUB half-warp sort pattern),
+    and divergent `@P0 BRA` reconverges the full 32-lane mask at the CFG join block."""
+    # Pattern from CUB DeviceSegmentedSortFallbackKernel: lanes 16..31 exit, lanes 0..15
+    # store to `0x400 + (tid.x % 16) * 4` with zero write race and 16 active lanes.
+    sass_exit = """
+	code for sm_90a
+		Function : cub_half_warp_early_exit
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  ISETP.GT.U32.AND P0, PT, R0, 0xf, PT ;
+        /*0020*/  @P0 EXIT ;
+        /*0030*/  IMAD.SHL.U32 R4, R0, 0x4, RZ ;
+        /*0040*/  LOP3.LUT R4, R4, 0x3c, RZ, 0xc0, !PT ;
+        /*0050*/  STS [R4+0x400], R22 ;
+        /*0060*/  EXIT ;
+"""
+    r1 = run_sass(sass_exit, "--json", tmp_path=tmp_path)
+    assert r1.returncode == 0, r1.stderr
+    k1 = json.loads(r1.stdout)["kernels"][0]
+    assert k1["error_sites"] == 0
+    assert k1["conflict_sites"] == 0
+    assert k1["sites"][0]["active_lanes"] == 16
+    assert k1["sites"][0]["write_race"] is False
+
+    # Divergent branch: lanes 0..15 take branch, lanes 16..31 fall through, then both
+    # reconverge at 0x60 where all 32 lanes execute LDS [tid.x * 4].
+    sass_bra = """
+	code for sm_90a
+		Function : divergent_bra_reconverge
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x2 ;
+        /*0020*/  ISETP.LT.U32.AND P0, PT, R0, 0x10, PT ;
+        /*0030*/  @P0 BRA 0x50 ;
+        /*0040*/  BRA 0x60 ;
+        /*0050*/  NOP ;
+        /*0060*/  LDS R4, [R1] ;
+        /*0070*/  EXIT ;
+"""
+    r2 = run_sass(sass_bra, "--json", tmp_path=tmp_path)
+    assert r2.returncode == 0, r2.stderr
+    k2 = json.loads(r2.stdout)["kernels"][0]
+    assert k2["error_sites"] == 0
+    assert k2["conflict_sites"] == 0
+    assert k2["sites"][0]["active_lanes"] == 32

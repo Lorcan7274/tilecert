@@ -511,8 +511,10 @@ private structure SassState where
   pMasks         : Std.HashMap Nat Nat     := {}  -- P0..P6 32-lane active masks
   upVals         : Std.HashMap Nat Bool    := {}  -- UP0..UP6 uniform predicates
   localMem       : Std.HashMap Nat SassVal := {}  -- stack slots `[R1+off]` from `STL`/`LDL`
+  activeWarpMask : Nat                     := fullWarpMask32
   seenCondBranch : Bool                    := false
-  deriving Inhabited
+
+private instance : Inhabited SassState := ⟨{}⟩
 
 namespace SassState
 
@@ -605,6 +607,28 @@ def evalGuardMask (st : SassState) : Option (Bool × Bool × Nat) → Option Nat
 /-- Active 32-lane warp mask for a guard, defaulting to full warp when predicate is unknown. -/
 def guardMask (st : SassState) (g : Option (Bool × Bool × Nat)) : Nat :=
   (st.evalGuardMask g).getD fullWarpMask32
+
+/-- Write a predicate destination (`P0..P6` / `UP0..UP6`, ignoring `PT`/`UPT`) with per-lane
+    masking under `gMask`. Passing `m? = none` soundly erases the predicate. -/
+def setPredMasked (st : SassState) (pTok : String) (gMask : Nat) (m? : Option Nat) : SassState :=
+  if gMask == 0 then st
+  else match parsePredToken pTok with
+    | some (neg, isUnif, idx) =>
+        if idx ≥ 7 then st
+        else match m? with
+          | none =>
+              if isUnif then { st with upVals := st.upVals.erase idx }
+              else { st with pMasks := st.pMasks.erase idx }
+          | some m0 =>
+              let m := if neg then fullWarpMask32 ^^^ m0 else m0
+              if isUnif then { st with upVals := st.upVals.insert idx (m != 0) }
+              else if gMask == fullWarpMask32 then { st with pMasks := st.pMasks.insert idx m }
+              else match st.pMasks.get? idx with
+                | some oldM =>
+                    let merged := (m &&& gMask) ||| (oldM &&& (fullWarpMask32 ^^^ gMask))
+                    { st with pMasks := st.pMasks.insert idx merged }
+                | none => { st with pMasks := st.pMasks.erase idx }
+    | none => st
 
 end SassState
 
@@ -1055,11 +1079,7 @@ private def stepSassState (st : SassState) (ins : SassInstr)
               return some (pMask, lanes)
           | _, _ => none
       -- Update optional in-bounds predicate destination `ops[0]`.
-      if let some (_, isUnifP, pIdx) := parsePredToken ops[0]! then
-        if !isUnifP && pIdx < 7 then
-          stOut := match laneMap? with
-            | some (pm, _) => { stOut with pMasks := stOut.pMasks.insert pIdx pm }
-            | none         => { stOut with pMasks := stOut.pMasks.erase pIdx }
+      stOut := stOut.setPredMasked ops[0]! gMask (laneMap?.map Prod.fst)
       -- Update destination register `ops[1]`.
       if let some dst := parseSassReg ops[1]! then
         let res : SassVal :=
@@ -1238,22 +1258,14 @@ private def stepSassState (st : SassState) (ins : SassInstr)
       if let some dst := parseSassReg ops[off]! then
         s1 := setDst s1 dst res
       if off ≥ 1 then
-        if let some (_, isUnifP, pIdx) := parsePredToken ops[0]! then
-          if pIdx < 7 then
-            if !res.isParamBase then
-              match res.toVec32 with
-              | some rv =>
-                  let mut pm : Nat := 0
-                  for l in [0:32] do
-                    if rv[l]! != 0 then pm := pm ||| (1 <<< l)
-                  s1 := if isUnifP then { s1 with upVals := s1.upVals.insert pIdx (pm != 0) }
-                        else { s1 with pMasks := s1.pMasks.insert pIdx pm }
-              | none =>
-                  s1 := if isUnifP then { s1 with upVals := s1.upVals.erase pIdx }
-                        else { s1 with pMasks := s1.pMasks.erase pIdx }
-            else
-              s1 := if isUnifP then { s1 with upVals := s1.upVals.erase pIdx }
-                    else { s1 with pMasks := s1.pMasks.erase pIdx }
+        let pm? : Option Nat :=
+          if res.isParamBase then none
+          else res.toVec32.map fun rv => Id.run do
+            let mut pm : Nat := 0
+            for l in [0:32] do
+              if rv[l]! != (0 : UInt32) then pm := pm ||| (1 <<< l)
+            return pm
+        s1 := s1.setPredMasked ops[0]! gMask pm?
       return s1
     return st
   -- SHF / USHF: funnel shift `SHF.L.U32 Rd, Ra, sh, Rb` / `SHF.R.U32.HI Rd, Ra, sh, Rb`
@@ -1301,15 +1313,18 @@ private def stepSassState (st : SassState) (ins : SassInstr)
             return setDst st dst (.vec merged (va.isParamBase || vb.isParamBase))
         | _, _ => return setDst st dst .unknown
     return st
-  -- STL / LDL: local-memory stack-slot forwarding for spilled registers (`[R1+off]`)
+  -- STL / LDL: local-memory stack-slot forwarding for spilled 32/64/128-bit registers (`[R1+off]`)
   if base == "STL" then
     if ops.size ≥ 2 then
+      let isSubWord := fastHasSub op ".U8" || fastHasSub op ".S8" || fastHasSub op ".U16" || fastHasSub op ".S16"
       let words : Nat :=
         if fastHasSub op ".128" then 4 else if fastHasSub op ".64" then 2 else 1
       match evalLocalSlot? st ops[0]! with
       | some off =>
           let mut lm := st.localMem
-          if gMask == fullWarpMask32 then
+          if isSubWord then
+            lm := lm.erase (off - off % 4)
+          else if gMask == fullWarpMask32 then
             match parseSassReg ops[1]! with
             | some (SassReg.r rIdx) =>
                 for w in [0:words] do
@@ -1326,6 +1341,8 @@ private def stepSassState (st : SassState) (ins : SassInstr)
   if base == "LDL" then
     if ops.size ≥ 2 then
       if let some dst := parseSassReg ops[0]! then
+        let isSubWord := fastHasSub op ".U8" || fastHasSub op ".S8" || fastHasSub op ".U16" || fastHasSub op ".S16"
+        if isSubWord then return invalidateDst st dst false
         let words : Nat :=
           if fastHasSub op ".128" then 4 else if fastHasSub op ".64" then 2 else 1
         match evalLocalSlot? st ops[1]! with
@@ -1410,31 +1427,10 @@ private def stepSassState (st : SassState) (ins : SassInstr)
       let ma? := st.evalGuardMask (parsePredToken ops[2]!)
       let mb? := st.evalGuardMask (parsePredToken ops[3]!)
       let mc? := st.evalGuardMask (parsePredToken ops[4]!)
-      let mut s1 := st
-      let writePred (s : SassState) (pTok lutTok : String) : SassState :=
-        match parsePredToken pTok with
-        | some (neg, isUnif, idx) =>
-            if idx < 7 then
-              match parseSassInt lutTok with
-              | some lutInt =>
-                  let lut := UInt8.ofNat (lutInt.toNat % 256)
-                  match evalPlop3Opt ma? mb? mc? lut with
-                  | some m0 =>
-                      let m := if neg then fullWarpMask32 ^^^ m0 else m0
-                      if isUnif then { s with upVals := s.upVals.insert idx (m != 0) }
-                      else { s with pMasks := s.pMasks.insert idx m }
-                  | none =>
-                      if isUnif then { s with upVals := s.upVals.erase idx }
-                      else { s with pMasks := s.pMasks.erase idx }
-              | none =>
-                  if isUnif then { s with upVals := s.upVals.erase idx }
-                  else { s with pMasks := s.pMasks.erase idx }
-            else s
-        | none => s
-      s1 := writePred s1 ops[0]! ops[5]!
-      if ops.size ≥ 7 then
-        s1 := writePred s1 ops[1]! ops[6]!
-      return s1
+      let evalLut (lutTok : String) : Option Nat :=
+        (parseSassInt lutTok).bind fun li => evalPlop3Opt ma? mb? mc? (UInt8.ofNat (li.toNat % 256))
+      let s1 := st.setPredMasked ops[0]! gMask (evalLut ops[5]!)
+      return if ops.size ≥ 7 then s1.setPredMasked ops[1]! gMask (evalLut ops[6]!) else s1
     return st
   -- ISETP / UISETP: track warp-active predicate masks on lane-dependent comparisons (with `.AND`/`.OR`/`.XOR` combiner)
   if base == "ISETP" || base == "UISETP" then
@@ -1444,35 +1440,14 @@ private def stepSassState (st : SassState) (ins : SassInstr)
       let combMask? : Option Nat :=
         if ops.size ≥ 5 then st.evalGuardMask (parsePredToken ops[4]!)
         else some fullWarpMask32
-      let mut s1 := st
       let effMask? : Option Nat := do
         let m ← evalIsetpMask op va vb
         let cm ← combMask?
         if fastHasSub op ".OR" then pure (m ||| cm)
         else if fastHasSub op ".XOR" then pure (m ^^^ cm)
         else pure (m &&& cm)
-      if let some (neg, isUnif, idx) := parsePredToken ops[0]! then
-        if idx < 7 then
-          s1 := match effMask? with
-            | some m =>
-                let eff := if neg then fullWarpMask32 ^^^ m else m
-                if isUnif then { s1 with upVals := s1.upVals.insert idx (eff != 0) }
-                else { s1 with pMasks := s1.pMasks.insert idx eff }
-            | none =>
-                if isUnif then { s1 with upVals := s1.upVals.erase idx }
-                else { s1 with pMasks := s1.pMasks.erase idx }
-      if let some (neg2, isUnif2, idx2) := parsePredToken ops[1]! then
-        if idx2 < 7 then
-          s1 := match effMask? with
-            | some m =>
-                let inv := fullWarpMask32 ^^^ m
-                let eff := if neg2 then fullWarpMask32 ^^^ inv else inv
-                if isUnif2 then { s1 with upVals := s1.upVals.insert idx2 (eff != 0) }
-                else { s1 with pMasks := s1.pMasks.insert idx2 eff }
-            | none =>
-                if isUnif2 then { s1 with upVals := s1.upVals.erase idx2 }
-                else { s1 with pMasks := s1.pMasks.erase idx2 }
-      return s1
+      let s1 := st.setPredMasked ops[0]! gMask effMask?
+      return s1.setPredMasked ops[1]! gMask (effMask?.map (fullWarpMask32 ^^^ ·))
     return st
   -- Any other instruction writing a vector/uniform destination register invalidates it
   if !isNonRegWriteOp base then
@@ -1562,6 +1537,7 @@ private def joinSassState (s1 s2 : SassState) : SassState := Id.run do
       if v1 == v2 then localMem := localMem.insert k v1
   return {
     rRegs, urRegs, pMasks, upVals, localMem,
+    activeWarpMask := s1.activeWarpMask ||| s2.activeWarpMask,
     seenCondBranch := s1.seenCondBranch || s2.seenCondBranch
   }
 
@@ -1600,16 +1576,26 @@ private def analyzeTerminator (ins : SassInstr) :
   else
     none
 
-/-- Refine a uniform predicate (`UP0..UP6`) along the taken or fallthrough edge of a conditional branch. -/
-private def refineUnifPred (st : SassState) (pred? : Option (Bool × Bool × Nat))
+/-- Refine uniform predicates (`UP0..UP6`) and the SIMT active-lane mask along the taken
+    or fallthrough edge of a conditional terminator (`@P EXIT`, `@P BRA`, `BRA.U`). -/
+private def refineBranchEdge (st : SassState) (pred? : Option (Bool × Bool × Nat))
     (taken : Bool) : SassState :=
-  match pred? with
-  | some (neg, true, idx) =>
-      if idx < 7 then
-        let val := if taken then !neg else neg
-        { st with upVals := st.upVals.insert idx val }
-      else st
-  | _ => st
+  let s1 :=
+    match pred? with
+    | some (neg, true, idx) =>
+        if idx < 7 then
+          let val := if taken then !neg else neg
+          { st with upVals := st.upVals.insert idx val }
+        else st
+    | _ => st
+  match st.evalGuardMask pred? with
+  | some gm =>
+      let laneMask := if taken then gm else fullWarpMask32 ^^^ gm
+      { s1 with activeWarpMask := st.activeWarpMask &&& laneMask }
+  | none => s1
+
+private def preserveNonZeroMask (baseMask : Nat) (s : SassState) : SassState :=
+  if s.activeWarpMask == 0 then { s with activeWarpMask := baseMask } else s
 
 /-- Split a SASS instruction array into basic blocks `(blocks, pcToBlockIdx)` at `BRA` targets
     and immediately after `BRA`/`EXIT`/`RET` terminators. -/
@@ -1673,7 +1659,7 @@ private structure ConcreteSmemEval where
 private def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
     (kind : AccessKind) (width : AccessWidth) : Option ConcreteSmemEval := Id.run do
   let some addrTok := ins.operands.find? (fun tok => fastHasSub tok "[") | return none
-  let rawMask := st.guardMask ins.guard
+  let rawMask := st.guardMask ins.guard &&& st.activeWarpMask
   let mask :=
     match width with
     | .ldmatrix_x1 => rawMask &&& 0xff
@@ -1729,6 +1715,7 @@ private def advanceLoopHeaderState (hdrSt latchSt : SassState) : Option SassStat
     pMasks := latchSt.pMasks,
     upVals := latchSt.upVals,
     localMem := latchSt.localMem,
+    activeWarpMask := hdrSt.activeWarpMask,
     seenCondBranch := hdrSt.seenCondBranch || latchSt.seenCondBranch
   }
 
@@ -1889,66 +1876,56 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
 
       -- Audit shared-memory access sites
       if let some (kind, width) := classifySassSmemOp op b then
-        let addrOp? := ins.operands.find? (fun tok => fastHasSub tok "[")
-        -- Hardware-accurate pointer-lane mask for `LDSM`/`STSM`: x1 uses lanes 0..7, x2 uses lanes 0..15.
-        let rawMask := st.guardMask ins.guard
-        let mask :=
-          match width with
-          | .ldmatrix_x1 => rawMask &&& 0xff
-          | .ldmatrix_x2 => rawMask &&& 0xffff
-          | _ => rawMask
-        let actLanes := popcount32 mask
-        match addrOp? with
-        | some addrTok =>
-            let aval := evalMemAddr st addrTok
-            match resolveConcreteAddr? mask aval with
-            | some (addrsU32, isUnifAddr) =>
-                let addrsNat := addrsU32.map UInt32.toNat
-                let (bcf0, mw0, ex0) := fastMaskedBankStatsArr kind width mask addrsNat
-                let hasUnknownGuard := ins.guard.isSome && (st.evalGuardMask ins.guard).isNone
-                let electedUnif := isUnifAddr && (st.seenCondBranch || ins.guard.isSome)
-                let (bcf, mw, ex) :=
-                  if kind == .atomic && (electedUnif || hasUnknownGuard) then (true, 1, 0)
-                  else (bcf0, mw0, ex0)
-                let alignBytes := width.bytesPerAccess
-                let mut mis := false
-                for i in [0:32] do
-                  if mask.testBit i && alignBytes > 1 && addrsNat[i]! % alignBytes != 0 then
-                    mis := true
-                let wr :=
-                  if kind == .store then
-                    if hasUnknownGuard || electedUnif then false
-                    else !fastCheckMaskedWarpByteWriteRaceFreeArr width mask addrsNat
-                  else false
-                if !bcf then conflictSites := conflictSites + 1
-                if mis || wr then errorSites := errorSites + 1
-                -- Detect split `LDS.32` pairs (e.g. `FBGEMM#6979` broken `LDS.64` alignment)
-                if b == "LDS" && width == .b32 then
-                  match prevLds32 with
-                  | some (prevPc, prevAddrs) =>
-                      let mut allAdj4 := true
-                      for i in [0:32] do
-                        if addrsNat[i]! != prevAddrs[i]! + 4 then allAdj4 := false
-                      if allAdj4 && ins.pc ≤ prevPc + 0x40 then
-                        warnings := warnings.push s!"pc=0x{Nat.toDigits 16 prevPc |> String.ofList}/0x{Nat.toDigits 16 ins.pc |> String.ofList}: consecutive 32-bit `LDS` at +4B offset (possible `ptxas` `LDS.64` de-vectorization)"
-                  | none => pure ()
-                  prevLds32 := some (ins.pc, addrsNat)
-                else
-                  prevLds32 := none
-                siteIdxByPc := siteIdxByPc.insert ins.pc sites.size
-                sites := sites.push {
-                  pc := ins.pc, opcode := op, kind, accessWidth := width,
-                  activeMask := mask, activeLanes := actLanes, inLoop,
-                  sampleAddrs := addrsNat, bankConflictFree := bcf,
-                  maxWay := mw, excessWavefronts := ex,
-                  misaligned := mis, writeRace := wr,
-                  hasParamBase := aval.isParamBase, resolved := true,
-                  sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
-                }
-            | none =>
+        let pushUnresolved (mask actLanes : Nat) : SassSiteResult := {
+          pc := ins.pc, opcode := op, kind, accessWidth := width,
+          activeMask := mask, activeLanes := actLanes, inLoop,
+          sampleAddrs := #[], bankConflictFree := true,
+          maxWay := 1, excessWavefronts := 0,
+          misaligned := false, writeRace := false,
+          hasParamBase := false, resolved := false,
+          sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+        }
+        match evalSmemSiteConcrete st ins kind width with
+        | some ev =>
+            if !ev.bankConflictFree then conflictSites := conflictSites + 1
+            if ev.misaligned || ev.writeRace then errorSites := errorSites + 1
+            -- Detect split `LDS.32` pairs (e.g. `FBGEMM#6979` broken `LDS.64` alignment)
+            if b == "LDS" && width == .b32 then
+              match prevLds32 with
+              | some (prevPc, prevAddrs) =>
+                  let mut allAdj4 := true
+                  for i in [0:32] do
+                    if ev.addrsNat[i]! != prevAddrs[i]! + 4 then allAdj4 := false
+                  if allAdj4 && ins.pc ≤ prevPc + 0x40 then
+                    warnings := warnings.push s!"pc=0x{Nat.toDigits 16 prevPc |> String.ofList}/0x{Nat.toDigits 16 ins.pc |> String.ofList}: consecutive 32-bit `LDS` at +4B offset (possible `ptxas` `LDS.64` de-vectorization)"
+              | none => pure ()
+              prevLds32 := some (ins.pc, ev.addrsNat)
+            else
+              prevLds32 := none
+            siteIdxByPc := siteIdxByPc.insert ins.pc sites.size
+            sites := sites.push {
+              pc := ins.pc, opcode := op, kind, accessWidth := width,
+              activeMask := ev.activeMask, activeLanes := ev.activeLanes, inLoop,
+              sampleAddrs := ev.addrsNat, bankConflictFree := ev.bankConflictFree,
+              maxWay := ev.maxWay, excessWavefronts := ev.excessWavefronts,
+              misaligned := ev.misaligned, writeRace := ev.writeRace,
+              hasParamBase := ev.hasParamBase, resolved := true,
+              sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+            }
+        | none =>
+            let rawMask := st.guardMask ins.guard &&& st.activeWarpMask
+            let mask :=
+              match width with
+              | .ldmatrix_x1 => rawMask &&& 0xff
+              | .ldmatrix_x2 => rawMask &&& 0xffff
+              | _ => rawMask
+            let actLanes := popcount32 mask
+            match ins.operands.find? (fun tok => fastHasSub tok "[") with
+            | none => unresolvedSites := unresolvedSites + 1
+            | some addrTok =>
                 -- Check if `aval` is a 1-parameter strided affine `c[0x0][off]` expression;
                 -- verify universally over all `P : Nat` via mod-128B periodicity (`Parametric.lean`).
-                match aval with
+                match evalMemAddr st addrTok with
                 | .affine pname baseA coeffA _ =>
                     if baseA.size == 32 && coeffA.size == 32 then
                       let alignReq := width.bytesPerAccess
@@ -1983,29 +1960,11 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
                     else
                       unresolvedSites := unresolvedSites + 1
                       siteIdxByPc := siteIdxByPc.insert ins.pc sites.size
-                      sites := sites.push {
-                        pc := ins.pc, opcode := op, kind, accessWidth := width,
-                        activeMask := mask, activeLanes := actLanes, inLoop,
-                        sampleAddrs := #[], bankConflictFree := true,
-                        maxWay := 1, excessWavefronts := 0,
-                        misaligned := false, writeRace := false,
-                        hasParamBase := false, resolved := false,
-                        sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
-                      }
+                      sites := sites.push (pushUnresolved mask actLanes)
                 | _ =>
                     unresolvedSites := unresolvedSites + 1
                     siteIdxByPc := siteIdxByPc.insert ins.pc sites.size
-                    sites := sites.push {
-                      pc := ins.pc, opcode := op, kind, accessWidth := width,
-                      activeMask := mask, activeLanes := actLanes, inLoop,
-                      sampleAddrs := #[], bankConflictFree := true,
-                      maxWay := 1, excessWavefronts := 0,
-                      misaligned := false, writeRace := false,
-                      hasParamBase := false, resolved := false,
-                      sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
-                    }
-        | none =>
-            unresolvedSites := unresolvedSites + 1
+                    sites := sites.push (pushUnresolved mask actLanes)
 
       -- Optional global-memory 32B sector coalescing audit
       if checkGlobal then
@@ -2048,24 +2007,24 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
           feasIn := feasIn.set! (bi + 1) (mergeIntoOpt feasIn[bi + 1]! st)
           structIn := structIn.set! (bi + 1) (mergeIntoOpt structIn[bi + 1]! st)
     | some (tgt?, falls, cond?, isIndirect) =>
-        let gMask? := st.evalGuardMask cond?
-        let takenFeasible := match gMask? with | some 0 => false | _ => true
-        let fallFeasible := falls && (match gMask? with | some m => m != fullWarpMask32 | none => true)
+        let stTaken := refineBranchEdge st cond? true
+        let stFall := refineBranchEdge st cond? false
+        let takenFeasible := stTaken.activeWarpMask != 0
+        let fallFeasible := falls && stFall.activeWarpMask != 0
         if isIndirect && takenFeasible then
-          let stBrx := { refineUnifPred st cond? true with seenCondBranch := true }
+          let stBrx := { stTaken with seenCondBranch := true }
           brxJoin := if enteredViaStatic then some stBrx else mergeIntoOpt brxJoin stBrx
         if let some tpc := tgt? then
           if let some dstBlk := pcToBlk.get? tpc then
             if dstBlk > bi then
-              let stTaken := refineUnifPred st cond? true
-              structIn := structIn.set! dstBlk (mergeIntoOpt structIn[dstBlk]! stTaken)
+              structIn := structIn.set! dstBlk
+                (mergeIntoOpt structIn[dstBlk]! (preserveNonZeroMask st.activeWarpMask stTaken))
               if takenFeasible then
                 feasIn := feasIn.set! dstBlk (mergeIntoOpt feasIn[dstBlk]! stTaken)
             else if takenFeasible && bi - dstBlk ≤ 16 then
               -- Multi-iteration loop IV verification (`k = 1, 2, 3`) on inner loops:
               -- catches odd-stride bank conflicts or misalignments that only appear on `k ≥ 1`.
-              let stTaken0 := refineUnifPred st cond? true
-              if let some nextSt0 := advanceLoopHeaderState blkEntry[dstBlk]! stTaken0 then
+              if let some nextSt0 := advanceLoopHeaderState blkEntry[dstBlk]! stTaken then
                 let mut curHdr := nextSt0
                 let span := bi - dstBlk + 1
                 for _iter in [0:3] do
@@ -2098,28 +2057,26 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
                             if offB + 1 < span then
                               lFeas := lFeas.set! (offB + 1) (mergeIntoOpt lFeas[offB + 1]! lst)
                         | some (ltgt?, lfalls, lcond?, _) =>
-                            let lgm? := lst.evalGuardMask lcond?
-                            let ltFeas := match lgm? with | some 0 => false | _ => true
-                            let lfFeas := lfalls && (match lgm? with | some m => m != fullWarpMask32 | none => true)
+                            let lTaken := refineBranchEdge lst lcond? true
+                            let lFall := refineBranchEdge lst lcond? false
                             if let some ltpc := ltgt? then
                               if let some ldst := pcToBlk.get? ltpc then
-                                if ldst > lj && ldst ≤ bi && ltFeas then
+                                if ldst > lj && ldst ≤ bi && lTaken.activeWarpMask != 0 then
                                   let lOff := ldst - dstBlk
-                                  lFeas := lFeas.set! lOff (mergeIntoOpt lFeas[lOff]! (refineUnifPred lst lcond? true))
-                            if lfFeas && offB + 1 < span then
-                              lFeas := lFeas.set! (offB + 1) (mergeIntoOpt lFeas[offB + 1]! (refineUnifPred lst lcond? false))
+                                  lFeas := lFeas.set! lOff (mergeIntoOpt lFeas[lOff]! lTaken)
+                            if lfalls && lFall.activeWarpMask != 0 && offB + 1 < span then
+                              lFeas := lFeas.set! (offB + 1) (mergeIntoOpt lFeas[offB + 1]! lFall)
                   match latchExit? with
                   | none => break
                   | some lstEnd =>
-                      let endGm? := lstEnd.evalGuardMask cond?
-                      let stillTaken := match endGm? with | some 0 => false | _ => true
-                      if !stillTaken then break
-                      match advanceLoopHeaderState curHdr (refineUnifPred lstEnd cond? true) with
+                      let endTaken := refineBranchEdge lstEnd cond? true
+                      if endTaken.activeWarpMask == 0 then break
+                      match advanceLoopHeaderState curHdr endTaken with
                       | some nextHdr => curHdr := nextHdr
                       | none => break
         if falls && bi + 1 < numBlks then
-          let stFall := refineUnifPred st cond? false
-          structIn := structIn.set! (bi + 1) (mergeIntoOpt structIn[bi + 1]! stFall)
+          structIn := structIn.set! (bi + 1)
+            (mergeIntoOpt structIn[bi + 1]! (preserveNonZeroMask st.activeWarpMask stFall))
           if fallFeasible then
             feasIn := feasIn.set! (bi + 1) (mergeIntoOpt feasIn[bi + 1]! stFall)
 
@@ -2153,15 +2110,14 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
           if bi + 1 < numBlks then
             pFeas := pFeas.set! (bi + 1) (mergeIntoOpt pFeas[bi + 1]! pst)
       | some (tgt?, falls, cond?, _) =>
-          let gm? := pst.evalGuardMask cond?
-          let tFeas := match gm? with | some 0 => false | _ => true
-          let fFeas := falls && (match gm? with | some m => m != fullWarpMask32 | none => true)
+          let pTaken := refineBranchEdge pst cond? true
+          let pFall := refineBranchEdge pst cond? false
           if let some tpc := tgt? then
             if let some dstBlk := pcToBlk.get? tpc then
-              if dstBlk > bi && tFeas then
-                pFeas := pFeas.set! dstBlk (mergeIntoOpt pFeas[dstBlk]! (refineUnifPred pst cond? true))
-          if fFeas && bi + 1 < numBlks then
-            pFeas := pFeas.set! (bi + 1) (mergeIntoOpt pFeas[bi + 1]! (refineUnifPred pst cond? false))
+              if dstBlk > bi && pTaken.activeWarpMask != 0 then
+                pFeas := pFeas.set! dstBlk (mergeIntoOpt pFeas[dstBlk]! pTaken)
+          if falls && pFall.activeWarpMask != 0 && bi + 1 < numBlks then
+            pFeas := pFeas.set! (bi + 1) (mergeIntoOpt pFeas[bi + 1]! pFall)
 
   if stats.hotSpills > 0 then
     warnings := warnings.push s!"PATTERN-09: {stats.hotSpills} local-memory register spill op(s) (`LDL`/`STL`) inside detected loop(s)"
@@ -2226,6 +2182,9 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
     for s in k.sites do
       if emitted ≥ maxCertSites then break
       if !s.resolved || !s.bankConflictFree || s.sampleAddrs.size != 32 then continue
+      -- Only emit kernel-checked certificates when the concrete masked bank predicate actually holds
+      -- (skips elected single-lane uniform `ATOMS` whose conflict was suppressed heuristically).
+      if !(fastMaskedBankStatsArr s.kind s.accessWidth s.activeMask s.sampleAddrs).1 then continue
       let kC := sassKindCtor s.kind
       let wC := sassWidthCtor s.accessWidth
       let arrStr := String.intercalate ", " (s.sampleAddrs.toList.map toString)

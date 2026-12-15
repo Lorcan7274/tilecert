@@ -1074,7 +1074,7 @@ def _unpack_binary(
 def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: bool = False) -> int:
     p = argparse.ArgumentParser(
         prog=prog,
-        description="Native Lean 4 GPU kernel audit (.cu, .hip, .ptx, .s, .ttgir, .cubin/.so/.hsaco, or dirs).",
+        description="Native Lean 4 GPU kernel audit (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin/.so/.hsaco, or dirs).",
     )
     p.add_argument("targets", nargs="+", help="Files, globs, or directories")
     p.add_argument("--arch", default="auto", help="Target arch (auto, sm_80, sm_90a, sm_100a, sm_120, gfx942, gfx950)")
@@ -1197,7 +1197,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                 jobs = [("audit-ttgir", fpath, args.arch)]
             elif low.endswith(NVIDIA_BIN_EXTS + AMD_BIN_EXTS) or ".so." in low:
                 jobs, err = _unpack_binary(fpath, tmpdir, idx, args.arch, prefer_sass=args.sass)
-                if low.endswith(NVIDIA_BIN_EXTS) or ".so." in low:
+                if (low.endswith(NVIDIA_BIN_EXTS) or ".so." in low) and not any(sub == "audit-sass" for sub, _, _ in jobs):
                     sass_ops = _extract_sass_smem_ops(fpath)
                 if err:
                     print(f"[FAIL] {fpath}: {err}", file=sys.stderr)
@@ -2496,7 +2496,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(f"TileCert v{__version__} — Lean 4 GPU Layout, NVPTX, AMDGPU & Triton Verifier")
         print("\nCommands:")
-        print("  tilecert audit         <files|dirs...>  One-command audit (.cu, .hip, .ptx, .s, .amdgcn, .ttgir, binaries) + SARIF & fixes")
+        print("  tilecert audit         <files|dirs...>  One-command audit (.cu, .hip, .ptx, .sass, .s, .amdgcn, .ttgir, binaries; --sass for compiled SASS)")
         print("  tilecert audit-cuda    <file.cu...>     Compile CUDA .cu -> PTX (supports --compile-commands) and audit with tilecert-lean")
         print("  tilecert audit-hip     <file.hip...>    Compile HIP .hip -> AMDGPU asm (supports --compile-commands) and audit with tilecert-lean")
         print("  tilecert audit-binary  <bin...>         Unpack & audit compiled GPU binaries (.cubin, .fatbin, .so, .o, .hsaco, .co) + SASS")
@@ -2507,7 +2507,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("  tilecert optimize      <target|flags>   Synthesize & prove bank-conflict-free swizzle/padding rewrites")
         print("  tilecert optimize-parametric <flags>    Synthesize verified ∀-quantified pad/swizzle/gf2 rules (.lean cert + C++20 .hpp)")
         print("  tilecert export        --name N --layout \"...\" [-o out.hpp]  Export verified C++20 CuTe header")
-        print("  tilecert wrap-nvcc     [--report-dir DIR] [--strict] [--] <nvcc args...>   Drop-in NVCC build interceptor")
+        print("  tilecert wrap-nvcc     [--report-dir DIR] [--sass] [--strict] [--] <nvcc args...>  Drop-in NVCC build interceptor")
         print("  tilecert wrap-hipcc    [--report-dir DIR] [--strict] [--] <hipcc args...>  Drop-in HIPCC build interceptor")
         return 0
 

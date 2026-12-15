@@ -1951,7 +1951,8 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
     if let .error e := ← writeFileSafe cp certTxt then
       IO.eprintln s!"ERROR: {e}"; return 2
   let hasErrors := kernels.any fun k =>
-    k.errorSites > 0 || (o.strictMode && k.unresolvedSites > 0)
+    k.errorSites > 0 ||
+    (o.strictMode && (k.unresolvedSites > 0 || k.parametricSites.any (fun ps => ps.verdict != .alwaysBcf)))
   if o.sarifMode then
     let mut findings : List SarifFinding := []
     for k in kernels do
