@@ -6,7 +6,7 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 |---|---|---|---|
 | `Dao-AILab/quack` | [#288](https://github.com/Dao-AILab/quack/pull/288) | Merged | Fix Hadamard SMEM swizzle shift for `N=256` and `N=512` (1.22x faster at `N=256`, 1.06x at `N=512` on H100) |
 | `ROCm/aiter` | [#9332](https://github.com/ROCm/aiter/pull/9332) | Merged | Add XOR LDS swizzle in `mhc_fused_post_pre_gemm_sqrsum_kernel` (1.12x to 1.14x faster on MI300X, 99.7% fewer LDS bank conflicts) |
-| `turboderp-org/exllamav3` | [#732](https://github.com/turboderp-org/exllamav3/pull/732) | Merged to `dev` | Use warp-striped `float4` layout for `sh_c` in multi-row `threadblock_reduce` (1.05x to 1.06x faster on H100 MoE prefill, 99.9% fewer conflicts) |
+| `turboderp-org/exllamav3` | [#732](https://github.com/turboderp-org/exllamav3/pull/732) | Merged | Use warp-striped `float4` layout for `sh_c` in multi-row `threadblock_reduce` (1.05x to 1.06x faster on H100 MoE prefill, 99.9% fewer conflicts) |
 | `ROCm/aiter` | [#9318](https://github.com/ROCm/aiter/pull/9318) | Merged | Fix `BK=256` uninitialized LDS `NaN`, `K < BK` OOB reads, and LDS bank conflicts in `fused_split_gdr_update.cu` |
 | `vllm-project/vllm` | [#72290](https://github.com/vllm-project/vllm/pull/72290) | Merged | Vectorize BF16/FP16 `load_state4` and `store_state4` to 64-bit `uint2` in GDN decode (1.02x to 1.03x faster on H100 `S=4` MTP decode) |
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
