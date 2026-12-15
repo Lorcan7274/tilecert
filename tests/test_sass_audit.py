@@ -2,10 +2,12 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN = REPO_ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
+TILECERT_CLI = [sys.executable, "-m", "tilecert.cli"]
 
 
 def run_sass(sass_text: str, *extra_args: str, tmp_path: Path):
@@ -260,12 +262,11 @@ arch = sm_90a
         /*0030*/  LDS R5, [R1+0x4] ;
         /*0040*/  EXIT ;
 """)
-    py = str(REPO_ROOT / ".venv" / "bin" / "tilecert")
-    ra = subprocess.run([py, "audit", str(before_sass)], capture_output=True, text=True, check=False)
+    ra = subprocess.run([*TILECERT_CLI, "audit", str(before_sass)], capture_output=True, text=True, check=False)
     assert ra.returncode == 0, ra.stdout + ra.stderr
     assert "vec_kernel" in ra.stdout
 
-    rc = subprocess.run([py, "compare", str(before_sass), str(after_sass), "--json"], capture_output=True, text=True, check=False)
+    rc = subprocess.run([*TILECERT_CLI, "compare", str(before_sass), str(after_sass), "--json"], capture_output=True, text=True, check=False)
     assert rc.returncode == 1, rc.stdout + rc.stderr
     cmp_doc = json.loads(rc.stdout)
     assert cmp_doc["passed"] is False
@@ -723,7 +724,6 @@ def test_python_cli_sass_mode_cu_ptx_binary_and_wrap_nvcc(tmp_path: Path):
         "TILECERT_NVDISASM": fake_nvdisasm,
         "TILECERT_CUOBJDUMP": fake_cuobjdump,
     })
-    py = str(REPO_ROOT / ".venv" / "bin" / "tilecert")
 
     cu_f = tmp_path / "k.cu"
     cu_f.write_text("__global__ void cli_sass_mode_kernel() {}\n")
@@ -734,7 +734,7 @@ def test_python_cli_sass_mode_cu_ptx_binary_and_wrap_nvcc(tmp_path: Path):
 
     # 1. `.cu` with `--sass` preserves `-lineinfo` via nvdisasm -g
     j_cu = tmp_path / "cu.json"
-    r1 = subprocess.run([py, "audit", "--sass", str(cu_f), "--json", str(j_cu)], env=env, capture_output=True, text=True)
+    r1 = subprocess.run([*TILECERT_CLI, "audit", "--sass", str(cu_f), "--json", str(j_cu)], env=env, capture_output=True, text=True)
     assert r1.returncode == 0, r1.stdout + r1.stderr
     k1 = json.loads(j_cu.read_text())["files"][0]["kernels"][0]
     assert k1["name"] == "cli_sass_mode_kernel"
@@ -743,13 +743,13 @@ def test_python_cli_sass_mode_cu_ptx_binary_and_wrap_nvcc(tmp_path: Path):
 
     # 2. `.ptx` with `--sass` assembles via ptxas and audits SASS
     j_ptx = tmp_path / "ptx.json"
-    r2 = subprocess.run([py, "audit", "--sass", str(ptx_f), "--json", str(j_ptx)], env=env, capture_output=True, text=True)
+    r2 = subprocess.run([*TILECERT_CLI, "audit", "--sass", str(ptx_f), "--json", str(j_ptx)], env=env, capture_output=True, text=True)
     assert r2.returncode == 0, r2.stdout + r2.stderr
     assert json.loads(j_ptx.read_text())["files"][0]["kernels"][0]["name"] == "cli_sass_mode_kernel"
 
     # 3. `.so` with `--sass` forces SASS even if PTX exists
     j_so = tmp_path / "so.json"
-    r3 = subprocess.run([py, "audit", "--sass", str(so_f), "--json", str(j_so)], env=env, capture_output=True, text=True)
+    r3 = subprocess.run([*TILECERT_CLI, "audit", "--sass", str(so_f), "--json", str(j_so)], env=env, capture_output=True, text=True)
     assert r3.returncode == 0, r3.stdout + r3.stderr
     assert json.loads(j_so.read_text())["files"][0]["kernels"][0]["name"] == "cli_sass_mode_kernel"
 
@@ -757,7 +757,7 @@ def test_python_cli_sass_mode_cu_ptx_binary_and_wrap_nvcc(tmp_path: Path):
     rep_dir = tmp_path / "wrap_reps"
     obj_out = tmp_path / "k.o"
     r4 = subprocess.run(
-        [py, "wrap-nvcc", "--sass", "--report-dir", str(rep_dir), "--", "-c", str(cu_f), "-o", str(obj_out)],
+        [*TILECERT_CLI, "wrap-nvcc", "--sass", "--report-dir", str(rep_dir), "--", "-c", str(cu_f), "-o", str(obj_out)],
         env=env, capture_output=True, text=True,
     )
     assert r4.returncode == 0, r4.stdout + r4.stderr
