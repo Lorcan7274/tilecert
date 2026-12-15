@@ -632,13 +632,13 @@ def _run_lean_audit(
             fl += ["--arch", arch]
         if suggest_fix:
             fl.append("--suggest-fix")
-        if hot_only and subcmd in ("audit-ptx", "audit-amdgpu"):
+        if hot_only and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--hot-only")
-        if first_party_only and subcmd in ("audit-ptx", "audit-amdgpu"):
+        if first_party_only and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--first-party-only")
         if check_global and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--check-global")
-        if strict and subcmd in ("audit-ptx", "audit-amdgpu"):
+        if strict and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--strict")
         if subcmd in ("audit-ptx", "audit-amdgpu"):
             for a in assumes:
@@ -1996,8 +1996,10 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
             (a_vec < b_vec) and (a_b32 > b_b32) and (a_wf >= b_wf)
         ) or (
             b_b128 > 0 and a_b128 < b_b128 and am["total_sites"] > bm["total_sites"]
+            and (a_b32 > b_b32 or a_wf >= b_wf)
         ) or (
             b_b64 > 0 and a_b64 < b_b64 and a_b128 <= b_b128 and am["total_sites"] > bm["total_sites"]
+            and (a_b32 > b_b32 or a_wf >= b_wf)
         )
 
         rd_improved = (am["rd_excess"] < bm["rd_excess"]) or (am["rd_max_way"] < bm["rd_max_way"])

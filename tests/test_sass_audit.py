@@ -293,3 +293,105 @@ arch = sm_90a
     assert len(k["sites"]) == 1
     assert k["sites"][0]["resolved"] is True
     assert k["sites"][0]["max_way"] == 2
+
+
+def test_sass_sm120a_annotations_and_viadd_prmt_sgxt(tmp_path: Path):
+    """SM120a `&wr=...`/`?trans1` scoreboard annotations + VIADD/SGXT/CS2R parse cleanly."""
+    sass = """
+	code for sm_120a
+		Function : sm120a_annotated_kernel
+        /*0000*/  S2R R0, SR_TID.X                                                ?trans1;
+        /*0010*/  CS2R R8, SRZ                                                    ?WAIT3_END_GROUP;
+        /*0020*/  SGXT.U32 R1, R0, 0x5                                            ?trans1;
+        /*0030*/  VIADD R2, R1, R8                                                ?trans1;
+        /*0040*/  LEA R4, R2, RZ, 0x4                                             ?trans1;
+        /*0050*/  LDS.128 R4, [R4+0xe0]                               &wr=0x1     ?trans1;
+        /*0060*/  EXIT                                                            ?trans1;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["arch"] == "sm_120a"
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["error_sites"] == 0
+
+
+def test_sass_leahi_3op_cub_padding_no_false_conflict(tmp_path: Path):
+    """3-operand `LEA.HI.SX32 Rd, Ra, Rb, 0x1b` implements CUB `idx + (idx >> 5)` padding."""
+    sass = """
+	code for sm_90a
+		Function : cub_warp_transpose_padded
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x4 ;
+        /*0020*/  LEA.HI.SX32 R1, R1, R1, 0x1b ;
+        /*0030*/  LEA R1, R1, RZ, 0x2 ;
+        /*0040*/  LDS R4, [R1] ;
+        /*0050*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+
+
+def test_sass_stsm_x2_pointer_lane_mask_no_false_write_race(tmp_path: Path):
+    """`STSM.16.M88.2` only uses lanes 0..15 pointers (lanes 16..31 ignored by hardware)."""
+    sass = """
+	code for sm_120a
+		Function : stsm_x2_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LOP3.LUT R1, R0, 0xf, RZ, 0xc0, !PT ;
+        /*0020*/  LEA R2, R1, RZ, 0x4 ;
+        /*0030*/  STSM.16.M88.2 [R2], R4 ;
+        /*0040*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["error_sites"] == 0
+    assert k["sites"][0]["active_lanes"] == 16
+    assert k["sites"][0]["write_race"] is False
+
+
+def test_sass_arch_code_for_sm89_and_first_party_filter(tmp_path: Path):
+    """Detects `code for sm_89` and filters CUB vendor kernels under `--first-party-only`."""
+    sass = """
+	code for sm_89
+		Function : _ZN3cub17CUB_200802_SM_89012VendorKernelEv
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LDS R2, [R0] ;
+        /*0020*/  EXIT ;
+		Function : first_party_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x2 ;
+        /*0020*/  LDS R2, [R1] ;
+        /*0030*/  EXIT ;
+"""
+    r = run_sass(sass, "--first-party-only", "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    ks = json.loads(r.stdout)["kernels"]
+    assert len(ks) == 1
+    assert ks[0]["name"] == "first_party_kernel"
+    assert ks[0]["arch"] == "sm_89"
+    assert ks[0]["conflict_sites"] == 0
+
+
+def test_sass_uniform_sts_after_branch_no_false_write_race(tmp_path: Path):
+    """Warp-leader uniform `STS [UR7+0x1c0]` after a branch is not flagged as a 32-lane write race."""
+    sass = """
+	code for sm_100a
+		Function : warp_specialized_uniform_sts
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  UMOV UR7, 0x100 ;
+        /*0020*/  @!P0 BRA 0x40 ;
+        /*0030*/  STS [UR7+0x1c0], R4 ;
+        /*0040*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 0
+    assert k["sites"][0]["write_race"] is False

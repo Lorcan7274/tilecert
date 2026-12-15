@@ -221,7 +221,7 @@ private def printUsage : IO Unit := do
   IO.println "  tilecert-lean optimize-parametric --kind <pad|swizzle|gf2> [--arch sm90|sm100|cdna3|cdna4|cdna3And4] [--width <w>] [--access-pattern col|ldmatrix|transpose] [--elem-bytes E] [--min-log-row L0] [--max-log-row L1] [--name N] [--emit-cert F] [--out-hpp F] [--json]"
   IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
-  IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_89|sm_90a|sm_100a|sm_120|sm_120a] [--check-global] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_89|sm_90a|sm_100a|sm_120|sm_120a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--suggest-fix] [--emit-cert Out.lean]"
 
 private def readTextFileSafe (path : String) : IO (Except String String) := do
@@ -1910,68 +1910,55 @@ private def appendSassSuggestedFixCerts (certTxt : String) (kernels : Array Sass
   let body := String.intercalate "\n" thms.toList
   withImport.replace "end TileCert.Cert.Sass" (body ++ "end TileCert.Cert.Sass")
 
+private def sassCurrentFindingKeys (kernels : Array SassKernelResult) : List String := Id.run do
+  let mut keys : List String := []
+  for k in kernels do
+    for s in k.sites do
+      if s.resolved && (s.maxWay > 1 || s.excessWavefronts > 0) then
+        keys := keys ++ [s!"{k.name}|bank_conflict|{s.opcode}"]
+      if s.misaligned then
+        keys := keys ++ [s!"{k.name}|alignment_trap|{s.opcode}"]
+      if s.writeRace then
+        keys := keys ++ [s!"{k.name}|write_race|{s.opcode}"]
+  return keys
+
 private def cmdAuditSass (args : List String) : IO UInt32 := do
-  let mut filePath : Option String := none
-  let mut archOverride : Option String := none
-  let mut jsonMode := false
-  let mut sarifMode := false
-  let mut checkGlobal := false
-  let mut suggestFix := false
-  let mut certOut : Option String := none
-  let mut maxCertSites : Nat := 32
-  let mut rest := args
-  while !rest.isEmpty do
-    match rest with
-    | "--arch" :: v :: tl =>
-        if v.toLower != "auto" then archOverride := some v
-        rest := tl
-    | "--json" :: tl => jsonMode := true; rest := tl
-    | "--format" :: "sarif" :: tl => sarifMode := true; rest := tl
-    | "--format" :: "json" :: tl => jsonMode := true; rest := tl
-    | "--format" :: v :: _ => IO.eprintln s!"ERROR: unknown --format '{v}' (expected json|sarif)"; return 2
-    | "--check-global" :: tl => checkGlobal := true; rest := tl
-    | "--suggest-fix" :: tl => suggestFix := true; rest := tl
-    | "--emit-cert" :: v :: tl => certOut := some v; rest := tl
-    | "--max-cert-sites" :: v :: tl =>
-        match v.toNat? with
-        | some n => maxCertSites := n; rest := tl
-        | none => IO.eprintln s!"ERROR: invalid --max-cert-sites '{v}'"; return 2
-    | [tok] =>
-        if tok == "--arch" || tok == "--format" || tok == "--emit-cert" || tok == "--max-cert-sites" then
-          IO.eprintln s!"ERROR: missing argument for '{tok}'"; return 2
-        else if tok != "-" && tok.startsWith "-" then
-          IO.eprintln s!"ERROR: unknown flag '{tok}'"; return 2
-        else
-          filePath := some tok; rest := []
-    | tok :: tl =>
-        if tok != "-" && tok.startsWith "-" then
-          IO.eprintln s!"ERROR: unknown flag '{tok}'"; return 2
-        else
-          filePath := some tok; rest := tl
-    | [] => break
-  let (srcName, text) ← match ← readAuditInputSafe filePath with
+  let o ← match parseAuditOpts args false with
+    | .ok o => pure o
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  let archOverride : Option String :=
+    match o.archRaw with
+    | some v => if v.toLower == "auto" then none else some v
+    | none => none
+  let baseKeys? ← match ← preloadBaselineSafe o with
+    | .ok bk => pure bk
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  let (srcName, text) ← match ← readAuditInputSafe o.filePath with
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-  let kernels := auditSassText text archOverride checkGlobal
-  if let some cp := certOut then
-    let baseCert := emitSassLeanCert kernels maxCertSites
-    let certTxt := if suggestFix then appendSassSuggestedFixCerts baseCert kernels else baseCert
+  let rawKernels := auditSassText text archOverride o.checkGlobal
+  let kernels :=
+    if o.firstPartyOnly then rawKernels.filter (fun k => !isVendorMangledKernel k.name)
+    else rawKernels
+  if let some cp := o.certOut then
+    let baseCert := emitSassLeanCert kernels o.maxCertSites
+    let certTxt := if o.suggestFix then appendSassSuggestedFixCerts baseCert kernels else baseCert
     if let .error e := ← writeFileSafe cp certTxt then
       IO.eprintln s!"ERROR: {e}"; return 2
-  let mut hasErrors := false
-  for k in kernels do
-    if k.errorSites > 0 then hasErrors := true
-  if sarifMode then
+  let hasErrors := kernels.any fun k =>
+    k.errorSites > 0 || (o.strictMode && k.unresolvedSites > 0)
+  if o.sarifMode then
     let mut findings : List SarifFinding := []
     for k in kernels do
       for s in k.sites do
+        if o.hotOnly && !s.inLoop then continue
         if s.misaligned then
           findings := findings ++ [{ ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} misaligned shared-memory access", uri := srcName, line := 1 }]
         if s.writeRace then
           findings := findings ++ [{ ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} concurrent shared-memory write race", uri := srcName, line := 1 }]
         if s.resolved && !s.bankConflictFree then
           let fixSuffix :=
-            if suggestFix then
+            if o.suggestFix then
               match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs with
               | some f => s!" | suggested fix: {f}"
               | none => ""
@@ -1980,7 +1967,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
       for w in k.warnings do
         findings := findings ++ [{ ruleId := "tilecert/sass-pattern", level := "note", message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
     IO.println (emitSarifJson findings)
-  else if jsonMode then
+  else if o.jsonMode then
     let kJsons := kernels.toList.map sassKernelToJson
     IO.println ("{" ++ s!"\"file\":\"{jsonEscape srcName}\",\"kernels\":[{String.intercalate "," kJsons}]" ++ "}")
   else
@@ -1991,6 +1978,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
       let st := k.stats
       IO.println s!"  SASS SMEM: LDS.32={st.lds32} LDS.64={st.lds64} LDS.128={st.lds128} STS.32={st.sts32} STS.64={st.sts64} STS.128={st.sts128} LDSM={st.ldsm} STSM={st.stsm} LDGSTS={st.ldgsts} ATOMS={st.atoms} | SPILLS(LDL/STL)={st.ldlSpills}/{st.stlSpills}"
       for s in k.sites do
+        if o.hotOnly && !s.inLoop then continue
         let pcHex := String.ofList (Nat.toDigits 16 s.pc)
         if !s.resolved then
           IO.println s!"  [UNRESOLVED] pc=0x{pcHex} {s.opcode} (active={s.activeLanes})"
@@ -1998,7 +1986,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
           IO.println s!"  [ERR] pc=0x{pcHex} {s.opcode} misaligned={s.misaligned} writeRace={s.writeRace} maxWay={s.maxWay}"
         else if !s.bankConflictFree then
           let fixSuffix :=
-            if suggestFix then
+            if o.suggestFix then
               match suggestPtxFixStr k.arch s.accessWidth s.sampleAddrs with
               | some f => s!" -> FIX: {f}"
               | none => ""
@@ -2013,9 +2001,9 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
           IO.println s!"  [GLOBAL:{gtag}] pc=0x{pcHex} {g.opcode} sectors={g.distinctSectors}/{g.optimalSectors}"
       for w in k.warnings do
         IO.println s!"  [WARN] {w}"
-    if let some cp := certOut then
+    if let some cp := o.certOut then
       IO.println s!"EMITTED_CERT={cp}"
-  return (if hasErrors then 1 else 0)
+  finishAuditExit o baseKeys? (sassCurrentFindingKeys kernels) hasErrors
 
 private def cmdAuditTtgir (args : List String) : IO UInt32 := do
   let mut filePath : Option String := none
