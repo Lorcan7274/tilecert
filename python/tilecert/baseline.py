@@ -26,6 +26,7 @@ _RULES: Dict[str, Tuple[str, str, str]] = {
     "alignment_trap":           ("tilecert/alignment-trap",           "error",   "Misaligned shared-memory / LDS vector access"),
     "write_race":               ("tilecert/write-race",               "error",   "Intra-warp / wavefront write-write data race"),
     "tmem_error":               ("tilecert/tmem-error",               "error",   "Blackwell tcgen05 TMEM packing or column-bounds error"),
+    "descriptor_error":         ("tilecert/descriptor-error",         "error",   "Invalid 64-bit Hopper WGMMA or Blackwell UMMA matrix descriptor"),
     "invalid_swizzle":          ("tilecert/invalid-swizzle",          "error",   "Invalid shared-memory swizzle or layout encoding"),
     "smem_limit":               ("tilecert/smem-limit",               "error",   "Static shared-memory / LDS exceeds hardware capacity"),
     "arch_error":               ("tilecert/arch-error",               "error",   "Instruction unsupported on target GPU architecture"),
@@ -67,6 +68,8 @@ def _classify_err(msg: str) -> str:
         return "smem_limit"
     if "unsupported" in low or "requires sm_" in low or "cdna4-only" in low:
         return "arch_error"
+    if "descriptor" in low and ("reserved" in low or "sbo" in low or "version" in low or "layout_type" in low or "base_offset" in low):
+        return "descriptor_error"
     if "uninitialized" in low or "uninit" in low:
         return "uninit_read"
     if "out-of-bounds" in low or "oob" in low or "bounds" in low:

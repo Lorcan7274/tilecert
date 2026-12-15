@@ -15,9 +15,12 @@
 import Std.Data.HashMap
 import TileCert.Hardware.BankModel
 import TileCert.Hardware.CoalesceModel
+import TileCert.Hardware.DescriptorModel
+import TileCert.Hardware.TmemModel
 import TileCert.Hardware.OptimizerModel
 import TileCert.Hardware.Parametric
 import TileCert.Isa.Common
+import TileCert.Isa.PtxIsa
 
 namespace TileCert.Isa
 
@@ -70,6 +73,267 @@ theorem evalLop3Bv_not_b (a b c : BitVec 32) :
 theorem evalLop3Bv_xor_or (a b c : BitVec 32) :
     evalLop3Bv a b c 0x1e = a ^^^ (b ||| c) := by
   ext i; simp [evalLop3Bv, bv32_allOnes_getElem]; cases a[i] <;> cases b[i] <;> cases c[i] <;> rfl
+
+/-! ### 1.5. Verified 32-Bit Known-Bits Abstract Domain (`UR0..UR63`) -/
+
+/-- 32-bit known-bits abstract value for uniform SASS registers (`UR0..UR63`).
+    Invariant: every concrete `x : UInt32` satisfying `kb` obeys `(x &&& kb.mask) = (kb.val &&& kb.mask)`. -/
+structure KnownBits32 where
+  mask : UInt32
+  val  : UInt32
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+def KnownBits32.top : KnownBits32 := ⟨0, 0⟩
+def KnownBits32.const (c : UInt32) : KnownBits32 := ⟨0xffffffff, c⟩
+
+def KnownBits32.Matches (kb : KnownBits32) (x : UInt32) : Prop :=
+  (x &&& kb.mask) = (kb.val &&& kb.mask)
+
+/-- Sound lattice join of two 32-bit known-bits values. -/
+def kb32Join (a b : KnownBits32) : KnownBits32 :=
+  let m := a.mask &&& b.mask &&& ~~~(a.val ^^^ b.val)
+  ⟨m, a.val &&& m⟩
+
+/-- Exact O(1) bit-parallel 3-input `ULOP3.LUT` known-bits transfer function.
+    Handles all 256 truth tables (AND, OR, XOR, bitfield mask/insert) without loops. -/
+def evalLop3Kb32 (a b c : KnownBits32) (lut : UInt8) : KnownBits32 :=
+  let a0 := ~~~(a.mask &&& a.val)
+  let a1 := ~~~(a.mask &&& ~~~a.val)
+  let b0 := ~~~(b.mask &&& b.val)
+  let b1 := ~~~(b.mask &&& ~~~b.val)
+  let c0 := ~~~(c.mask &&& c.val)
+  let c1 := ~~~(c.mask &&& ~~~c.val)
+  let t0 := a0 &&& b0 &&& c0
+  let t1 := a0 &&& b0 &&& c1
+  let t2 := a0 &&& b1 &&& c0
+  let t3 := a0 &&& b1 &&& c1
+  let t4 := a1 &&& b0 &&& c0
+  let t5 := a1 &&& b0 &&& c1
+  let t6 := a1 &&& b1 &&& c0
+  let t7 := a1 &&& b1 &&& c1
+  let b0v := (lut.toNat >>> 0) &&& 1 == 1
+  let b1v := (lut.toNat >>> 1) &&& 1 == 1
+  let b2v := (lut.toNat >>> 2) &&& 1 == 1
+  let b3v := (lut.toNat >>> 3) &&& 1 == 1
+  let b4v := (lut.toNat >>> 4) &&& 1 == 1
+  let b5v := (lut.toNat >>> 5) &&& 1 == 1
+  let b6v := (lut.toNat >>> 6) &&& 1 == 1
+  let b7v := (lut.toNat >>> 7) &&& 1 == 1
+  let can0 :=
+    (if b0v then 0 else t0) ||| (if b1v then 0 else t1) |||
+    (if b2v then 0 else t2) ||| (if b3v then 0 else t3) |||
+    (if b4v then 0 else t4) ||| (if b5v then 0 else t5) |||
+    (if b6v then 0 else t6) ||| (if b7v then 0 else t7)
+  let can1 :=
+    (if b0v then t0 else 0) ||| (if b1v then t1 else 0) |||
+    (if b2v then t2 else 0) ||| (if b3v then t3 else 0) |||
+    (if b4v then t4 else 0) ||| (if b5v then t5 else 0) |||
+    (if b6v then t6 else 0) ||| (if b7v then t7 else 0)
+  let m := ~~~can1 ||| ~~~can0
+  ⟨m, ~~~can0 &&& m⟩
+
+/-- Sound left-shift known-bits transfer (`sh < 32`). -/
+def kb32Shl (a : KnownBits32) (sh : Nat) : KnownBits32 :=
+  if sh ≥ 32 then KnownBits32.const 0
+  else if sh == 0 then a
+  else
+    let s := UInt32.ofNat sh
+    let lowOnes : UInt32 := ((1 : UInt32) <<< s) - 1
+    let m := (a.mask <<< s) ||| lowOnes
+    ⟨m, (a.val <<< s) &&& m⟩
+
+/-- Sound logical right-shift known-bits transfer (`sh < 32`). -/
+def kb32Shr (a : KnownBits32) (sh : Nat) : KnownBits32 :=
+  if sh ≥ 32 then KnownBits32.const 0
+  else if sh == 0 then a
+  else
+    let s := UInt32.ofNat sh
+    let hiOnes : UInt32 := ~~~(((1 : UInt32) <<< UInt32.ofNat (32 - sh)) - 1)
+    let m := (a.mask >>> s) ||| hiOnes
+    ⟨m, (a.val >>> s) &&& m⟩
+
+/-- Sound addition known-bits transfer preserving the contiguous low known-bit prefix
+    (e.g. proves 16B alignment or misalignment across `UIADD3 UR4, UR_dyn, 0x1000, URZ`). -/
+def kb32Add (a b : KnownBits32) : KnownBits32 :=
+  let both := a.mask &&& b.mask
+  let inv := ~~~both
+  let prefMask : UInt32 := (inv &&& (0 - inv)) - 1
+  ⟨prefMask, (a.val + b.val) &&& prefMask⟩
+
+/-- **Soundness of `kb32Join` (left):** -/
+theorem kb32Join_sound_left (a b : KnownBits32) (x : UInt32) (hx : a.Matches x) :
+    (kb32Join a b).Matches x := by
+  unfold KnownBits32.Matches kb32Join at *
+  have hx' := congrArg UInt32.toBitVec hx
+  apply UInt32.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hxi := congrArg (fun bv : BitVec 32 => bv.getLsbD i) hx'
+  simp only [UInt32.toBitVec_and, UInt32.toBitVec_not, UInt32.toBitVec_xor,
+    BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_xor, hi, decide_true, Bool.true_and] at hxi ⊢
+  cases hx0 : x.toBitVec.getLsbD i <;>
+  cases ham : a.mask.toBitVec.getLsbD i <;> cases hbm : b.mask.toBitVec.getLsbD i <;>
+  cases hav : a.val.toBitVec.getLsbD i <;> cases hbv : b.val.toBitVec.getLsbD i <;>
+  simp_all
+
+/-- **Soundness of `kb32Join` (right):** -/
+theorem kb32Join_sound_right (a b : KnownBits32) (x : UInt32) (hx : b.Matches x) :
+    (kb32Join a b).Matches x := by
+  unfold KnownBits32.Matches kb32Join at *
+  have hx' := congrArg UInt32.toBitVec hx
+  apply UInt32.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hxi := congrArg (fun bv : BitVec 32 => bv.getLsbD i) hx'
+  simp only [UInt32.toBitVec_and, UInt32.toBitVec_not, UInt32.toBitVec_xor,
+    BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_xor, hi, decide_true, Bool.true_and] at hxi ⊢
+  cases hx0 : x.toBitVec.getLsbD i <;>
+  cases ham : a.mask.toBitVec.getLsbD i <;> cases hbm : b.mask.toBitVec.getLsbD i <;>
+  cases hav : a.val.toBitVec.getLsbD i <;> cases hbv : b.val.toBitVec.getLsbD i <;>
+  simp_all
+
+private theorem kb_bit_of_can0 (can0 can1 : Bool) (h : can0 = true) :
+    (false && (!can1 || !can0)) = ((!can0 && (!can1 || !can0)) && (!can1 || !can0)) := by
+  subst h; rfl
+
+private theorem kb_bit_of_can1 (can0 can1 : Bool) (h : can1 = true) :
+    (true && (!can1 || !can0)) = ((!can0 && (!can1 || !can0)) && (!can1 || !can0)) := by
+  subst h; cases can0 <;> rfl
+
+private theorem lop3_bit_kb_sound
+    (am av bm bv cm cv x y z b0 b1 b2 b3 b4 b5 b6 b7 : Bool)
+    (hx : (x && am) = (av && am))
+    (hy : (y && bm) = (bv && bm))
+    (hz : (z && cm) = (cv && cm)) :
+    let a0 := !(am && av); let a1 := !(am && !av)
+    let b0' := !(bm && bv); let b1' := !(bm && !bv)
+    let c0 := !(cm && cv); let c1 := !(cm && !cv)
+    let t0 := a0 && b0' && c0; let t1 := a0 && b0' && c1
+    let t2 := a0 && b1' && c0; let t3 := a0 && b1' && c1
+    let t4 := a1 && b0' && c0; let t5 := a1 && b0' && c1
+    let t6 := a1 && b1' && c0; let t7 := a1 && b1' && c1
+    let can0 := (if b0 then false else t0) || (if b1 then false else t1) ||
+                (if b2 then false else t2) || (if b3 then false else t3) ||
+                (if b4 then false else t4) || (if b5 then false else t5) ||
+                (if b6 then false else t6) || (if b7 then false else t7)
+    let can1 := (if b0 then t0 else false) || (if b1 then t1 else false) ||
+                (if b2 then t2 else false) || (if b3 then t3 else false) ||
+                (if b4 then t4 else false) || (if b5 then t5 else false) ||
+                (if b6 then t6 else false) || (if b7 then t7 else false)
+    let out := (b0 && (!x && !y && !z)) || (b1 && (!x && !y && z)) ||
+               (b2 && (!x && y && !z))  || (b3 && (!x && y && z))  ||
+               (b4 && (x && !y && !z))  || (b5 && (x && !y && z))  ||
+               (b6 && (x && y && !z))   || (b7 && (x && y && z))
+    let m := !can1 || !can0
+    (out && m) = ((!can0 && m) && m) := by
+  dsimp only
+  have h0a : x = false → (!(am && av)) = true := by intro h; subst h; cases am <;> cases av <;> simp_all
+  have h1a : x = true  → (!(am && !av)) = true := by intro h; subst h; cases am <;> cases av <;> simp_all
+  have h0b : y = false → (!(bm && bv)) = true := by intro h; subst h; cases bm <;> cases bv <;> simp_all
+  have h1b : y = true  → (!(bm && !bv)) = true := by intro h; subst h; cases bm <;> cases bv <;> simp_all
+  have h0c : z = false → (!(cm && cv)) = true := by intro h; subst h; cases cm <;> cases cv <;> simp_all
+  have h1c : z = true  → (!(cm && !cv)) = true := by intro h; subst h; cases cm <;> cases cv <;> simp_all
+  cases x <;> cases y <;> cases z
+  · have ha := h0a rfl; have hb := h0b rfl; have hc := h0c rfl
+    have hout : (b0 && (!false && !false && !false) || b1 && (!false && !false && false) ||
+      b2 && (!false && false && !false) || b3 && (!false && false && false) ||
+      b4 && (false && !false && !false) || b5 && (false && !false && false) ||
+      b6 && (false && false && !false) || b7 && (false && false && false)) = b0 := by simp
+    rw [hout]; cases b0
+    · refine kb_bit_of_can0 _ _ ?_; simp [ha, hb, hc]
+    · refine kb_bit_of_can1 _ _ ?_; simp [ha, hb, hc]
+  · have ha := h0a rfl; have hb := h0b rfl; have hc := h1c rfl
+    have hout : (b0 && (!false && !false && !true) || b1 && (!false && !false && true) ||
+      b2 && (!false && false && !true) || b3 && (!false && false && true) ||
+      b4 && (false && !false && !true) || b5 && (false && !false && true) ||
+      b6 && (false && false && !true) || b7 && (false && false && true)) = b1 := by simp
+    rw [hout]; cases b1
+    · refine kb_bit_of_can0 _ _ ?_; simp [ha, hb, hc]
+    · refine kb_bit_of_can1 _ _ ?_; simp [ha, hb, hc]
+  · have ha := h0a rfl; have hb := h1b rfl; have hc := h0c rfl
+    have hout : (b0 && (!false && !true && !false) || b1 && (!false && !true && false) ||
+      b2 && (!false && true && !false) || b3 && (!false && true && false) ||
+      b4 && (false && !true && !false) || b5 && (false && !true && false) ||
+      b6 && (false && true && !false) || b7 && (false && true && false)) = b2 := by simp
+    rw [hout]; cases b2
+    · refine kb_bit_of_can0 _ _ ?_; simp [ha, hb, hc]
+    · refine kb_bit_of_can1 _ _ ?_; simp [ha, hb, hc]
+  · have ha := h0a rfl; have hb := h1b rfl; have hc := h1c rfl
+    have hout : (b0 && (!false && !true && !true) || b1 && (!false && !true && true) ||
+      b2 && (!false && true && !true) || b3 && (!false && true && true) ||
+      b4 && (false && !true && !true) || b5 && (false && !true && true) ||
+      b6 && (false && true && !true) || b7 && (false && true && true)) = b3 := by simp
+    rw [hout]; cases b3
+    · refine kb_bit_of_can0 _ _ ?_; simp [ha, hb, hc]
+    · refine kb_bit_of_can1 _ _ ?_; simp [ha, hb, hc]
+  · have ha := h1a rfl; have hb := h0b rfl; have hc := h0c rfl
+    have hout : (b0 && (!true && !false && !false) || b1 && (!true && !false && false) ||
+      b2 && (!true && false && !false) || b3 && (!true && false && false) ||
+      b4 && (true && !false && !false) || b5 && (true && !false && false) ||
+      b6 && (true && false && !false) || b7 && (true && false && false)) = b4 := by simp
+    rw [hout]; cases b4
+    · refine kb_bit_of_can0 _ _ ?_; simp [ha, hb, hc]
+    · refine kb_bit_of_can1 _ _ ?_; simp [ha, hb, hc]
+  · have ha := h1a rfl; have hb := h0b rfl; have hc := h1c rfl
+    have hout : (b0 && (!true && !false && !true) || b1 && (!true && !false && true) ||
+      b2 && (!true && false && !true) || b3 && (!true && false && true) ||
+      b4 && (true && !false && !true) || b5 && (true && !false && true) ||
+      b6 && (true && false && !true) || b7 && (true && false && true)) = b5 := by simp
+    rw [hout]; cases b5
+    · refine kb_bit_of_can0 _ _ ?_; simp [ha, hb, hc]
+    · refine kb_bit_of_can1 _ _ ?_; simp [ha, hb, hc]
+  · have ha := h1a rfl; have hb := h1b rfl; have hc := h0c rfl
+    have hout : (b0 && (!true && !true && !false) || b1 && (!true && !true && false) ||
+      b2 && (!true && true && !false) || b3 && (!true && true && false) ||
+      b4 && (true && !true && !false) || b5 && (true && !true && false) ||
+      b6 && (true && true && !false) || b7 && (true && true && false)) = b6 := by simp
+    rw [hout]; cases b6
+    · refine kb_bit_of_can0 _ _ ?_; simp [ha, hb, hc]
+    · refine kb_bit_of_can1 _ _ ?_; simp [ha, hb, hc]
+  · have ha := h1a rfl; have hb := h1b rfl; have hc := h1c rfl
+    have hout : (b0 && (!true && !true && !true) || b1 && (!true && !true && true) ||
+      b2 && (!true && true && !true) || b3 && (!true && true && true) ||
+      b4 && (true && !true && !true) || b5 && (true && !true && true) ||
+      b6 && (true && true && !true) || b7 && (true && true && true)) = b7 := by simp
+    rw [hout]; cases b7
+    · refine kb_bit_of_can0 _ _ ?_; simp [ha, hb, hc]
+    · refine kb_bit_of_can1 _ _ ?_; simp [ha, hb, hc]
+
+private theorem ite_u32_getElem (b : Bool) (u v : UInt32) (i : Nat) (hi : i < 32) :
+    (if b then u else v).toBitVec[i] = if b then u.toBitVec[i] else v.toBitVec[i] := by
+  cases b <;> rfl
+
+private theorem ite_bv32_mask_getElem (b : Bool) (i : Nat) (hi : i < 32) :
+    (if b then ~~~(0#32) else 0#32)[i] = b := by
+  cases b <;> simp [bv32_allOnes_getElem i hi]
+
+/-- **Soundness of `evalLop3Kb32`:** for all 256 `ULOP3.LUT` truth tables and all concrete words
+    matching `(a, b, c)`, `evalLop3U32 x y z lut` satisfies `evalLop3Kb32 a b c lut`. -/
+theorem evalLop3Kb32_sound (a b c : KnownBits32) (x y z : UInt32) (lut : UInt8)
+    (hx : a.Matches x) (hy : b.Matches y) (hz : c.Matches z) :
+    (evalLop3Kb32 a b c lut).Matches (evalLop3U32 x y z lut) := by
+  unfold KnownBits32.Matches evalLop3Kb32 evalLop3U32 evalLop3Bv at *
+  apply UInt32.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  have hx' := congrArg (fun u : UInt32 => u.toBitVec[i]) hx
+  have hy' := congrArg (fun u : UInt32 => u.toBitVec[i]) hy
+  have hz' := congrArg (fun u : UInt32 => u.toBitVec[i]) hz
+  simp only [UInt32.toBitVec_and, BitVec.getElem_and] at hx' hy' hz'
+  simp only [UInt32.toBitVec_and, UInt32.toBitVec_or, UInt32.toBitVec_not,
+    BitVec.getElem_and, BitVec.getElem_or, BitVec.getElem_not,
+    ite_u32_getElem _ _ _ i hi, ite_bv32_mask_getElem _ i hi,
+    UInt32.toBitVec_zero, BitVec.getElem_zero]
+  exact lop3_bit_kb_sound
+    a.mask.toBitVec[i] a.val.toBitVec[i]
+    b.mask.toBitVec[i] b.val.toBitVec[i]
+    c.mask.toBitVec[i] c.val.toBitVec[i]
+    x.toBitVec[i] y.toBitVec[i] z.toBitVec[i]
+    ((lut.toNat >>> 0) &&& 1 == 1) ((lut.toNat >>> 1) &&& 1 == 1)
+    ((lut.toNat >>> 2) &&& 1 == 1) ((lut.toNat >>> 3) &&& 1 == 1)
+    ((lut.toNat >>> 4) &&& 1 == 1) ((lut.toNat >>> 5) &&& 1 == 1)
+    ((lut.toNat >>> 6) &&& 1 == 1) ((lut.toNat >>> 7) &&& 1 == 1)
+    hx' hy' hz'
 
 /-! ### 2. SASS Audit Data Structures -/
 
@@ -133,6 +397,55 @@ structure SassGlobalSiteResult where
   sourceLine      : Option Nat := none
   deriving Repr
 
+/-- SASS TMA / bulk-copy site audit result (`UTMALDG`, `UTMASTG`, `UBLKCP`). -/
+structure SassTmaSiteResult where
+  pc         : Nat
+  opcode     : String
+  direction  : String           -- "load" or "store"
+  smemAddr   : Option Nat := none
+  aligned16  : Option Bool := none
+  ok         : Bool := true
+  errors     : Array String := #[]
+  sourceFile : Option String := none
+  sourceLine : Option Nat := none
+  deriving Repr
+
+/-- SASS 64-bit matrix descriptor site audit result (`HGMMA`/`QGMMA`/`IGMMA`/`BGMMA` & `UTC*MMA`/`UTCCP`). -/
+structure SassDescSiteResult where
+  pc             : Nat
+  opcode         : String
+  kind           : String           -- "wgmma" or "umma"
+  regName        : String           -- e.g. "UR12"
+  swizzleMode    : String
+  lboBytes       : Option Nat := none
+  sboBytes       : Option Nat := none
+  baseOffset     : Option Nat := none
+  startAddrBytes : Option Nat := none
+  kbMask         : UInt64 := 0
+  kbVal          : UInt64 := 0
+  status         : String           -- "certified" | "verified_hi32" | "unresolved" | "invalid"
+  ok             : Bool := true
+  errors         : Array String := #[]
+  sourceFile     : Option String := none
+  sourceLine     : Option Nat := none
+  deriving Repr
+
+/-- SASS Blackwell Tensor Memory site audit result (`LDTM`, `STTM`, `UTCCP`, `UTC*MMA`). -/
+structure SassTmemSiteResult where
+  pc         : Nat
+  opcode     : String
+  kind       : String           -- "ldtm" | "sttm" | "utccp" | "mma"
+  row        : Option Nat := none
+  col        : Option Nat := none
+  cols       : Nat := 0
+  inBounds   : Option Bool := none
+  waitHazard : Bool := false
+  ok         : Bool := true
+  errors     : Array String := #[]
+  sourceFile : Option String := none
+  sourceLine : Option Nat := none
+  deriving Repr
+
 /-- Per-kernel SASS instruction & `sass-king` anti-pattern summary. -/
 structure SassPatternStats where
   lds8       : Nat := 0
@@ -161,6 +474,8 @@ structure SassPatternStats where
   mufuOps    : Nat := 0   -- PATTERN-12: MUFU slowpath ops
   localCalls : Nat := 0   -- PATTERN-26: local CALL instructions
   mmaOps     : Nat := 0   -- PATTERN-02/03/04: HMMA/QMMA/OMMA/WGMMA/UTC*MMA
+  tmaOps     : Nat := 0   -- SM90+/SM100+ TMA & bulk-copy ops (UTMALDG/UTMASTG/UBLKCP)
+  tmemOps    : Nat := 0   -- SM100+ Blackwell TMEM ops (LDTM/STTM/UTCCP)
   deriving Repr
 
 /-- Complete audit report for one SASS function (`Function : <name>`). -/
@@ -171,6 +486,9 @@ structure SassKernelResult where
   sites            : Array SassSiteResult
   parametricSites  : Array SassParamSiteResult := #[]
   globalSites      : Array SassGlobalSiteResult
+  tmaSites         : Array SassTmaSiteResult := #[]
+  descSites        : Array SassDescSiteResult := #[]
+  tmemSites        : Array SassTmemSiteResult := #[]
   stats            : SassPatternStats
   conflictSites    : Nat
   unresolvedSites  : Nat
@@ -506,13 +824,15 @@ def mul (x y : SassVal) : SassVal :=
 end SassVal
 
 private structure SassState where
-  rRegs          : Std.HashMap Nat SassVal := {}
-  urRegs         : Std.HashMap Nat SassVal := {}
-  pMasks         : Std.HashMap Nat Nat     := {}  -- P0..P6 32-lane active masks
-  upVals         : Std.HashMap Nat Bool    := {}  -- UP0..UP6 uniform predicates
-  localMem       : Std.HashMap Nat SassVal := {}  -- stack slots `[R1+off]` from `STL`/`LDL`
-  activeWarpMask : Nat                     := fullWarpMask32
-  seenCondBranch : Bool                    := false
+  rRegs          : Std.HashMap Nat SassVal     := {}
+  urRegs         : Std.HashMap Nat SassVal     := {}
+  urKb           : Std.HashMap Nat KnownBits32 := {}  -- 32-bit known bits for `UR0..UR63`
+  pMasks         : Std.HashMap Nat Nat         := {}  -- P0..P6 32-lane active masks
+  upVals         : Std.HashMap Nat Bool        := {}  -- UP0..UP6 uniform predicates
+  localMem       : Std.HashMap Nat SassVal     := {}  -- stack slots `[R1+off]` from `STL`/`LDL`
+  activeWarpMask : Nat                         := fullWarpMask32
+  seenCondBranch : Bool                        := false
+  sttmPending    : Bool                        := false  -- `STTM` issued without intervening TMEM fence/sync
 
 private instance : Inhabited SassState := ⟨{}⟩
 
@@ -524,11 +844,44 @@ def getReg (st : SassState) : SassReg → SassVal
   | .r idx  => st.rRegs.getD idx .unknown
   | .ur idx => st.urRegs.getD idx .unknown
 
+def getUrKb (st : SassState) (idx : Nat) : KnownBits32 :=
+  match st.urRegs.get? idx with
+  | some (.unif v false) => KnownBits32.const v
+  | _ => st.urKb.getD idx KnownBits32.top
+
+def setUrKb (st : SassState) (idx : Nat) (kb : KnownBits32) : SassState :=
+  if kb.mask == 0 then { st with urKb := st.urKb.erase idx }
+  else { st with urKb := st.urKb.insert idx kb }
+
+private def evalUrKbAtom (st : SassState) (s0 : String) : KnownBits32 :=
+  match parseSassReg s0 with
+  | some .rz | some .urz => KnownBits32.const 0
+  | some (.ur idx) => st.getUrKb idx
+  | some (.r idx) =>
+      match st.rRegs.get? idx with
+      | some (.unif v false) => KnownBits32.const v
+      | _ => KnownBits32.top
+  | none =>
+      match parseSassInt s0 with
+      | some k => KnownBits32.const (intToU32 k)
+      | none   => KnownBits32.top
+
+def evalUrKbOperand (st : SassState) (raw : String) : KnownBits32 :=
+  let s0 := trimStr raw
+  if s0.isEmpty then KnownBits32.top
+  else if fastByteAt s0 0 == 126 then
+    let inner := st.evalUrKbAtom (fastTrimSlice s0 1 s0.utf8ByteSize)
+    ⟨inner.mask, (~~~inner.val) &&& inner.mask⟩
+  else st.evalUrKbAtom s0
+
 def setReg (st : SassState) (reg : SassReg) (v : SassVal) : SassState :=
   match reg with
   | .rz | .urz => st
   | .r idx     => { st with rRegs := st.rRegs.insert idx v }
-  | .ur idx    => { st with urRegs := st.urRegs.insert idx v }
+  | .ur idx    =>
+      let kb := match v with | .unif c false => KnownBits32.const c | _ => KnownBits32.top
+      let st1 := { st with urRegs := st.urRegs.insert idx v }
+      st1.setUrKb idx kb
 
 /-- Write a register with exact per-lane SASS predication semantics:
     on active lanes (`mask.testBit i`) store `v[i]`; on inactive lanes keep `old[i]` (or `0` if uninit). -/
@@ -540,7 +893,7 @@ def setRegMasked (st : SassState) (reg : SassReg) (mask : Nat) (v : SassVal) : S
     | .rz | .urz => st
     | .ur idx =>
         -- Uniform register write under non-zero mask
-        { st with urRegs := st.urRegs.insert idx v }
+        st.setReg (.ur idx) v
     | .r idx =>
         match v.toVec32 with
         | some nv =>
@@ -936,7 +1289,11 @@ private def isNonRegWriteOp (base : String) : Bool :=
   base == "DEPBAR" || base == "LDGDEPBAR" || base == "UTMALDG" || base == "UTMASTG" ||
   base == "UTMACCTL" || base == "UBLKCP" || base == "ENDCOLLECTIVE" ||
   base == "ACQBULK" || base == "BPT" || base == "NANOSLEEP" || base == "YIELD" ||
-  base == "BREAK" || base == "CCTL" || base == "ARRIVES" || base == "USETMAXREG"
+  base == "BREAK" || base == "CCTL" || base == "ARRIVES" || base == "USETMAXREG" ||
+  base == "UTCBAR" || base == "UTCCP" || base == "UTCHMMA" || base == "UTCQMMA" ||
+  base == "UTCOMMA" || base == "UTCIMMA" || base == "UTCDMMA" || base == "UTCMMA" ||
+  base == "UTMAPF" || base == "UTMACMDFLUSH" || base == "WARPGROUP" || base == "SYNCS" ||
+  base == "UCGABAR_ARV" || base == "UCGABAR_WAIT" || base == "UVIRTCOUNT"
 
 /-- Step abstract SASS state over one instruction (pure register/predicate update). -/
 private def stepSassState (st : SassState) (ins : SassInstr)
@@ -1024,11 +1381,21 @@ private def stepSassState (st : SassState) (ins : SassInstr)
             .unknown
         return setDst st dst val
     return st
+  -- Track Blackwell `STTM` -> `FENCE.VIEW.ASYNC.T` / sync ordering for TMEM wait-hazard auditing
+  if base == "STTM" then
+    return { st with sttmPending := true }
+  if base == "FENCE" || base == "MEMBAR" || base == "SYNCS" || base == "DEPBAR" ||
+     base == "BAR" || base == "UTCBAR" || base == "WARPSYNC" then
+    return { st with sttmPending := false }
   -- MOV / UMOV / R2UR
   if base == "MOV" || base == "UMOV" || base == "R2UR" then
     if ops.size ≥ 2 then
       if let some dst := parseSassReg ops[0]! then
-        return setDst st dst (st.evalOperand ops[1]!)
+        let s1 := setDst st dst (st.evalOperand ops[1]!)
+        if let .ur idx := dst then
+          let kb := st.evalUrKbOperand ops[1]!
+          if kb.mask != 0 then return s1.setUrKb idx kb
+        return s1
     return st
   -- Constant-bank loads: LDC / LDCU / ULDC (track exact `c[0x0][off]` as 1-param affine)
   if base == "LDC" || base == "LDCU" || base == "ULDC" then
@@ -1131,7 +1498,11 @@ private def stepSassState (st : SassState) (ins : SassInstr)
   if base == "IADD" || base == "UIADD" || base == "VIADD" || base == "UVIADD" then
     if ops.size ≥ 3 then
       if let some dst := parseSassReg ops[0]! then
-        return setDst st dst (SassVal.add (st.evalOperand ops[1]!) (st.evalOperand ops[2]!))
+        let s1 := setDst st dst (SassVal.add (st.evalOperand ops[1]!) (st.evalOperand ops[2]!))
+        if let .ur idx := dst then
+          let kb := kb32Add (st.evalUrKbOperand ops[1]!) (st.evalUrKbOperand ops[2]!)
+          if kb.mask != 0 then return s1.setUrKb idx kb
+        return s1
     return st
   -- IADD3 / UIADD3 (3-input; carry-in `.X` is conservative `.unknown`; skip 0..2 carry-out preds)
   if base == "IADD3" || base == "UIADD3" then
@@ -1143,7 +1514,14 @@ private def stepSassState (st : SassState) (ins : SassInstr)
           let a := st.evalOperand ops[1 + off]!
           let b := st.evalOperand ops[2 + off]!
           let c := st.evalOperand ops[3 + off]!
-          return setDst st dst (SassVal.add (SassVal.add a b) c)
+          let s1 := setDst st dst (SassVal.add (SassVal.add a b) c)
+          if let .ur idx := dst then
+            let ka := st.evalUrKbOperand ops[1 + off]!
+            let kb := st.evalUrKbOperand ops[2 + off]!
+            let kc := st.evalUrKbOperand ops[3 + off]!
+            let ksum := kb32Add (kb32Add ka kb) kc
+            if ksum.mask != 0 then return s1.setUrKb idx ksum
+          return s1
     return st
   -- LEA / ULEA:
   --   non-HI: `LEA Rd, [P0,] Ra, Rb, immShift` => `(Ra <<< immShift) + Rb`
@@ -1189,8 +1567,15 @@ private def stepSassState (st : SassState) (ins : SassInstr)
           let b := st.evalOperand ops[2 + off]!
           match parseSassInt ops[3 + off]! with
           | some sh =>
-              let shU := UInt32.ofNat (sh.toNat % 32)
-              return setDst st dst (SassVal.add (a.shlConst shU) b)
+              let shNat := sh.toNat % 32
+              let shU := UInt32.ofNat shNat
+              let s1 := setDst st dst (SassVal.add (a.shlConst shU) b)
+              if let .ur idx := dst then
+                let ka := kb32Shl (st.evalUrKbOperand ops[1 + off]!) shNat
+                let kb := st.evalUrKbOperand ops[2 + off]!
+                let kres := kb32Add ka kb
+                if kres.mask != 0 then return s1.setUrKb idx kres
+              return s1
           | none =>
               return setDst st dst .unknown
     return st
@@ -1258,6 +1643,14 @@ private def stepSassState (st : SassState) (ins : SassInstr)
       let mut s1 := st
       if let some dst := parseSassReg ops[off]! then
         s1 := setDst s1 dst res
+        if let .ur idx := dst then
+          if let some lutInt := parseSassInt ops[4 + off]! then
+            let lut := UInt8.ofNat (lutInt.toNat % 256)
+            let kb := evalLop3Kb32
+              (st.evalUrKbOperand ops[1 + off]!)
+              (st.evalUrKbOperand ops[2 + off]!)
+              (st.evalUrKbOperand ops[3 + off]!) lut
+            if kb.mask != 0 then s1 := s1.setUrKb idx kb
       if off ≥ 1 then
         let pm? : Option Nat :=
           if res.isParamBase then none
@@ -1279,7 +1672,12 @@ private def stepSassState (st : SassState) (ins : SassInstr)
         if fastHasSub op ".L." then
           if !fastHasSub op ".HI" then
             if let .unif sh false := shv then
-              return setDst st dst (lo.shlConst (UInt32.ofNat (sh.toNat % 32)))
+              let shNat := sh.toNat % 32
+              let s1 := setDst st dst (lo.shlConst (UInt32.ofNat shNat))
+              if let .ur idx := dst then
+                let kb := kb32Shl (st.evalUrKbOperand ops[1]!) shNat
+                if kb.mask != 0 then return s1.setUrKb idx kb
+              return s1
           let res := SassVal.mapTernary (fun a sh b =>
             let s := sh.toNat % 32
             if fastHasSub op ".HI" then
@@ -1295,7 +1693,13 @@ private def stepSassState (st : SassState) (ins : SassInstr)
               if isSigned then asrU32 b s else b >>> UInt32.ofNat s
             else
               if s == 0 then a else (a >>> UInt32.ofNat s) ||| (b <<< UInt32.ofNat (32 - s))) lo shv hi
-          return setDst st dst res
+          let s1 := setDst st dst res
+          if !isSigned && fastHasSub op ".HI" then
+            if let .ur idx := dst then
+              if let .unif sh false := shv then
+                let kb := kb32Shr (st.evalUrKbOperand ops[3]!) (sh.toNat % 32)
+                if kb.mask != 0 then return s1.setUrKb idx kb
+          return s1
     return st
   -- SEL / USEL: `SEL Rd, Ra, Rb, P0`
   if base == "SEL" || base == "USEL" then
@@ -1500,6 +1904,7 @@ private def parseNvdisasmSection? (t : String) : Option (Option String) := Id.ru
 def splitSassFunctions (text : String) : Array (String × String × Array String) := Id.run do
   let rawLines := fastSplitLines text
   let mut curArch := "sm_90a"
+  let mut fnArch := "sm_90a"
   let mut curName : Option String := none
   let mut curBody : Array String := #[]
   let mut out : Array (String × String × Array String) := #[]
@@ -1521,23 +1926,26 @@ def splitSassFunctions (text : String) : Array (String × String × Array String
       if a.startsWith "sm_" then curArch := a
     else if fastHasSub t "Function : " then
       if let some nm := curName then
-        if !curBody.isEmpty then out := out.push (curArch, nm, curBody)
+        if !curBody.isEmpty then out := out.push (fnArch, nm, curBody)
       let parts := t.splitOn "Function : "
+      fnArch := curArch
       curName := some (if parts.length ≥ 2 then trimStr parts[1]! else "sass_kernel")
       curBody := #[]
     else if let some secName? := parseNvdisasmSection? t then
       if let some nm := curName then
-        if !curBody.isEmpty then out := out.push (curArch, nm, curBody)
+        if !curBody.isEmpty then out := out.push (fnArch, nm, curBody)
+      fnArch := curArch
       curName := secName?
       curBody := #[]
     else if curName.isSome then
       curBody := curBody.push ln
     else if (parseLeadingPc t).isSome then
       -- Bare nvdisasm snippet without `Function :` or `.section .text.` header
+      fnArch := curArch
       curName := some "sass_kernel"
       curBody := #[ln]
   if let some nm := curName then
-    if !curBody.isEmpty then out := out.push (curArch, nm, curBody)
+    if !curBody.isEmpty then out := out.push (fnArch, nm, curBody)
   return out
 
 /-- Resolve a SASS `BRA` target token: either a hex/decimal PC (`0x1a0`) from `cuobjdump`,
@@ -1585,6 +1993,11 @@ private def joinSassState (s1 s2 : SassState) : SassState := Id.run do
   for (k, v1) in s1.urRegs.toList do
     if let some v2 := s2.urRegs.get? k then
       if v1 == v2 then urRegs := urRegs.insert k v1
+  let mut urKb : Std.HashMap Nat KnownBits32 := {}
+  for (k, kb1) in s1.urKb.toList do
+    if let some kb2 := s2.urKb.get? k then
+      let j := kb32Join kb1 kb2
+      if j.mask != 0 then urKb := urKb.insert k j
   let mut pMasks : Std.HashMap Nat Nat := {}
   for (k, m1) in s1.pMasks.toList do
     if let some m2 := s2.pMasks.get? k then
@@ -1598,9 +2011,10 @@ private def joinSassState (s1 s2 : SassState) : SassState := Id.run do
     if let some v2 := s2.localMem.get? k then
       if v1 == v2 then localMem := localMem.insert k v1
   return {
-    rRegs, urRegs, pMasks, upVals, localMem,
+    rRegs, urRegs, urKb, pMasks, upVals, localMem,
     activeWarpMask := s1.activeWarpMask ||| s2.activeWarpMask,
-    seenCondBranch := s1.seenCondBranch || s2.seenCondBranch
+    seenCondBranch := s1.seenCondBranch || s2.seenCondBranch,
+    sttmPending := s1.sttmPending || s2.sttmPending
   }
 
 /-- Merge `incoming` into an optional accumulated block-entry state. -/
@@ -1826,6 +2240,327 @@ private def mergeSecondarySiteEval (sites : Array SassSiteResult)
               let e' := if !prevErr && newErr then errorSites + 1 else errorSites
               (sites.set! sIdx updated, c', unresolvedSites, e')
 
+/-! ### 5.8. SASS TMA, 64-Bit WGMMA/UMMA Descriptor & Blackwell TMEM Auditors -/
+
+/-- Parse a SASS architecture string (`sm_80`..`sm_121a`) into `TileCert.Hardware.GpuArch`. -/
+private def parseSassGpuArch (s : String) : Option GpuArch :=
+  let lo := s.toLower
+  if fastHasSub lo "sm_80" || lo == "sm80" then some .sm80
+  else if fastHasSub lo "sm_86" || fastHasSub lo "sm_87" || lo == "sm86" then some .sm86
+  else if fastHasSub lo "sm_89" || lo == "sm89" then some .sm89
+  else if fastHasSub lo "sm_90" || lo == "sm90" then some .sm90
+  else if fastHasSub lo "sm_103" || lo == "sm103" then some .sm103
+  else if fastHasSub lo "sm_100" || lo == "sm100" then some .sm100
+  else if fastHasSub lo "sm_120" || fastHasSub lo "sm_121" || lo == "sm120" then some .sm120
+  else none
+
+/-- Evaluate known-bits of a SASS `[...]` uniform address expression (`[UR4]`, `[UR4+0x100]`, `tmem[UR4+0x40]`). -/
+private def evalMemAddrKb32 (st : SassState) (raw : String) : KnownBits32 := Id.run do
+  let s := trimStr raw
+  let n := s.utf8ByteSize
+  let mut lb : Option Nat := none
+  let mut rb : Option Nat := none
+  for i in [0:n] do
+    let b := fastByteAt s i
+    if b == 91 then lb := some i
+    else if b == 93 then rb := some i
+  let (some l, some r) := (lb, rb) | return KnownBits32.top
+  if r ≤ l + 1 then return KnownBits32.top
+  let inner := fastTrimSlice s (l + 1) r
+  let m := inner.utf8ByteSize
+  let mut acc : KnownBits32 := KnownBits32.const 0
+  let mut termStart := 0
+  let mut termNeg := false
+  let mut i := 0
+  while i ≤ m do
+    let b : UInt8 := if i < m then fastByteAt inner i else 43
+    if i == m || ((b == 43 || b == 45) && i > termStart) then
+      let tok := fastTrimSlice inner termStart i
+      if !tok.isEmpty then
+        let tv := st.evalUrKbOperand tok
+        if termNeg then
+          if tv.mask == 0xffffffff then
+            acc := kb32Add acc (KnownBits32.const (0 - tv.val))
+          else
+            return KnownBits32.top
+        else
+          acc := kb32Add acc tv
+      termStart := i + 1
+      termNeg := (b == 45)
+    i := i + 1
+  return acc
+
+/-- Extract uniform register index `n` from a `gdesc[UR<n>]` operand (ignoring `.tnspA`/`.tnspB` suffixes). -/
+private def parseGdescUrIdx? (raw : String) : Option Nat := Id.run do
+  let s := trimStr raw
+  if !fastHasSub s "gdesc[" then return none
+  let n := s.utf8ByteSize
+  let mut lb : Option Nat := none
+  let mut rb : Option Nat := none
+  for i in [0:n] do
+    let b := fastByteAt s i
+    if b == 91 && lb.isNone then lb := some i
+    else if b == 93 && lb.isSome && rb.isNone then rb := some i
+  let (some l, some r) := (lb, rb) | return none
+  if r ≤ l + 1 then return none
+  let inner := fastTrimSlice s (l + 1) r
+  match parseSassReg inner with
+  | some (.ur idx) => some idx
+  | _ => none
+
+/-- Classify TMA / bulk-copy SASS ops into `(direction, smemOperandIdx)`.
+    Verified against CUTLASS SM90/SM100 & FlashMLA SASS:
+    - `UTMALDG.* [UR_smem], [UR_tmap], ...` -> `("load", 0)`
+    - `UTMASTG.* [UR_smem], [UR_tmap]`      -> `("store", 0)`
+    - `UBLKCP.S.G [UR_smem], [UR_gmem], sz` -> `("load", 0)`
+    - `UBLKCP.G.S [UR_gmem], [UR_smem], sz` -> `("store", 1)` -/
+private def classifySassTmaOp (opcode baseOp : String) : Option (String × Nat) :=
+  if baseOp == "UTMALDG" then some ("load", 0)
+  else if baseOp == "UTMASTG" then some ("store", 0)
+  else if baseOp == "UBLKCP" then
+    if fastHasSub opcode ".S.G" then some ("load", 0)
+    else if fastHasSub opcode ".G.S" then some ("store", 1)
+    else none
+  else none
+
+/-- Audit a SASS TMA / bulk-copy instruction for architecture support and 16B SMEM alignment. -/
+private def auditSassTmaSite (gpuArch? : Option GpuArch) (st : SassState) (ins : SassInstr)
+    (dir : String) (smemIdx : Nat) : SassTmaSiteResult := Id.run do
+  let mut errs : Array String := #[]
+  if let some g := gpuArch? then
+    if !g.supportsTma then
+      errs := errs.push s!"{ins.opcode} unsupported on {repr g} (requires Hopper sm_90+)"
+  let mut smemAddr? : Option Nat := none
+  let mut aligned16? : Option Bool := none
+  if smemIdx < ins.operands.size then
+    let tok := ins.operands[smemIdx]!
+    let aval := evalMemAddr st tok
+    match aval with
+    | .unif v false =>
+        let addr := v.toNat
+        smemAddr? := some addr
+        let al := addr % 16 == 0
+        aligned16? := some al
+        if !al then
+          errs := errs.push s!"{ins.opcode} misaligned shared-memory base 0x{Nat.toDigits 16 addr |> String.ofList} (mod 16 = {addr % 16}, requires 16B alignment)"
+    | _ =>
+        let kb := evalMemAddrKb32 st tok
+        if (kb.mask &&& 0xf) == 0xf then
+          let al := (kb.val &&& 0xf) == 0
+          aligned16? := some al
+          if !al then
+            errs := errs.push s!"{ins.opcode} provably misaligned shared-memory base (mod 16 = {(kb.val &&& 0xf).toNat}, requires 16B alignment)"
+        else if (kb.val &&& kb.mask &&& 0xf) != 0 then
+          aligned16? := some false
+          errs := errs.push s!"{ins.opcode} provably misaligned shared-memory base (non-zero low 4 bits, requires 16B alignment)"
+  return {
+    pc := ins.pc, opcode := ins.opcode, direction := dir,
+    smemAddr := smemAddr?, aligned16 := aligned16?,
+    ok := errs.isEmpty, errors := errs,
+    sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+  }
+
+/-- Whether `baseOp` is a Hopper WGMMA instruction consuming 64-bit `GmmaDescriptor` via `gdesc[URn]`. -/
+private def isSassWgmmaOp (baseOp : String) : Bool :=
+  baseOp == "HGMMA" || baseOp == "QGMMA" || baseOp == "IGMMA" || baseOp == "BGMMA" || baseOp == "WGMMA"
+
+/-- Whether `baseOp` is a Blackwell `tcgen05` UMMA / `UTCCP` op consuming 64-bit `UMMA::SmemDescriptor`. -/
+private def isSassUmmaDescOp (baseOp : String) : Bool :=
+  baseOp == "UTCHMMA" || baseOp == "UTCQMMA" || baseOp == "UTCOMMA" ||
+  baseOp == "UTCIMMA" || baseOp == "UTCDMMA" || baseOp == "UTCMMA" || baseOp == "UTCCP"
+
+/-- Audit all `gdesc[UR<n>]` 64-bit matrix descriptors referenced by a Hopper WGMMA or Blackwell UMMA/UTCCP SASS op. -/
+private def auditSassDescSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassInstr) :
+    Array SassDescSiteResult := Id.run do
+  let isWgmma := isSassWgmmaOp ins.baseOp
+  let isUmma := isSassUmmaDescOp ins.baseOp
+  if !isWgmma && !isUmma then return #[]
+  let kind := if isWgmma then "wgmma" else "umma"
+  let effArch : GpuArch := gpuArch?.getD (if isWgmma then .sm90 else .sm100)
+  let mut out : Array SassDescSiteResult := #[]
+  for tok in ins.operands do
+    let some urIdx := parseGdescUrIdx? tok | continue
+    let regName := s!"UR{urIdx}"
+    let loKb := st.getUrKb urIdx
+    let hiKb := st.getUrKb (urIdx + 1)
+    let kb64 : KnownBits64 := {
+      mask := (hiKb.mask.toUInt64 <<< 32) ||| loKb.mask.toUInt64,
+      val  := (hiKb.val.toUInt64 <<< 32) ||| loKb.val.toUInt64
+    }
+    let mut errs : Array String := #[]
+    let mut swName := "UNKNOWN"
+    let mut lbo? : Option Nat := none
+    let mut sbo? : Option Nat := none
+    let mut bo? : Option Nat := none
+    let mut start? : Option Nat := none
+    let mut status := "unresolved"
+    -- Architecture legality check (independent of known-bits)
+    if let some g := gpuArch? then
+      if isWgmma && !g.supportsWgmma then
+        errs := errs.push s!"{ins.opcode} wgmma descriptor unsupported on {repr g} (requires Hopper sm_90a)"
+      if isUmma && !g.supportsTcgen05 then
+        errs := errs.push s!"{ins.opcode} tcgen05 UMMA descriptor unsupported on {repr g} (requires Blackwell sm_100a/sm_103a)"
+    let resMask := if isWgmma then wgmmaReservedMask64 else ummaReservedMask64
+    let certMask := if isWgmma then wgmmaCertMask64 else ummaCertMask64
+    let hiFull := hiKb.mask == 0xffffffff
+    if (kb64.mask &&& certMask) == certMask then
+      let canon := kb64.val &&& kb64.mask
+      if isWgmma then
+        let d := decodeWgmmaDesc64 canon
+        swName := wgmmaSwizzleModeName d.swizzleMode
+        sbo? := some d.sboBytes
+        bo? := some d.baseOffset
+        if (loKb.mask &&& 0x3fff0000) == 0x3fff0000 then lbo? := some d.lboBytes
+        if (loKb.mask &&& 0x3fff) == 0x3fff then start? := some d.startAddrBytes
+        match checkWgmmaDesc64 effArch canon with
+        | .ok _ => status := if errs.isEmpty then "certified" else "invalid"
+        | .error e =>
+            if errs.isEmpty || !fastHasSub e "unsupported on" then errs := errs.push e
+            status := "invalid"
+      else
+        let d := decodeUmmaDesc64 canon
+        swName := match d.swizzleMode? with | some m => wgmmaSwizzleModeName m | none => s!"ILLEGAL({d.layoutTypeRaw})"
+        sbo? := some d.sboBytes
+        bo? := some d.baseOffset
+        if (loKb.mask &&& 0x3fff0000) == 0x3fff0000 then lbo? := some d.lboBytes
+        if (loKb.mask &&& 0x3fff) == 0x3fff then start? := some d.startAddrBytes
+        match checkUmmaDesc64 effArch canon with
+        | .ok _ => status := if errs.isEmpty then "certified" else "invalid"
+        | .error e =>
+            if errs.isEmpty || !fastHasSub e "unsupported on" then errs := errs.push e
+            status := "invalid"
+    else if hiFull then
+      -- High 32 bits (`UR(n+1)`) are concrete: validate SBO, version, layout_type, base_offset, high reserved bits
+      -- plus any known-bad reserved bits in the low 32 bits (`URn`).
+      if (loKb.val &&& loKb.mask &&& 0xc000c000) != 0 then
+        errs := errs.push s!"{ins.opcode} {regName} has non-zero low reserved bits [15:14]/[31:30]"
+      let hiCanon : UInt64 := hiKb.val.toUInt64 <<< 32
+      if isWgmma then
+        let d := decodeWgmmaDesc64 hiCanon
+        swName := wgmmaSwizzleModeName d.swizzleMode
+        sbo? := some d.sboBytes
+        bo? := some d.baseOffset
+        match checkWgmmaDesc64 effArch hiCanon with
+        | .ok _ => status := if errs.isEmpty then "verified_hi32" else "invalid"
+        | .error e =>
+            if errs.isEmpty || !fastHasSub e "unsupported on" then errs := errs.push e
+            status := "invalid"
+      else
+        let d := decodeUmmaDesc64 hiCanon
+        swName := match d.swizzleMode? with | some m => wgmmaSwizzleModeName m | none => s!"ILLEGAL({d.layoutTypeRaw})"
+        sbo? := some d.sboBytes
+        bo? := some d.baseOffset
+        match checkUmmaDesc64 effArch hiCanon with
+        | .ok _ => status := if errs.isEmpty then "verified_hi32" else "invalid"
+        | .error e =>
+            if errs.isEmpty || !fastHasSub e "unsupported on" then errs := errs.push e
+            status := "invalid"
+    else
+      -- Partial known-bits: still fail closed if any known reserved bit is provably 1
+      if (kb64.val &&& kb64.mask &&& resMask) != 0 then
+        errs := errs.push s!"{ins.opcode} {regName} descriptor has provably non-zero reserved bits"
+        status := "invalid"
+      else if !errs.isEmpty then
+        status := "invalid"
+    out := out.push {
+      pc := ins.pc, opcode := ins.opcode, kind, regName, swizzleMode := swName,
+      lboBytes := lbo?, sboBytes := sbo?, baseOffset := bo?, startAddrBytes := start?,
+      kbMask := kb64.mask, kbVal := kb64.val,
+      status, ok := errs.isEmpty, errors := errs,
+      sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+    }
+  return out
+
+/-- Parse TMEM column span for a Blackwell `LDTM` / `STTM` instruction via `TmemModel.tmemColsPerInstr`. -/
+private def parseSassTmemCols (opcode : String) : Nat :=
+  let shape : TmemShape :=
+    if fastHasSub opcode ".16dp256" || fastHasSub opcode ".16x256" then .dp16x256b
+    else if fastHasSub opcode ".16dp128" || fastHasSub opcode ".16x128" then .dp16x128b
+    else if fastHasSub opcode ".16dp64" || fastHasSub opcode ".16x64" then .dp16x64b
+    else if fastHasSub opcode ".16dp32bx2" || fastHasSub opcode ".16x32bx2" then .dp16x32bx2
+    else .dp32x32b
+  let packing : TmemPacking :=
+    if fastHasSub opcode "PACK16B" || fastHasSub opcode "pack16b" ||
+       fastHasSub opcode "UNPACK16B" || fastHasSub opcode "unpack16b" then .sparse16b
+    else .packed
+  let mult : Nat :=
+    if fastHasSub opcode ".x128" || fastHasSub opcode ".X128" then 128
+    else if fastHasSub opcode ".x64" || fastHasSub opcode ".X64" then 64
+    else if fastHasSub opcode ".x32" || fastHasSub opcode ".X32" then 32
+    else if fastHasSub opcode ".x16" || fastHasSub opcode ".X16" then 16
+    else if fastHasSub opcode ".x8" || fastHasSub opcode ".X8" then 8
+    else if fastHasSub opcode ".x4" || fastHasSub opcode ".X4" then 4
+    else if fastHasSub opcode ".x2" || fastHasSub opcode ".X2" then 2
+    else 1
+  tmemColsPerInstr shape mult packing
+
+/-- Audit Blackwell SM100 Tensor Memory instructions (`LDTM`, `STTM`, `UTCCP`, `UTC*MMA`) for
+    architecture legality, TMEM row (`< 128`) & column (`col + cols ≤ 512`) bounds, and `STTM` -> `UTC*MMA` fence hazards. -/
+private def auditSassTmemSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassInstr) :
+    Array SassTmemSiteResult := Id.run do
+  let b := ins.baseOp
+  let isLdtm := b == "LDTM"
+  let isSttm := b == "STTM"
+  let isUtccp := b == "UTCCP"
+  let isUtcMma := isSassUmmaDescOp b && !isUtccp
+  if !isLdtm && !isSttm && !isUtccp && !isUtcMma then return #[]
+  let kind :=
+    if isLdtm then "ldtm"
+    else if isSttm then "sttm"
+    else if isUtccp then "utccp"
+    else "mma"
+  let cols : Nat :=
+    if isLdtm || isSttm then parseSassTmemCols ins.opcode
+    else if isUtccp then 4
+    else 1
+  let tmemOps := ins.operands.filter (fun tok => fastHasSub tok "tmem[")
+  let waitHaz := isUtcMma && st.sttmPending
+  if tmemOps.isEmpty then
+    if waitHaz then
+      return #[{
+        pc := ins.pc, opcode := ins.opcode, kind, cols := 0,
+        waitHazard := true, ok := false,
+        errors := #[s!"{ins.opcode}: STTM followed by UTC*MMA without intervening FENCE.VIEW.ASYNC.T / sync"],
+        sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+      }]
+    return #[]
+  let mut out : Array SassTmemSiteResult := #[]
+  let mut reportedHazard := false
+  for tok in tmemOps do
+    let mut errs : Array String := #[]
+    if let some g := gpuArch? then
+      if !g.supportsTcgen05 then
+        errs := errs.push s!"{ins.opcode} TMEM op unsupported on {repr g} (requires Blackwell sm_100a/sm_103a)"
+    let hazHere := waitHaz && !reportedHazard
+    if hazHere then
+      reportedHazard := true
+      errs := errs.push s!"{ins.opcode}: STTM followed by UTC*MMA without intervening FENCE.VIEW.ASYNC.T / sync"
+    let mut row? : Option Nat := none
+    let mut col? : Option Nat := none
+    let mut inB? : Option Bool := none
+    match evalMemAddr st tok with
+    | .unif v false =>
+        let r := (v.toNat >>> 16) &&& 0xffff
+        let c := v.toNat &&& 0xffff
+        row? := some r
+        col? := some c
+        let okRow := r < SM100_MAX_TMEM_ROWS
+        let okCol := c + cols ≤ SM100_MAX_TMEM_COLS
+        inB? := some (okRow && okCol)
+        if !okRow then
+          errs := errs.push s!"{ins.opcode} TMEM row={r} out of bounds (max {SM100_MAX_TMEM_ROWS - 1})"
+        if !okCol then
+          errs := errs.push s!"{ins.opcode} TMEM cols [{c}, {c + cols}) out of bounds (max {SM100_MAX_TMEM_COLS})"
+    | _ => pure ()
+    out := out.push {
+      pc := ins.pc, opcode := ins.opcode, kind,
+      row := row?, col := col?, cols,
+      inBounds := inB?, waitHazard := hazHere,
+      ok := errs.isEmpty, errors := errs,
+      sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
+    }
+  return out
+
 /-! ### 6. Main SASS Kernel & File Auditor -/
 
 /-- Audit one parsed SASS function and produce bank-conflict, parametric, coalescing, and anti-pattern findings. -/
@@ -1867,10 +2602,14 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
     feasIn := feasIn.set! 0 (some {})
     structIn := structIn.set! 0 (some {})
 
+  let gpuArch? := parseSassGpuArch arch
   let mut sites : Array SassSiteResult := #[]
   let mut siteIdxByPc : Std.HashMap Nat Nat := {}
   let mut parametricSites : Array SassParamSiteResult := #[]
   let mut globalSites : Array SassGlobalSiteResult := #[]
+  let mut tmaSites : Array SassTmaSiteResult := #[]
+  let mut descSites : Array SassDescSiteResult := #[]
+  let mut tmemSites : Array SassTmemSiteResult := #[]
   let mut stats : SassPatternStats := {}
   let mut conflictSites : Nat := 0
   let mut unresolvedSites : Nat := 0
@@ -1940,8 +2679,32 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
       else if b == "MUFU" then stats := { stats with mufuOps := stats.mufuOps + 1 }
       else if b == "CALL" then stats := { stats with localCalls := stats.localCalls + 1 }
       else if b == "HMMA" || b == "QMMA" || b == "OMMA" || b == "IMMA" || b == "DMMA" ||
-              fastHasSub b "WGMMA" || fastHasSub b "UTCMMA" || fastHasSub b "UTCQMMA" then
+              isSassWgmmaOp b || (isSassUmmaDescOp b && b != "UTCCP") then
         stats := { stats with mmaOps := stats.mmaOps + 1 }
+      if (classifySassTmaOp op b).isSome then
+        stats := { stats with tmaOps := stats.tmaOps + 1 }
+      if b == "LDTM" || b == "STTM" || b == "UTCCP" then
+        stats := { stats with tmemOps := stats.tmemOps + 1 }
+
+      -- Audit TMA / bulk-copy SMEM alignment & architecture conformance
+      if let some (tmaDir, smemIdx) := classifySassTmaOp op b then
+        let ts := auditSassTmaSite gpuArch? st ins tmaDir smemIdx
+        if !ts.ok then errorSites := errorSites + 1
+        tmaSites := tmaSites.push ts
+
+      -- Audit 64-bit Hopper WGMMA & Blackwell UMMA/UTCCP matrix descriptors (`gdesc[URn]`)
+      if isSassWgmmaOp b || isSassUmmaDescOp b then
+        let dss := auditSassDescSites gpuArch? st ins
+        for ds in dss do
+          if !ds.ok then errorSites := errorSites + 1
+          descSites := descSites.push ds
+
+      -- Audit Blackwell SM100 TMEM bounds (`LDTM`/`STTM`/`UTCCP`/`UTC*MMA`) & `STTM` -> `UTC*MMA` fence hazards
+      if b == "LDTM" || b == "STTM" || isSassUmmaDescOp b then
+        let tmss := auditSassTmemSites gpuArch? st ins
+        for tms in tmss do
+          if !tms.ok then errorSites := errorSites + 1
+          tmemSites := tmemSites.push tms
 
       -- Audit shared-memory access sites
       if let some (kind, width) := classifySassSmemOp op b then
@@ -2195,7 +2958,8 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
 
   return {
     name, arch, totalInstrs := instrs.size,
-    sites, parametricSites, globalSites, stats,
+    sites, parametricSites, globalSites,
+    tmaSites, descSites, tmemSites, stats,
     conflictSites, unresolvedSites, errorSites, warnings
   }
 
@@ -2229,8 +2993,13 @@ private def sassKindCtor : AccessKind → String
 
 /-- Emit a standalone kernel-checkable Lean 4 certificate for verified SASS SMEM sites. -/
 def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : String := Id.run do
+  let hasCertifiedDesc := ks.any fun k => k.descSites.any fun d => d.status == "certified" && d.ok
   let mut lines : Array String := #[
-    "import TileCert.Hardware.BankModel",
+    "import TileCert.Hardware.BankModel"
+  ]
+  if hasCertifiedDesc then
+    lines := lines.push "import TileCert.Isa.PtxIsa"
+  lines := lines ++ #[
     "",
     "/-!",
     "  Auto-generated TileCert Proof-Carrying NVIDIA SASS Audit Certificate",
@@ -2238,7 +3007,7 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
     "  Zero `sorry`, zero `native_decide`.",
     "-/",
     "",
-    "open TileCert.Hardware",
+    if hasCertifiedDesc then "open TileCert.Hardware TileCert.Isa" else "open TileCert.Hardware",
     "set_option maxRecDepth 8192",
     "",
     "namespace TileCert.Cert.Sass",
@@ -2265,6 +3034,32 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
       lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kC} {wC} {s.activeMask} _).mp (by decide)"
       lines := lines.push ""
       emitted := emitted + 1
+    let mut dIdx := 0
+    for d in k.descSites do
+      if emitted ≥ maxCertSites then break
+      if d.status != "certified" || !d.ok then continue
+      let archCtor :=
+        match parseSassGpuArch k.arch with
+        | some .sm90 => ".sm90"
+        | some .sm103 => ".sm103"
+        | some .sm100 => ".sm100"
+        | _ => if d.kind == "wgmma" then ".sm90" else ".sm100"
+      let thmName := s!"k{kIdx}_{kTag}_pc{d.pc}_desc{dIdx}"
+      let opDoc := sanitizeCommentStr d.opcode
+      let mHex := String.ofList (Nat.toDigits 16 d.kbMask.toNat)
+      let vHex := String.ofList (Nat.toDigits 16 d.kbVal.toNat)
+      lines := lines.push s!"/-- Universally certified 64-bit SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}) at pc={d.pc}. -/"
+      if d.kind == "wgmma" then
+        lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw) :"
+        lines := lines.push s!"    ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw) :="
+        lines := lines.push s!"  checkWgmmaDescKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h"
+      else
+        lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw) :"
+        lines := lines.push s!"    ∃ mode, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) mode :="
+        lines := lines.push s!"  checkUmmaDescKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h"
+      lines := lines.push ""
+      emitted := emitted + 1
+      dIdx := dIdx + 1
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.Sass"
   return String.intercalate "\n" lines.toList ++ "\n"
@@ -2336,7 +3131,70 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
       errList := errList ++ [s!"pc=0x{pcHex} {s.opcode}: misaligned shared-memory access"]
     if s.writeRace then
       errList := errList ++ [s!"pc=0x{pcHex} {s.opcode}: intra-warp shared-memory write race"]
+  for t in k.tmaSites do
+    let pcHex := String.ofList (Nat.toDigits 16 t.pc)
+    for e in t.errors do
+      errList := errList ++ [s!"pc=0x{pcHex} {e}"]
+  for d in k.descSites do
+    let pcHex := String.ofList (Nat.toDigits 16 d.pc)
+    for e in d.errors do
+      errList := errList ++ [s!"pc=0x{pcHex} {e}"]
+  for tm in k.tmemSites do
+    let pcHex := String.ofList (Nat.toDigits 16 tm.pc)
+    for e in tm.errors do
+      errList := errList ++ [s!"pc=0x{pcHex} {e}"]
   let errJsons := errList.map (fun e => s!"\"{jsonEscape e}\"")
+  let optJsonBool : Option Bool → String
+    | some true  => "true"
+    | some false => "false"
+    | none       => "null"
+  let tmaJsons := k.tmaSites.toList.map fun t =>
+    let eArr := "[" ++ String.intercalate "," (t.errors.toList.map fun e => s!"\"{jsonEscape e}\"") ++ "]"
+    "{" ++
+    s!"\"pc\":{t.pc}," ++
+    s!"\"opcode\":\"{jsonEscape t.opcode}\"," ++
+    s!"\"direction\":\"{jsonEscape t.direction}\"," ++
+    s!"\"smem_addr\":{optJsonNat t.smemAddr}," ++
+    s!"\"aligned_16\":{optJsonBool t.aligned16}," ++
+    s!"\"ok\":{t.ok}," ++
+    s!"\"errors\":{eArr}," ++
+    s!"\"source_file\":{optJsonStr t.sourceFile}," ++
+    s!"\"source_line\":{optJsonNat t.sourceLine}" ++
+    "}"
+  let descJsons := k.descSites.toList.map fun d =>
+    let eArr := "[" ++ String.intercalate "," (d.errors.toList.map fun e => s!"\"{jsonEscape e}\"") ++ "]"
+    "{" ++
+    s!"\"pc\":{d.pc}," ++
+    s!"\"opcode\":\"{jsonEscape d.opcode}\"," ++
+    s!"\"kind\":\"{jsonEscape d.kind}\"," ++
+    s!"\"reg\":\"{jsonEscape d.regName}\"," ++
+    s!"\"swizzle_mode\":\"{jsonEscape d.swizzleMode}\"," ++
+    s!"\"lbo_bytes\":{optJsonNat d.lboBytes}," ++
+    s!"\"sbo_bytes\":{optJsonNat d.sboBytes}," ++
+    s!"\"base_offset\":{optJsonNat d.baseOffset}," ++
+    s!"\"start_addr_bytes\":{optJsonNat d.startAddrBytes}," ++
+    s!"\"status\":\"{jsonEscape d.status}\"," ++
+    s!"\"ok\":{d.ok}," ++
+    s!"\"errors\":{eArr}," ++
+    s!"\"source_file\":{optJsonStr d.sourceFile}," ++
+    s!"\"source_line\":{optJsonNat d.sourceLine}" ++
+    "}"
+  let tmemJsons := k.tmemSites.toList.map fun tm =>
+    let eArr := "[" ++ String.intercalate "," (tm.errors.toList.map fun e => s!"\"{jsonEscape e}\"") ++ "]"
+    "{" ++
+    s!"\"pc\":{tm.pc}," ++
+    s!"\"opcode\":\"{jsonEscape tm.opcode}\"," ++
+    s!"\"kind\":\"{jsonEscape tm.kind}\"," ++
+    s!"\"row\":{optJsonNat tm.row}," ++
+    s!"\"col\":{optJsonNat tm.col}," ++
+    s!"\"cols\":{tm.cols}," ++
+    s!"\"in_bounds\":{optJsonBool tm.inBounds}," ++
+    s!"\"wait_hazard\":{tm.waitHazard}," ++
+    s!"\"ok\":{tm.ok}," ++
+    s!"\"errors\":{eArr}," ++
+    s!"\"source_file\":{optJsonStr tm.sourceFile}," ++
+    s!"\"source_line\":{optJsonNat tm.sourceLine}" ++
+    "}"
   let gJsons := k.globalSites.toList.map fun g =>
     "{" ++
     s!"\"pc\":{g.pc}," ++
@@ -2368,7 +3226,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"ldg_32\":{st.ldg32},\"ldg_64\":{st.ldg64},\"ldg_128\":{st.ldg128}," ++
     s!"\"stg_32\":{st.stg32},\"stg_64\":{st.stg64},\"stg_128\":{st.stg128}," ++
     s!"\"ldl_spills\":{st.ldlSpills},\"stl_spills\":{st.stlSpills},\"hot_spills\":{st.hotSpills}," ++
-    s!"\"mufu\":{st.mufuOps},\"local_calls\":{st.localCalls},\"mma\":{st.mmaOps}" ++
+    s!"\"mufu\":{st.mufuOps},\"local_calls\":{st.localCalls},\"mma\":{st.mmaOps},\"tma\":{st.tmaOps},\"tmem\":{st.tmemOps}" ++
     "}"
   let sitesArr := "[" ++ String.intercalate "," siteJsons ++ "]"
   let paramArr := "[" ++ String.intercalate "," paramJsons ++ "]"
@@ -2392,6 +3250,9 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"sites\":{sitesArr}," ++
     s!"\"parametric_sites\":{paramArr}," ++
     s!"\"global_sites\":[{String.intercalate "," gJsons}]," ++
+    s!"\"tma_sites\":[{String.intercalate "," tmaJsons}]," ++
+    s!"\"descriptor_sites\":[{String.intercalate "," descJsons}]," ++
+    s!"\"tmem_sites\":[{String.intercalate "," tmemJsons}]," ++
     s!"\"warnings\":[{String.intercalate "," warnJsons}]" ++
     "}"
 

@@ -500,6 +500,7 @@ private def emitSarifJson (findings : List SarifFinding) : String :=
   "{\"id\":\"tilecert/alignment-trap\",\"shortDescription\":{\"text\":\"Misaligned shared-memory / LDS access\"}}," ++
   "{\"id\":\"tilecert/write-race\",\"shortDescription\":{\"text\":\"Concurrent write collision in shared memory / LDS\"}}," ++
   "{\"id\":\"tilecert/tmem-error\",\"shortDescription\":{\"text\":\"Blackwell TMEM allocation, packing, or sync error\"}}," ++
+  "{\"id\":\"tilecert/descriptor-error\",\"shortDescription\":{\"text\":\"Invalid 64-bit Hopper WGMMA or Blackwell UMMA matrix descriptor\"}}," ++
   "{\"id\":\"tilecert/invalid-swizzle\",\"shortDescription\":{\"text\":\"Invalid CuTe Swizzle parameter invariant\"}}" ++
   "]}},\"results\":[" ++ String.intercalate "," resultsJson ++ "]}]}"
 
@@ -1925,6 +1926,15 @@ private def sassCurrentFindingKeys (kernels : Array SassKernelResult) (hotOnly :
       if hotOnly && !ps.inLoop then continue
       if ps.verdict == .alwaysConflict then
         keys := keys ++ [s!"{k.name}|bank_conflict|{ps.opcode}"]
+    for t in k.tmaSites do
+      if !t.ok then
+        keys := keys ++ [s!"{k.name}|tma_error|{t.opcode}"]
+    for d in k.descSites do
+      if !d.ok then
+        keys := keys ++ [s!"{k.name}|descriptor_error|{d.opcode}"]
+    for tm in k.tmemSites do
+      if !tm.ok then
+        keys := keys ++ [s!"{k.name}|tmem_error|{tm.opcode}"]
   return keys
 
 private def cmdAuditSass (args : List String) : IO UInt32 := do
@@ -1980,6 +1990,24 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
           findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} unconditional parametric conflict over {ps.paramName} (worstWay={ps.worstWay})", uri := fUri, line := fLine }]
         else if ps.verdict == .conditionalBcf then
           findings := findings ++ [{ ruleId := "tilecert/parametric-precondition", level := "note", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} conditional BCF: {ps.precondition} (worstWay={ps.worstWay})", uri := fUri, line := fLine }]
+      for t in k.tmaSites do
+        if !t.ok then
+          let fUri := t.sourceFile.getD srcName
+          let fLine := t.sourceLine.getD 1
+          let msg := String.intercalate "; " t.errors.toList
+          findings := findings ++ [{ ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: SASS {t.opcode} pc=0x{Nat.toDigits 16 t.pc |> String.ofList} {msg}", uri := fUri, line := fLine }]
+      for d in k.descSites do
+        if !d.ok then
+          let fUri := d.sourceFile.getD srcName
+          let fLine := d.sourceLine.getD 1
+          let msg := String.intercalate "; " d.errors.toList
+          findings := findings ++ [{ ruleId := "tilecert/descriptor-error", level := "error", message := s!"{k.name}: SASS {d.opcode} ({d.regName}) pc=0x{Nat.toDigits 16 d.pc |> String.ofList} {msg}", uri := fUri, line := fLine }]
+      for tm in k.tmemSites do
+        if !tm.ok then
+          let fUri := tm.sourceFile.getD srcName
+          let fLine := tm.sourceLine.getD 1
+          let msg := String.intercalate "; " tm.errors.toList
+          findings := findings ++ [{ ruleId := "tilecert/tmem-error", level := "error", message := s!"{k.name}: SASS {tm.opcode} pc=0x{Nat.toDigits 16 tm.pc |> String.ofList} {msg}", uri := fUri, line := fLine }]
       for w in k.warnings do
         findings := findings ++ [{ ruleId := "tilecert/sass-pattern", level := "note", message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
     IO.println (emitSarifJson findings)
@@ -2030,6 +2058,24 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
         if g.resolved then
           let gtag := if g.coalesced then "COALESCED" else "UNCOALESCED"
           IO.println s!"  [GLOBAL:{gtag}] pc=0x{pcHex} {g.opcode} sectors={g.distinctSectors}/{g.optimalSectors}{loc}"
+      for t in k.tmaSites do
+        let pcHex := String.ofList (Nat.toDigits 16 t.pc)
+        let loc := fmtLoc t.sourceFile t.sourceLine
+        let ttag := if t.ok then "OK" else "ERR"
+        let errTxt := if t.errors.isEmpty then "" else " " ++ String.intercalate "; " t.errors.toList
+        IO.println s!"  [TMA:{ttag}] pc=0x{pcHex} {t.opcode} ({t.direction}, aligned16={t.aligned16}){errTxt}{loc}"
+      for d in k.descSites do
+        let pcHex := String.ofList (Nat.toDigits 16 d.pc)
+        let loc := fmtLoc d.sourceFile d.sourceLine
+        let dtag := if d.ok then d.status.toUpper else "ERR"
+        let errTxt := if d.errors.isEmpty then "" else " " ++ String.intercalate "; " d.errors.toList
+        IO.println s!"  [DESC:{dtag}] pc=0x{pcHex} {d.opcode} ({d.kind} {d.regName}, swizzle={d.swizzleMode}, sbo={d.sboBytes}){errTxt}{loc}"
+      for tm in k.tmemSites do
+        let pcHex := String.ofList (Nat.toDigits 16 tm.pc)
+        let loc := fmtLoc tm.sourceFile tm.sourceLine
+        let tmtag := if tm.ok then "OK" else "ERR"
+        let errTxt := if tm.errors.isEmpty then "" else " " ++ String.intercalate "; " tm.errors.toList
+        IO.println s!"  [TMEM:{tmtag}] pc=0x{pcHex} {tm.opcode} ({tm.kind}, row={tm.row}, col={tm.col}, cols={tm.cols}, hazard={tm.waitHazard}){errTxt}{loc}"
       for w in k.warnings do
         IO.println s!"  [WARN] {w}"
     if let some cp := o.certOut then
