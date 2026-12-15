@@ -1368,3 +1368,20 @@ def test_sass_blackwell_umma_descriptors_and_tmem_bounds_and_hazards(tmp_path: P
     r_120 = run_sass(sass_sm120, "--json", tmp_path=tmp_path)
     assert r_120.returncode == 1
     assert "unsupported on" in json.loads(r_120.stdout)["kernels"][0]["tmem_sites"][0]["errors"][0]
+
+
+def test_sass_predicated_r2ur_invalidates_stale_ur_descriptor(tmp_path: Path):
+    """3-operand `R2UR P1, UR9, R133` overwrites `UR9` instead of leaking stale constants into `gdesc[UR8]`."""
+    sass = """
+	code for sm_90a
+		Function : r2ur_pred_dst_no_stale_desc
+        /*0000*/  UMOV UR9, 0x14f00000 ;
+        /*0010*/  R2UR P1, UR9, R133 ;
+        /*0020*/  HGMMA.64x128x16.F32.BF16 R24, R120, gdesc[UR8].tnspB, R24 ;
+        /*0030*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 0
+    assert k["descriptor_sites"][0]["status"] == "unresolved"

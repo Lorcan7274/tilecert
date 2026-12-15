@@ -1344,9 +1344,11 @@ private def stepSassState (st : SassState) (ins : SassInstr)
                        else { st with pMasks := st.pMasks.erase idx }
           return st
         if !isNonRegWriteOp base && ops.size ≥ 1 then
-          if let some dst := parseSassReg ops[0]! then
-            let is64 := fastHasSub op ".64" || fastHasSub op ".WIDE" || base == "CS2R"
-            return invalidateDst st dst is64
+          let off := skipPredPrefix ops 0
+          if ops.size > off then
+            if let some dst := parseSassReg ops[off]! then
+              let is64 := fastHasSub op ".64" || fastHasSub op ".WIDE" || base == "CS2R"
+              return invalidateDst st dst is64
         return st
   let setDst (s : SassState) (dst : SassReg) (v : SassVal) : SassState :=
     s.setRegMasked dst gMask v
@@ -1387,13 +1389,14 @@ private def stepSassState (st : SassState) (ins : SassInstr)
   if base == "FENCE" || base == "MEMBAR" || base == "SYNCS" || base == "DEPBAR" ||
      base == "BAR" || base == "UTCBAR" || base == "WARPSYNC" then
     return { st with sttmPending := false }
-  -- MOV / UMOV / R2UR
+  -- MOV / UMOV / R2UR (handles both `R2UR URd, Rs` and predicated `R2UR Pdst, URd, Rs`)
   if base == "MOV" || base == "UMOV" || base == "R2UR" then
-    if ops.size ≥ 2 then
-      if let some dst := parseSassReg ops[0]! then
-        let s1 := setDst st dst (st.evalOperand ops[1]!)
+    let off := skipPredPrefix ops 0
+    if ops.size ≥ 2 + off then
+      if let some dst := parseSassReg ops[off]! then
+        let s1 := setDst st dst (st.evalOperand ops[1 + off]!)
         if let .ur idx := dst then
-          let kb := st.evalUrKbOperand ops[1]!
+          let kb := st.evalUrKbOperand ops[1 + off]!
           if kb.mask != 0 then return s1.setUrKb idx kb
         return s1
     return st
@@ -1856,9 +1859,10 @@ private def stepSassState (st : SassState) (ins : SassInstr)
     return st
   -- Any other instruction writing a vector/uniform destination register invalidates it
   if !isNonRegWriteOp base then
-    if ops.size ≥ 1 then
-      if let some dst := parseSassReg ops[0]! then
-        let is64 := fastHasSub op ".64" || fastHasSub op ".128"
+    let off := skipPredPrefix ops 0
+    if ops.size > off then
+      if let some dst := parseSassReg ops[off]! then
+        let is64 := fastHasSub op ".64" || fastHasSub op ".128" || fastHasSub op ".WIDE"
         return invalidateDst st dst is64
   return st
 
