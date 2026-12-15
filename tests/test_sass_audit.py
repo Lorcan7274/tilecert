@@ -1,0 +1,174 @@
+"""End-to-end tests for native NVIDIA SASS auditing (`tilecert-lean audit-sass`)."""
+
+import json
+import subprocess
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BIN = REPO_ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
+
+
+def run_sass(sass_text: str, *extra_args: str, tmp_path: Path):
+    p = tmp_path / "test.sass"
+    p.write_text(sass_text)
+    return subprocess.run(
+        [str(BIN), "audit-sass", str(p), *extra_args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_sass_sm120_smem_and_global_coalesced(tmp_path: Path):
+    """SM120 shared memory staging + descriptor-addressed LDG/STG coalescing."""
+    sass = """
+Fatbin elf code:
+================
+arch = sm_120
+	.target	sm_120
+		Function : vector_smem_sm120
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  S2UR UR4, SR_CTAID.X ;
+        /*0020*/  LDC R9, c[0x0][0x360] ;
+        /*0030*/  IMAD R5, R9, UR4, R0 ;
+        /*0040*/  LDC.64 R2, c[0x0][0x380] ;
+        /*0050*/  LDCU.64 UR6, c[0x0][0x358] ;
+        /*0060*/  IMAD.WIDE R2, R5, 0x4, R2 ;
+        /*0070*/  LDG.E R3, desc[UR6][R2.64] ;
+        /*0080*/  S2UR UR5, SR_CgaCtaId ;
+        /*0090*/  UMOV UR4, 0x400 ;
+        /*00a0*/  ULEA UR4, UR5, UR4, 0x18 ;
+        /*00b0*/  LEA R7, R0, UR4, 0x2 ;
+        /*00c0*/  STS [R7], R3 ;
+        /*00d0*/  LDS R8, [R7] ;
+        /*00e0*/  STG.E desc[UR6][R2.64], R8 ;
+        /*00f0*/  EXIT ;
+"""
+    r = run_sass(sass, "--check-global", "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    assert len(data["kernels"]) == 1
+    k = data["kernels"][0]
+    assert k["arch"] == "sm_120"
+    assert k["conflict_sites"] == 0
+    assert k["unresolved_sites"] == 0
+    assert k["error_sites"] == 0
+    assert len(k["sites"]) == 2
+    assert all(s["bank_conflict_free"] for s in k["sites"])
+    assert len(k["global_sites"]) == 2
+    assert all(g["coalesced"] and g["distinct_sectors"] == 4 for g in k["global_sites"])
+
+
+def test_sass_sm89_scaled_reg_addressing(tmp_path: Path):
+    """SM89 `[R11.X4]` register-scaled shared memory addressing."""
+    sass = """
+arch = sm_89
+		Function : vector_smem_sm89
+        /*0000*/  S2R R11, SR_TID.X ;
+        /*0010*/  STS [R11.X4], R6 ;
+        /*0020*/  IMAD.SHL.U32 R4, R11, 0x4, RZ ;
+        /*0030*/  LDS R5, [R4] ;
+        /*0040*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["conflict_sites"] == 0
+    assert k["error_sites"] == 0
+    assert len(k["sites"]) == 2
+    assert all(s["bank_conflict_free"] and not s["misaligned"] for s in k["sites"])
+
+
+def test_sass_stsm_and_lds128_conflict_plus_swizzle_fix(tmp_path: Path):
+    """SM120a STSM.16.M88.4 and LDS.128 at 32B stride cause 2-way conflict; Swizzle<3,4,3> fixes it."""
+    sass = """
+arch = sm_120a
+		Function : stsm_epilogue_stride32
+        /*0000*/  S2R R17, SR_TID.X ;
+        /*0010*/  S2UR UR5, SR_CgaCtaId ;
+        /*0020*/  UMOV UR4, 0x400 ;
+        /*0030*/  ULEA UR4, UR5, UR4, 0x18 ;
+        /*0040*/  LEA R0, R17, UR4, 0x5 ;
+        /*0050*/  STSM.16.M88.4 [R0], R4 ;
+        /*0060*/  LDS.128 R12, [R0] ;
+        /*0070*/  EXIT ;
+"""
+    r = run_sass(sass, "--suggest-fix", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "maxWay=2 excess=4" in r.stdout
+    assert "FIX: Swizzle<3,4,3>" in r.stdout
+
+
+def test_sass_lop3_xor_swizzle_eliminates_conflict(tmp_path: Path):
+    """LOP3.LUT (0x3c = a ^ b) XOR swizzle eliminates 32-way bank conflict in SASS."""
+    sass = """
+arch = sm_90a
+		Function : swizzled_col_load
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+        /*0020*/  IMAD.SHL.U32 R2, R0, 0x4, RZ ;
+        /*0030*/  LOP3.LUT R2, R2, 0x7c, RZ, 0xc0, !PT ;
+        /*0040*/  LOP3.LUT R3, R1, R2, RZ, 0x3c, !PT ;
+        /*0050*/  LDS R4, [R3] ;
+        /*0060*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["conflict_sites"] == 0
+    assert len(k["sites"]) == 1
+    assert k["sites"][0]["bank_conflict_free"]
+
+
+def test_sass_detects_ptxas_lds64_split_and_hot_spills(tmp_path: Path):
+    """Detects consecutive +4B LDS.32 splits (FBGEMM#6979) and PATTERN-09 hot-loop LDL/STL spills."""
+    sass = """
+arch = sm_90a
+		Function : fbgemm_split_lds32_and_spill
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x8, RZ ;
+        /*0020*/  LDS R4, [R1] ;
+        /*0030*/  LDS R5, [R1+0x4] ;
+        /*0040*/  STL [R2], R4 ;
+        /*0050*/  LDL R6, [R2] ;
+        /*0060*/  BRA 0x20 ;
+        /*0070*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["stats"]["lds_32"] == 2
+    assert k["stats"]["ldl_spills"] == 1
+    assert k["stats"]["stl_spills"] == 1
+    assert k["stats"]["hot_spills"] == 2
+    assert any("LDS.64" in w for w in k["warnings"])
+    assert any("PATTERN-09" in w for w in k["warnings"])
+
+
+def test_sass_emit_cert_typechecks(tmp_path: Path):
+    """Emitted SASS Lean 4 certificate typechecks independently via `lake env lean`."""
+    sass = """
+arch = sm_120
+		Function : clean_lds128_cert
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R1, R0, RZ, 0x4 ;
+        /*0020*/  LDS.128 R4, [R1] ;
+        /*0030*/  EXIT ;
+"""
+    cert_path = tmp_path / "SassCert.lean"
+    r = run_sass(sass, "--emit-cert", str(cert_path), tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert cert_path.exists()
+    cert_txt = cert_path.read_text()
+    assert "MaskedBankConflictFree .load .b128" in cert_txt
+    code_lines = [ln for ln in cert_txt.splitlines() if "Zero `sorry`" not in ln]
+    code_body = "\n".join(code_lines)
+    assert "sorry" not in code_body and "native_decide" not in code_body
+    tc = subprocess.run(
+        ["lake", "env", "lean", str(cert_path)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tc.returncode == 0, tc.stdout + tc.stderr

@@ -25,5 +25,6 @@ import TileCert.Bridge.CppExporter
 import TileCert.Isa.Common
 import TileCert.Isa.AmdIsa
 import TileCert.Isa.PtxIsa
+import TileCert.Isa.SassIsa
 import TileCert.Isa.Ttgir
 import TileCert.Isa.Soundness
