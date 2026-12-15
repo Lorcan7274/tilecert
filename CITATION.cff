@@ -9,7 +9,7 @@ authors:
 repository-code: "https://github.com/djsaunde/tilecert"
 url: "https://github.com/djsaunde/tilecert"
 license: MIT
-version: "0.2.1"
+version: "0.3.0"
 date-released: "2026-12-12"
 keywords:
   - lean4

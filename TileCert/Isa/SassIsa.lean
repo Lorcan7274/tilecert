@@ -702,7 +702,8 @@ private def classifySassGlobalOp (opcode baseOp : String) : Option (Bool × Nat)
   if baseOp == "LDG" || baseOp == "STG" then
     let isSt := baseOp == "STG"
     let bpl :=
-      if fastHasSub opcode ".128" then 16
+      if fastHasSub opcode ".256" then 32
+      else if fastHasSub opcode ".128" then 16
       else if fastHasSub opcode ".64" then 8
       else if fastHasSub opcode ".U16" || fastHasSub opcode ".S16" || fastHasSub opcode ".16" then 2
       else if fastHasSub opcode ".U8" || fastHasSub opcode ".S8" || fastHasSub opcode ".8" then 1

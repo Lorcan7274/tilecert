@@ -10,10 +10,10 @@ Read the write-up: **[Hunting GPU Memory Layout Bugs with Lean 4](https://djsaun
 
 ### Prebuilt CLI (Linux x86_64)
 
-Download `tilecert-lean` from the [v0.2.1 release](https://github.com/djsaunde/tilecert/releases/tag/v0.2.1) (no Lean install required):
+Download `tilecert-lean` from the [v0.3.0 release](https://github.com/djsaunde/tilecert/releases/tag/v0.3.0) (no Lean install required):
 
 ```bash
-curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.2.1/tilecert-lean-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.3.0/tilecert-lean-linux-x86_64.tar.gz
 tar -xzf tilecert-lean-linux-x86_64.tar.gz
 
 ./tilecert-lean audit-ptx kernel.ptx --arch sm_90a --suggest-fix --emit-cert Cert.lean
@@ -145,7 +145,7 @@ If you use TileCert or its silicon hardware models in research, please cite:
   author  = {Saunders, Dan},
   title   = {{TileCert}: Static Analyzer and Lean 4 Verifier for GPU Memory Layouts},
   year    = {2026},
-  version = {0.2.1},
+  version = {0.3.0},
   url     = {https://github.com/djsaunde/tilecert}
 }
 ```

@@ -126,6 +126,21 @@ jobs:
           assert len(data.get("kernels", [])) == 1 and data["kernels"][0]["ok"] is True, data
           print("Smoke-test audit-amdgpu JSON OK:", data["kernels"][0]["name"])
           '
+            cat <<'SASS' > "$SMOKE_DIR/smoke.sass"
+          code for sm_90a
+          Function : smoke_sass
+            /*0000*/ S2R R0, SR_TID.X ;
+            /*0010*/ LEA R1, R0, RZ, 0x2 ;
+            /*0020*/ LDS R4, [R1] ;
+            /*0030*/ EXIT ;
+          SASS
+            ./tilecert-lean audit-sass "$SMOKE_DIR/smoke.sass" --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("isa") == "sass", data
+          assert len(data.get("kernels", [])) == 1 and data["kernels"][0]["conflict_sites"] == 0, data
+          print("Smoke-test audit-sass JSON OK:", data["kernels"][0]["name"])
+          '
           )
 
       - name: Upload release bundle as workflow artifact

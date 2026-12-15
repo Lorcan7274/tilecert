@@ -1173,3 +1173,29 @@ kernel_beta:
     assert ks[0]["conflict_sites"] == 0
     assert ks[1]["conflict_sites"] == 1
     assert ks[1]["sites"][0]["max_way"] == 32
+
+
+def test_sass_blackwell_global_256bit_coalescing(tmp_path: Path):
+    """Blackwell 256-bit global ops (`STG.E.NA.EFL2.256`, `LDG.E.256`) use 32 bytes/lane."""
+    sass = """
+	code for sm_100a
+		Function : blackwell_256b_global
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R2, R0, 0x20, RZ ;
+        /*0020*/  STG.E.NA.EFL2.256 desc[UR6][R2.64], R4 ;
+        /*0030*/  IADD3 R3, R2, 0x10, RZ ;
+        /*0040*/  LDG.E.256 R8, desc[UR6][R3.64] ;
+        /*0050*/  EXIT ;
+"""
+    r = run_sass(sass, "--check-global", "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    gs = json.loads(r.stdout)["kernels"][0]["global_sites"]
+    assert len(gs) == 2
+    assert gs[0]["bytes_per_lane"] == 32
+    assert gs[0]["distinct_sectors"] == 32
+    assert gs[0]["optimal_sectors"] == 32
+    assert gs[0]["coalesced"] is True
+    assert gs[1]["bytes_per_lane"] == 32
+    assert gs[1]["distinct_sectors"] == 33
+    assert gs[1]["optimal_sectors"] == 32
+    assert gs[1]["coalesced"] is False
