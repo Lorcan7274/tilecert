@@ -1650,7 +1650,7 @@ private def buildSassBlocks (instrs : Array SassInstr) :
 private def resolveConcreteAddr? (mask : Nat) (aval : SassVal) : Option (Array UInt32 × Bool) :=
   match aval with
   | .unif v _ => some (Array.replicate 32 v, true)
-  | .vec a _  => if a.size == 32 then some (a, false) else none
+  | .vec a _  => if a.size == 32 then some (a, SassVal.uniformOnMask mask a) else none
   | .affine _ base coeff _ =>
       if base.size == 32 && coeff.size == 32 && SassVal.uniformOnMask mask coeff then
         some (base, SassVal.uniformOnMask mask base)
@@ -1683,7 +1683,12 @@ private def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
   let aval := evalMemAddr st addrTok
   let some (addrsU32, isUnifAddr) := resolveConcreteAddr? mask aval | return none
   let addrsNat := addrsU32.map UInt32.toNat
-  let (bcf, mw, ex) := fastMaskedBankStatsArr kind width mask addrsNat
+  let (bcf0, mw0, ex0) := fastMaskedBankStatsArr kind width mask addrsNat
+  let hasUnknownGuard := ins.guard.isSome && (st.evalGuardMask ins.guard).isNone
+  let electedUnif := isUnifAddr && (st.seenCondBranch || ins.guard.isSome)
+  let (bcf, mw, ex) :=
+    if kind == .atomic && (electedUnif || hasUnknownGuard) then (true, 1, 0)
+    else (bcf0, mw0, ex0)
   let alignBytes := width.bytesPerAccess
   let mut mis := false
   for i in [0:32] do
@@ -1691,7 +1696,7 @@ private def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
       mis := true
   let wr :=
     if kind == .store then
-      if isUnifAddr && (st.seenCondBranch || ins.guard.isSome) then false
+      if hasUnknownGuard || electedUnif then false
       else !fastCheckMaskedWarpByteWriteRaceFreeArr width mask addrsNat
     else false
   return some {
@@ -1899,7 +1904,12 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
             match resolveConcreteAddr? mask aval with
             | some (addrsU32, isUnifAddr) =>
                 let addrsNat := addrsU32.map UInt32.toNat
-                let (bcf, mw, ex) := fastMaskedBankStatsArr kind width mask addrsNat
+                let (bcf0, mw0, ex0) := fastMaskedBankStatsArr kind width mask addrsNat
+                let hasUnknownGuard := ins.guard.isSome && (st.evalGuardMask ins.guard).isNone
+                let electedUnif := isUnifAddr && (st.seenCondBranch || ins.guard.isSome)
+                let (bcf, mw, ex) :=
+                  if kind == .atomic && (electedUnif || hasUnknownGuard) then (true, 1, 0)
+                  else (bcf0, mw0, ex0)
                 let alignBytes := width.bytesPerAccess
                 let mut mis := false
                 for i in [0:32] do
@@ -1907,7 +1917,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
                     mis := true
                 let wr :=
                   if kind == .store then
-                    if isUnifAddr && (st.seenCondBranch || ins.guard.isSome) then false
+                    if hasUnknownGuard || electedUnif then false
                     else !fastCheckMaskedWarpByteWriteRaceFreeArr width mask addrsNat
                   else false
                 if !bcf then conflictSites := conflictSites + 1

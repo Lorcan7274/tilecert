@@ -829,3 +829,225 @@ def test_sass_nonzero_tidy_and_warpid_feasible_probing(tmp_path: Path):
     assert k["sites"][1]["pc"] == 0xa0 and k["sites"][1]["misaligned"] is False and k["sites"][1]["bank_conflict_free"] is True
     # Site 2 (0xd0): inside `warpid >= 1` consumer block -> 32-way bank conflict caught!
     assert k["sites"][2]["pc"] == 0xd0 and k["sites"][2]["max_way"] == 32
+
+
+def test_sass_no_false_race_or_atomic_contention_on_elected_and_unknown_guard(tmp_path: Path):
+    """Post-branch warp-uniform `.vec` `STS`, unknown-guard `@!P3 LDGSTS`, and elected `ATOMS [UR4]` do not false-fire,
+    while unbranched unguarded overlapping `STS` is still caught as a write race."""
+    sass_clean = """
+	code for sm_100a
+		Function : elected_and_guarded_stores
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  SHF.R.U32.HI R1, RZ, 0x5, R0 ;
+        /*0020*/  UMOV UR4, 0x400 ;
+        /*0030*/  @!P3 LDGSTS.E.LTC128B [UR4], desc[UR8][R2.64] ;
+        /*0040*/  @!P4 BRA 0x80 ;
+        /*0050*/  LEA R5, R1, UR4, 0x2 ;
+        /*0060*/  STS [R5], R4 ;
+        /*0070*/  ATOMS.OR RZ, [UR4], R6 ;
+        /*0080*/  EXIT ;
+"""
+    r = run_sass(sass_clean, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert all(not s["write_race"] and s["bank_conflict_free"] for s in k["sites"])
+
+    sass_real_race = """
+	code for sm_90a
+		Function : unguarded_write_race
+        /*0000*/  UMOV UR4, 0x400 ;
+        /*0010*/  STS [UR4], R4 ;
+        /*0020*/  EXIT ;
+"""
+    r2 = run_sass(sass_real_race, "--json", tmp_path=tmp_path)
+    assert r2.returncode == 1, r2.stderr
+    k2 = json.loads(r2.stdout)["kernels"][0]
+    assert k2["error_sites"] == 1
+    assert k2["sites"][0]["write_race"] is True
+
+
+def test_sass_vs_ptx_differential_agreement(tmp_path: Path):
+    """Differential cross-check: `audit-ptx` and `audit-sass` agree exactly across 5 layout classes."""
+    cases = [
+        (
+            "contig_b32",
+            """
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_contig(.param .u64 out) {
+  .shared .align 16 .b8 smem[4096];
+  .reg .u32 %r<5>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  shl.b32 %r1, %r0, 2;
+  mov.u32 %r2, smem;
+  add.s32 %r3, %r2, %r1;
+  ld.shared.u32 %r4, [%r3];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r4;
+  ret;
+}
+""",
+            """
+code for sm_90a
+Function : k_contig
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ LEA R1, R0, RZ, 0x2 ;
+  /*0020*/ LDS R4, [R1] ;
+  /*0030*/ EXIT ;
+""",
+            (True, 1, 0),
+        ),
+        (
+            "conflict_32way_b32",
+            """
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_conf32(.param .u64 out) {
+  .shared .align 16 .b8 smem[8192];
+  .reg .u32 %r<5>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  shl.b32 %r1, %r0, 7;
+  mov.u32 %r2, smem;
+  add.s32 %r3, %r2, %r1;
+  ld.shared.u32 %r4, [%r3];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r4;
+  ret;
+}
+""",
+            """
+code for sm_90a
+Function : k_conf32
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+  /*0020*/ LDS R4, [R1] ;
+  /*0030*/ EXIT ;
+""",
+            (False, 32, 31),
+        ),
+        (
+            "swizzled_b32",
+            """
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_swiz(.param .u64 out) {
+  .shared .align 16 .b8 smem[8192];
+  .reg .u32 %r<8>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  shl.b32 %r1, %r0, 7;
+  shl.b32 %r2, %r0, 2;
+  and.b32 %r3, %r2, 124;
+  xor.b32 %r4, %r1, %r3;
+  mov.u32 %r5, smem;
+  add.s32 %r6, %r5, %r4;
+  ld.shared.u32 %r7, [%r6];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r7;
+  ret;
+}
+""",
+            """
+code for sm_90a
+Function : k_swiz
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+  /*0020*/ IMAD.SHL.U32 R2, R0, 0x4, RZ ;
+  /*0030*/ LOP3.LUT R2, R2, 0x7c, RZ, 0xc0, !PT ;
+  /*0040*/ LOP3.LUT R3, R1, R2, RZ, 0x3c, !PT ;
+  /*0050*/ LDS R4, [R3] ;
+  /*0060*/ EXIT ;
+""",
+            (True, 1, 0),
+        ),
+        (
+            "conflict_2way_b128",
+            """
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_b128(.param .u64 out) {
+  .shared .align 16 .b8 smem[4096];
+  .reg .u32 %r<8>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  shl.b32 %r1, %r0, 5;
+  mov.u32 %r2, smem;
+  add.s32 %r3, %r2, %r1;
+  ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r3];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r4;
+  ret;
+}
+""",
+            """
+code for sm_90a
+Function : k_b128
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ LEA R1, R0, RZ, 0x5 ;
+  /*0020*/ LDS.128 R4, [R1] ;
+  /*0030*/ EXIT ;
+""",
+            (False, 2, 4),
+        ),
+    ]
+
+    for tag, ptx_txt, sass_txt, expected in cases:
+        ptx_p = tmp_path / f"{tag}.ptx"
+        sass_p = tmp_path / f"{tag}.sass"
+        ptx_p.write_text(ptx_txt)
+        sass_p.write_text(sass_txt)
+        rp = subprocess.run([str(BIN), "audit-ptx", str(ptx_p), "--arch", "sm_90a", "--json"], capture_output=True, text=True)
+        rs = subprocess.run([str(BIN), "audit-sass", str(sass_p), "--json"], capture_output=True, text=True)
+        assert rp.returncode == 0, rp.stderr
+        assert rs.returncode == 0, rs.stderr
+        sp = json.loads(rp.stdout)["kernels"][0]["smem_site_reports"][0]
+        ss = json.loads(rs.stdout)["kernels"][0]["sites"][0]
+        got_p = (sp["max_way"] == 1 and sp["excess_wavefronts"] == 0, sp["max_way"], sp["excess_wavefronts"])
+        got_s = (ss["bank_conflict_free"], ss["max_way"], ss["excess_wavefronts"])
+        assert got_p == expected, f"{tag} PTX mismatch: {got_p} != {expected}"
+        assert got_s == expected, f"{tag} SASS mismatch: {got_s} != {expected}"
+        assert got_p == got_s
+
+    # 5. Parametric runtime stride: both PTX (`ld.param`) and SASS (`c[0x0][0x168]`) agree on CONDITIONAL_BCF + worst_way=32
+    ptx_param = tmp_path / "param.ptx"
+    ptx_param.write_text("""
+.version 8.4
+.target sm_90a
+.address_size 64
+.visible .entry k_param(.param .u32 stride, .param .u64 out) {
+  .shared .align 16 .b8 smem[16384];
+  .reg .u32 %r<7>; .reg .u64 %rd<2>;
+  mov.u32 %r0, %tid.x;
+  ld.param.u32 %r1, [stride];
+  mul.lo.u32 %r2, %r0, %r1;
+  shl.b32 %r3, %r2, 2;
+  mov.u32 %r4, smem;
+  add.s32 %r5, %r4, %r3;
+  ld.shared.u32 %r6, [%r5];
+  ld.param.u64 %rd0, [out];
+  st.global.u32 [%rd0], %r6;
+  ret;
+}
+""")
+    sass_param = tmp_path / "param.sass"
+    sass_param.write_text("""
+code for sm_90a
+Function : k_param
+  /*0000*/ S2R R0, SR_TID.X ;
+  /*0010*/ LDC R1, c[0x0][0x168] ;
+  /*0020*/ IMAD R2, R0, R1, RZ ;
+  /*0030*/ LEA R2, R2, RZ, 0x2 ;
+  /*0040*/ LDS R5, [R2] ;
+  /*0050*/ EXIT ;
+""")
+    rp = subprocess.run([str(BIN), "audit-ptx", str(ptx_param), "--arch", "sm_90a", "--json"], capture_output=True, text=True)
+    rs = subprocess.run([str(BIN), "audit-sass", str(sass_param), "--json"], capture_output=True, text=True)
+    assert rp.returncode == 0 and rs.returncode == 0
+    pp = json.loads(rp.stdout)["kernels"][0]["parametric_sites"][0]
+    ps = json.loads(rs.stdout)["kernels"][0]["parametric_sites"][0]
+    assert pp["verdict"] == ps["verdict"] == "CONDITIONAL_BCF"
+    assert pp["worst_way"] == ps["worst_way"] == 32
