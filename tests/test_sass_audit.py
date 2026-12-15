@@ -600,3 +600,82 @@ def test_sass_lop3_pred_dst_and_isetp_combiner(tmp_path: Path):
     assert k["conflict_sites"] == 0
     assert k["sites"][0]["active_lanes"] == 16
     assert k["sites"][0]["bank_conflict_free"] is True
+
+
+def test_sass_brx_switch_jump_table_and_sibling_scoping(tmp_path: Path):
+    """Sibling `BRX` switches resolve orphaned post-`EXIT` case blocks without cross-switch poisoning."""
+    sass = """
+	code for sm_100a
+		Function : brx_sibling_switches
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R15, R0, RZ, 0x2 ;
+        /*0020*/  @P5 BRA 0x80 ;
+        /*0030*/  LDC R6, c[0x2][R0+0x18] ;
+        /*0040*/  BRX R6 -0x50 ;
+        /*0050*/  LDS R10, [R15] ;
+        /*0060*/  EXIT ;
+        /*0070*/  LDS R11, [R15+0x80] ;
+        /*0078*/  EXIT ;
+        /*0080*/  LEA R6, R0, RZ, 0x2 ;
+        /*0090*/  LDC R8, c[0x2][R0+0x28] ;
+        /*00a0*/  BRX R8 -0xb0 ;
+        /*00b0*/  LDS R12, [R6] ;
+        /*00c0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert len(k["sites"]) == 3
+    assert all(s["resolved"] and s["bank_conflict_free"] for s in k["sites"])
+
+
+def test_sass_plop3_and_viaddmnmx_popc_flo_redux(tmp_path: Path):
+    """`PLOP3.LUT`, `VIADDMNMX.U32`, `POPC`, `FLO.U32`, and `REDUX.MAX.U32` evaluate concretely."""
+    sass = """
+	code for sm_100a
+		Function : plop3_and_int_ops
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  S2UR UR0, SR_WARPID ;
+        /*0020*/  UISETP.EQ.AND UP3, UPT, UR0, URZ, UPT ;
+        /*0030*/  PLOP3.LUT P0, PT, PT, PT, UP3, 0x80, 0x8 ;
+        /*0040*/  VIADDMNMX.U32 R2, R0, 0x0, 0x1f, !PT ;
+        /*0050*/  POPC R3, R2 ;
+        /*0060*/  FLO.U32 R4, 0x10 ;
+        /*0070*/  REDUX.MAX.U32 UR4, R2 ;
+        /*0080*/  IADD3 R5, R2, R4, UR4 ;
+        /*0090*/  LEA R6, R5, RZ, 0x2 ;
+        /*00a0*/  @P0 LDS R8, [R6] ;
+        /*00b0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["sites"][0]["active_lanes"] == 32
+    assert k["sites"][0]["bank_conflict_free"] is True
+
+
+def test_sass_stl_ldl_stack_slot_forwarding(tmp_path: Path):
+    """Spilled SMEM address register forwarded across `STL [R1+off]` / `LDL [R1+off]`."""
+    sass = """
+	code for sm_90a
+		Function : stl_ldl_address_spill
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  LEA R4, R0, RZ, 0x2 ;
+        /*0020*/  STL [R1+0x10], R4 ;
+        /*0030*/  MOV R4, R99 ;
+        /*0040*/  LDL R7, [R1+0x10] ;
+        /*0050*/  LDS R8, [R7] ;
+        /*0060*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["stats"]["stl_spills"] == 1
+    assert k["stats"]["ldl_spills"] == 1
+    assert k["sites"][0]["resolved"] and k["sites"][0]["bank_conflict_free"]

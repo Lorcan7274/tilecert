@@ -510,6 +510,7 @@ private structure SassState where
   urRegs         : Std.HashMap Nat SassVal := {}
   pMasks         : Std.HashMap Nat Nat     := {}  -- P0..P6 32-lane active masks
   upVals         : Std.HashMap Nat Bool    := {}  -- UP0..UP6 uniform predicates
+  localMem       : Std.HashMap Nat SassVal := {}  -- stack slots `[R1+off]` from `STL`/`LDL`
   seenCondBranch : Bool                    := false
 
 namespace SassState
@@ -789,6 +790,50 @@ private def evalSassShflLane (opcode : String) (l : Nat) (b c : UInt32) : Bool �
     let j := (l &&& segMask) ||| (bval &&& (31 ^^^ segMask))
     if j ≤ clampLane then (true, j) else (false, l)
 
+/-- Exact 32-bit population count (for NVIDIA SASS `POPC`). -/
+private def popcU32 (x : UInt32) : UInt32 := Id.run do
+  let mut c : UInt32 := 0
+  let n := x.toNat
+  for i in [0:32] do
+    if n.testBit i then c := c + 1
+  return c
+
+/-- Exact NVIDIA SASS `FLO[.U32][.SH]` / `UFLO` find-leading-one bit position. -/
+private def evalFloU32 (x : UInt32) (isUnsigned isShift : Bool) : UInt32 := Id.run do
+  let n := x.toNat
+  let target : Bool := if isUnsigned then true else !(n.testBit 31)
+  let top := if isUnsigned then 31 else 30
+  let mut i : Nat := top + 1
+  while i > 0 do
+    i := i - 1
+    if n.testBit i == target then
+      return UInt32.ofNat (if isShift then 31 - i else i)
+  return 0xffffffff
+
+/-- Sound 3-input predicate `PLOP3.LUT`/`UPLOP3.LUT` evaluator over optional 32-lane masks:
+    returns `some r` iff every concrete instantiation of any `none` input produces the same mask `r`. -/
+private def evalPlop3Opt (ma? mb? mc? : Option Nat) (lut : UInt8) : Option Nat :=
+  let cands (o : Option Nat) : List UInt32 :=
+    match o with
+    | some m => [UInt32.ofNat m]
+    | none   => [0, 0xffffffff]
+  let vals := (cands ma?).flatMap fun a =>
+    (cands mb?).flatMap fun b =>
+      (cands mc?).map fun c => (evalLop3U32 a b c lut).toNat
+  match vals with
+  | [] => none
+  | v0 :: vs => if vs.all (· == v0) then some v0 else none
+
+/-- Parse a constant local-memory stack offset `[R1+off]` / `[R1]` / `[off]` for `STL`/`LDL` forwarding. -/
+private def evalLocalSlot? (st : SassState) (raw : String) : Option Nat :=
+  let stWithSp :=
+    match st.rRegs.get? 1 with
+    | some .unknown | none => { st with rRegs := st.rRegs.insert 1 (.unif 0 false) }
+    | some _ => st
+  match evalMemAddr stWithSp raw with
+  | .unif off false => some off.toNat
+  | _ => none
+
 /-- Exact NVIDIA SASS `BFE` / `BFE.U32` bitfield extract (`pos = desc[7:0], len = desc[15:8]`). -/
 private def evalBfeU32 (x desc : UInt32) (isUnsigned : Bool) : UInt32 :=
   let pos := (desc &&& 0xff).toNat
@@ -825,11 +870,15 @@ private def skipPredPrefix (ops : Array String) (start : Nat) : Nat := Id.run do
 /-- Return whether `baseOp` is a non-register-writing instruction (stores, branches, barriers). -/
 private def isNonRegWriteOp (base : String) : Bool :=
   base == "STS" || base == "STSM" || base == "STG" || base == "STL" ||
-  base == "BRA" || base == "BAR" || base == "EXIT" || base == "RET" ||
+  base == "STTM" || base == "STAS" || base == "REDG" ||
+  base == "BRA" || base == "BRX" || base == "BRXU" ||
+  base == "BAR" || base == "EXIT" || base == "RET" || base == "PREEXIT" ||
   base == "NOP" || base == "CALL" || base == "LDGSTS" || base == "MEMBAR" ||
   base == "FENCE" || base == "BSYNC" || base == "BSSY" || base == "WARPSYNC" ||
   base == "DEPBAR" || base == "LDGDEPBAR" || base == "UTMALDG" || base == "UTMASTG" ||
-  base == "UTMACCTL" || base == "UBLKCP"
+  base == "UTMACCTL" || base == "UBLKCP" || base == "ENDCOLLECTIVE" ||
+  base == "ACQBULK" || base == "BPT" || base == "NANOSLEEP" || base == "YIELD" ||
+  base == "BREAK" || base == "CCTL" || base == "ARRIVES" || base == "USETMAXREG"
 
 /-- Step abstract SASS state over one instruction (pure register/predicate update). -/
 private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.run do
@@ -842,6 +891,16 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
     | some m => pure m
     | none =>
         -- Unknown predicate: soundly invalidate any destination register/predicate so stale values never leak.
+        if base == "STL" then
+          return { st with localMem := {} }
+        if base == "PLOP3" || base == "UPLOP3" then
+          let mut s1 := st
+          for j in [0:min 2 ops.size] do
+            if let some (_, isUnif, idx) := parsePredToken ops[j]! then
+              if idx < 7 then
+                s1 := if isUnif then { s1 with upVals := s1.upVals.erase idx }
+                      else { s1 with pMasks := s1.pMasks.erase idx }
+          return s1
         if base == "LOP3" || base == "ULOP3" then
           let mut s1 := st
           let off := skipPredPrefix ops 0
@@ -1205,6 +1264,141 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
             return setDst st dst (.vec merged (va.isParamBase || vb.isParamBase))
         | _, _ => return setDst st dst .unknown
     return st
+  -- STL / LDL: local-memory stack-slot forwarding for spilled registers (`[R1+off]`)
+  if base == "STL" then
+    if ops.size ≥ 2 then
+      let words : Nat :=
+        if fastHasSub op ".128" then 4 else if fastHasSub op ".64" then 2 else 1
+      match evalLocalSlot? st ops[0]! with
+      | some off =>
+          let mut lm := st.localMem
+          if gMask == fullWarpMask32 then
+            match parseSassReg ops[1]! with
+            | some (SassReg.r rIdx) =>
+                for w in [0:words] do
+                  lm := lm.insert (off + 4 * w) (st.getReg (.r (rIdx + w)))
+            | _ =>
+                if words == 1 then lm := lm.insert off (st.evalOperand ops[1]!)
+                else for w in [0:words] do lm := lm.erase (off + 4 * w)
+          else
+            for w in [0:words] do lm := lm.erase (off + 4 * w)
+          return { st with localMem := lm }
+      | none =>
+          return { st with localMem := {} }
+    return st
+  if base == "LDL" then
+    if ops.size ≥ 2 then
+      if let some dst := parseSassReg ops[0]! then
+        let words : Nat :=
+          if fastHasSub op ".128" then 4 else if fastHasSub op ".64" then 2 else 1
+        match evalLocalSlot? st ops[1]! with
+        | some off =>
+            match dst with
+            | .r rIdx =>
+                let mut s1 := st
+                for w in [0:words] do
+                  s1 := setDst s1 (.r (rIdx + w)) (st.localMem.getD (off + 4 * w) .unknown)
+                return s1
+            | _ => return invalidateDst st dst (words ≥ 2)
+        | none =>
+            match dst with
+            | .r rIdx =>
+                let mut s1 := st
+                for w in [0:words] do s1 := s1.setReg (.r (rIdx + w)) .unknown
+                return s1
+            | _ => return invalidateDst st dst (words ≥ 2)
+    return st
+  -- VIADDMNMX: `VIADDMNMX[.U32] Rd, Ra, Rb, Rc, [!PT|PT]` => min/max(Ra + Rb, Rc)
+  if base == "VIADDMNMX" then
+    if ops.size ≥ 5 then
+      if let some dst := parseSassReg ops[0]! then
+        let off := skipPredPrefix ops 1
+        if ops.size ≥ 5 + off then
+          let a := st.evalOperand ops[1 + off]!
+          let b := st.evalOperand ops[2 + off]!
+          let c := st.evalOperand ops[3 + off]!
+          let isU := fastHasSub op ".U32"
+          match parsePredToken ops[4 + off]! with
+          | some (neg, _, 7) =>
+              let res := SassVal.mapTernary (fun x y z =>
+                let s := x + y
+                let lt := if isU then s < z else s.toInt32 < z.toInt32
+                if neg then (if lt then s else z) else (if lt then z else s)) a b c
+              return setDst st dst res
+          | _ => return setDst st dst .unknown
+    return st
+  -- POPC: 32-bit population count `POPC Rd, Ra`
+  if base == "POPC" then
+    if ops.size ≥ 2 then
+      if let some dst := parseSassReg ops[0]! then
+        return setDst st dst ((st.evalOperand ops[1]!).mapUnary popcU32)
+    return st
+  -- FLO / UFLO: find leading one `FLO[.U32][.SH] Rd, Ra`
+  if base == "FLO" || base == "UFLO" then
+    if ops.size ≥ 2 then
+      if let some dst := parseSassReg ops[0]! then
+        let isU := fastHasSub op ".U32"
+        let isSh := fastHasSub op ".SH"
+        return setDst st dst ((st.evalOperand ops[1]!).mapUnary (fun x => evalFloU32 x isU isSh))
+    return st
+  -- REDUX / CREDUX: warp-wide reduction from vector `Ra` into uniform `URd`
+  if base == "REDUX" || base == "CREDUX" then
+    if ops.size ≥ 2 then
+      if let some dst := parseSassReg ops[0]! then
+        let srcV := st.evalOperand ops[1]!
+        if srcV.isParamBase then return setDst st dst .unknown
+        match srcV.toVec32 with
+        | some av =>
+            let isSigned := fastHasSub op ".S32"
+            let res? : Option UInt32 :=
+              if fastHasSub op ".AND" then some (av.foldl (· &&& ·) 0xffffffff)
+              else if fastHasSub op ".OR" then some (av.foldl (· ||| ·) 0)
+              else if fastHasSub op ".XOR" then some (av.foldl (· ^^^ ·) 0)
+              else if fastHasSub op ".SUM" || fastHasSub op ".ADD" then some (av.foldl (· + ·) 0)
+              else if fastHasSub op ".MIN" then
+                some (av.foldl (fun acc x =>
+                  if (if isSigned then x.toInt32 < acc.toInt32 else x < acc) then x else acc) av[0]!)
+              else if fastHasSub op ".MAX" then
+                some (av.foldl (fun acc x =>
+                  if (if isSigned then x.toInt32 > acc.toInt32 else x > acc) then x else acc) av[0]!)
+              else none
+            match res? with
+            | some r => return setDst st dst (.unif r false)
+            | none   => return setDst st dst .unknown
+        | none => return setDst st dst .unknown
+    return st
+  -- PLOP3 / UPLOP3: `PLOP3.LUT Pdst0, Pdst1, Pa, Pb, Pc, immLut0, immLut1`
+  if base == "PLOP3" || base == "UPLOP3" then
+    if ops.size ≥ 6 then
+      let ma? := st.evalGuardMask (parsePredToken ops[2]!)
+      let mb? := st.evalGuardMask (parsePredToken ops[3]!)
+      let mc? := st.evalGuardMask (parsePredToken ops[4]!)
+      let mut s1 := st
+      let writePred (s : SassState) (pTok lutTok : String) : SassState :=
+        match parsePredToken pTok with
+        | some (neg, isUnif, idx) =>
+            if idx < 7 then
+              match parseSassInt lutTok with
+              | some lutInt =>
+                  let lut := UInt8.ofNat (lutInt.toNat % 256)
+                  match evalPlop3Opt ma? mb? mc? lut with
+                  | some m0 =>
+                      let m := if neg then fullWarpMask32 ^^^ m0 else m0
+                      if isUnif then { s with upVals := s.upVals.insert idx (m != 0) }
+                      else { s with pMasks := s.pMasks.insert idx m }
+                  | none =>
+                      if isUnif then { s with upVals := s.upVals.erase idx }
+                      else { s with pMasks := s.pMasks.erase idx }
+              | none =>
+                  if isUnif then { s with upVals := s.upVals.erase idx }
+                  else { s with pMasks := s.pMasks.erase idx }
+            else s
+        | none => s
+      s1 := writePred s1 ops[0]! ops[5]!
+      if ops.size ≥ 7 then
+        s1 := writePred s1 ops[1]! ops[6]!
+      return s1
+    return st
   -- ISETP / UISETP: track warp-active predicate masks on lane-dependent comparisons (with `.AND`/`.OR`/`.XOR` combiner)
   if base == "ISETP" || base == "UISETP" then
     if ops.size ≥ 4 then
@@ -1325,8 +1519,12 @@ private def joinSassState (s1 s2 : SassState) : SassState := Id.run do
   for (k, b1) in s1.upVals.toList do
     if let some b2 := s2.upVals.get? k then
       if b1 == b2 then upVals := upVals.insert k b1
+  let mut localMem : Std.HashMap Nat SassVal := {}
+  for (k, v1) in s1.localMem.toList do
+    if let some v2 := s2.localMem.get? k then
+      if v1 == v2 then localMem := localMem.insert k v1
   return {
-    rRegs, urRegs, pMasks, upVals,
+    rRegs, urRegs, pMasks, upVals, localMem,
     seenCondBranch := s1.seenCondBranch || s2.seenCondBranch
   }
 
@@ -1336,13 +1534,18 @@ private def mergeIntoOpt (cur : Option SassState) (inc : SassState) : Option Sas
   | none    => some inc
   | some s0 => some (joinSassState s0 inc)
 
-/-- Extract `(targetPc?, hasFallthrough, condPred?)` for a block terminator (`BRA`/`EXIT`/`RET`). -/
+/-- Extract `(targetPc?, hasFallthrough, condPred?, isIndirect)` for a block terminator
+    (`BRA`/`BRX`/`BRXU`/`EXIT`/`RET`). -/
 private def analyzeTerminator (ins : SassInstr) :
-    Option (Option Nat × Bool × Option (Bool × Bool × Nat)) :=
+    Option (Option Nat × Bool × Option (Bool × Bool × Nat) × Bool) :=
   let b := ins.baseOp
   if b == "EXIT" || b == "RET" then
     let cond? := ins.guard
-    some (none, cond?.isSome, cond?)
+    some (none, cond?.isSome, cond?, false)
+  else if b == "BRX" || b == "BRXU" then
+    -- Indirect switch jump table (`BRX R10 -0x6570` / `BRXU UR4 -0x1f0`).
+    let cond? := ins.guard
+    some (none, cond?.isSome, cond?, true)
   else if b == "BRA" then
     let tgt? : Option Nat :=
       if ins.operands.size ≥ 1 then
@@ -1356,7 +1559,7 @@ private def analyzeTerminator (ins : SassInstr) :
       | some g => some g
       | none   => if ins.operands.size ≥ 2 then parsePredToken ins.operands[0]! else none
     let falls := cond?.isSome || fastHasSub ins.opcode ".DIV"
-    some (tgt?, falls, cond?)
+    some (tgt?, falls, cond?, false)
   else
     none
 
@@ -1383,7 +1586,7 @@ private def buildSassBlocks (instrs : Array SassInstr) :
   isLeader := isLeader.set! 0 true
   for i in [0:instrs.size] do
     let ins := instrs[i]!
-    if let some (tgt?, _, _) := analyzeTerminator ins then
+    if let some (tgt?, _, _, _) := analyzeTerminator ins then
       if let some tpc := tgt? then
         if let some tidx := pcToIdx.get? tpc then
           isLeader := isLeader.set! tidx true
@@ -1434,9 +1637,10 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
   let loops := detectSassLoops instrs
   let (blocks, pcToBlk) := buildSassBlocks instrs
   let numBlks := blocks.size
-  -- Forward DAG dataflow tables: feasible incoming states + structural fallback for warpspecialized blocks.
+  -- Forward DAG dataflow tables: feasible incoming states + structural fallback + BRX switch join.
   let mut feasIn   : Array (Option SassState) := Array.replicate numBlks none
   let mut structIn : Array (Option SassState) := Array.replicate numBlks none
+  let mut brxJoin  : Option SassState := none
   if numBlks > 0 then
     feasIn := feasIn.set! 0 (some {})
     structIn := structIn.set! 0 (some {})
@@ -1452,10 +1656,14 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
 
   for bi in [0:numBlks] do
     let blk := blocks[bi]!
-    let mut st : SassState :=
+    let (st0, enteredViaStatic) : SassState × Bool :=
       match feasIn[bi]! with
-      | some s => s
-      | none   => (structIn[bi]!).getD {}
+      | some s => (s, true)
+      | none   =>
+          match structIn[bi]! with
+          | some s => (s, true)
+          | none   => (brxJoin.getD {}, false)
+    let mut st : SassState := st0
     -- Track previous LDS/STS `(pc, sampleAddrs)` within a basic block to flag `ptxas` split-load patterns.
     let mut prevLds32 : Option (Nat × Array Nat) := none
 
@@ -1663,10 +1871,13 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
         if bi + 1 < numBlks then
           feasIn := feasIn.set! (bi + 1) (mergeIntoOpt feasIn[bi + 1]! st)
           structIn := structIn.set! (bi + 1) (mergeIntoOpt structIn[bi + 1]! st)
-    | some (tgt?, falls, cond?) =>
+    | some (tgt?, falls, cond?, isIndirect) =>
         let gMask? := st.evalGuardMask cond?
         let takenFeasible := match gMask? with | some 0 => false | _ => true
         let fallFeasible := falls && (match gMask? with | some m => m != fullWarpMask32 | none => true)
+        if isIndirect && takenFeasible then
+          let stBrx := { refineUnifPred st cond? true with seenCondBranch := true }
+          brxJoin := if enteredViaStatic then some stBrx else mergeIntoOpt brxJoin stBrx
         if let some tpc := tgt? then
           if let some dstBlk := pcToBlk.get? tpc then
             if dstBlk > bi then
