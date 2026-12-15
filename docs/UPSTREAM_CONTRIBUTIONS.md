@@ -38,6 +38,8 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `vllm-project/vllm` | [#72042](https://github.com/vllm-project/vllm/pull/72042) | Open | Enforce `head_size % 64 == 0` in NVFP4 KV cache kernel |
 | `vllm-project/vllm` | [#72044](https://github.com/vllm-project/vllm/pull/72044) | Open | Fix SMEM WAR race, page-table OOB, div-by-zero, and `split_kv` bound in SM100 CUTLASS MLA |
 | `vllm-project/vllm` | [#72289](https://github.com/vllm-project/vllm/pull/72289) | Open | Pad `tokens_cnts` stride to odd in small-batch MoE align kernel (95.9% fewer conflicts, 1.13x faster on H100) |
+| `vllm-project/vllm` | [#74708](https://github.com/vllm-project/vllm/pull/74708) | Open | Vectorize FP8 output stores (`8x STG.E.U8 -> 1x STG.E.64`) in `rms_norm_static_fp8_quant_kernel` and `fused_add_rms_norm_static_fp8_quant_kernel` (1.12x to 1.34x / 1.15x to 1.20x faster on H100, up to 2.92 TB/s, bit-exact) |
+| `vllm-project/vllm` | [#74710](https://github.com/vllm-project/vllm/pull/74710) | Open | Move `LamportComm::data_bufs` to `__shared__` and poll/broadcast `inv_rms` once per CTA in `minimax_reduce_rms_kernel.cu` (`216 B` stack / `72 B` spills -> `0`, 1.11x to 1.44x faster on H100) |
 | `sgl-project/sglang` | [#55537](https://github.com/sgl-project/sglang/pull/55537) | Open | Fix padding-row scale factor corruption in SM100 MXFP8 group quant |
 | `sgl-project/sglang` | [#55542](https://github.com/sgl-project/sglang/pull/55542) | Open | Fix UE8M0 padding, `-inf` LSE `NaN`, and 32-bit offsets in quant v2 and `merge_attn_states` |
 | `flashinfer-ai/flashinfer` | [#10418](https://github.com/flashinfer-ai/flashinfer/pull/10418) | Open | Fix silent corruption in FA2 prefill for 1-byte KV with odd-64 head dims |
@@ -47,6 +49,7 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `flashinfer-ai/flashinfer` | [#10453](https://github.com/flashinfer-ai/flashinfer/pull/10453) | Open | Replace invalid `cute.make_swizzle(4, 3, 3)` calls in `sm_103a` `cake_mxfp4_situ_moe` |
 | `ggml-org/llama.cpp` | [#34263](https://github.com/ggml-org/llama.cpp/pull/34263) | Open | Pad `ssm_conv_long_token_f32` SMEM row stride to odd (97.7% fewer load conflicts, 1.18x faster on H100) |
 | `deepseek-ai/FlashMLA` | [#263](https://github.com/deepseek-ai/FlashMLA/pull/263) | Open | Fix 2-way SMEM bank conflict in SM100 sparse head64 `o_accum_buf` (1.33x faster on B200, saves 1 KiB SMEM) |
+| `deepseek-ai/FlashMLA` | [#266](https://github.com/deepseek-ai/FlashMLA/pull/266) | Open | Replace 32B-strided SMEM permute loop with diagonal 16B traversal in `permute_wv_proj_kernel` to eliminate `LDS.128`/`STS.128` bank conflicts (1.06x to 1.39x faster on H100, 0 extra regs/SMEM, bit-exact) |
 | `Dao-AILab/flash-attention` | [#3309](https://github.com/Dao-AILab/flash-attention/pull/3309) | Open | Fix Ampere SMEM swizzle parameters for FP32 bank conflicts and FP8 misaligned address faults |
 | `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Open | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
 | `tile-ai/tilelang` | [#5290](https://github.com/tile-ai/tilelang/pull/5290) | Open | Fix out-of-bounds AMD CDNA MFMA swizzle layout for non-power-of-two inner dimensions |
