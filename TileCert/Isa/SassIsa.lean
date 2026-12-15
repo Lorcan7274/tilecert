@@ -401,6 +401,29 @@ def setReg (st : SassState) (reg : SassReg) (v : SassVal) : SassState :=
   | .r idx     => { st with rRegs := st.rRegs.insert idx v }
   | .ur idx    => { st with urRegs := st.urRegs.insert idx v }
 
+/-- Write a register with exact per-lane SASS predication semantics:
+    on active lanes (`mask.testBit i`) store `v[i]`; on inactive lanes keep `old[i]` (or `0` if uninit). -/
+def setRegMasked (st : SassState) (reg : SassReg) (mask : Nat) (v : SassVal) : SassState :=
+  if mask == 0 then st
+  else if mask == fullWarpMask32 then st.setReg reg v
+  else
+    match reg with
+    | .rz | .urz => st
+    | .ur idx =>
+        -- Uniform register write under non-zero mask
+        { st with urRegs := st.urRegs.insert idx v }
+    | .r idx =>
+        match v.toVec32 with
+        | some nv =>
+            let oldv := (st.getReg reg).toVec32.getD (Array.replicate 32 0)
+            let merged := Id.run do
+              let mut out := Array.mkEmpty 32
+              for i in [0:32] do
+                out := out.push (if mask.testBit i then nv[i]! else oldv[i]!)
+              return out
+            { st with rRegs := st.rRegs.insert idx (.vec merged (v.isParamBase || (st.getReg reg).isParamBase)) }
+        | none => { st with rRegs := st.rRegs.insert idx .unknown }
+
 /-- Extract optional `.X4` / `.X8` / `.X16` addressing scale factor from a SASS register token. -/
 private def regScaleFactor (tok : String) : UInt32 :=
   if fastHasSub tok ".X16" then 16
@@ -582,23 +605,23 @@ private def evalIsetpMask (opcode : String) (va vb : SassVal) : Option Nat := do
 
 /-- Step abstract SASS state over one instruction (pure register/predicate update). -/
 private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.run do
-  -- Predicated ALU/register writes (`@P0` / `@!P1`) on non-constant predicates are conditional
-  -- fast/slow-path updates (e.g. division remainder correction): skip clobbering the main value
-  -- when guard is not trivially true.
-  if let some (neg, isUnif, idx) := ins.guard then
-    if idx != 7 then
-      if isUnif then
-        match st.upVals.get? idx with
-        | some b => if !(if neg then !b else b) then return st
-        | none   => return st
-      else
-        match st.pMasks.get? idx with
-        | some m =>
-            let eff := if neg then fullWarpMask32 ^^^ m else m
-            if eff != fullWarpMask32 then return st
-        | none => return st
-    else if neg then
-      return st
+  let gMask : Nat :=
+    match ins.guard with
+    | none => fullWarpMask32
+    | some (neg, isUnif, idx) =>
+        if idx == 7 then
+          if neg then 0 else fullWarpMask32
+        else if isUnif then
+          match st.upVals.get? idx with
+          | some b => if (if neg then !b else b) then fullWarpMask32 else 0
+          | none   => 0  -- unknown uniform predicate: don't speculatively clobber
+        else
+          match st.pMasks.get? idx with
+          | some m => if neg then fullWarpMask32 ^^^ m else m
+          | none   => 0  -- unknown lane predicate (e.g. param-dependent fallback): skip clobbering
+  if gMask == 0 then return st
+  let setDst (s : SassState) (dst : SassReg) (v : SassVal) : SassState :=
+    s.setRegMasked dst gMask v
   let op := ins.opcode
   let base := ins.baseOp
   let ops := ins.operands
@@ -616,32 +639,47 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
             .unif 0 false
           else
             .unknown
-        return st.setReg dst val
+        return setDst st dst val
     return st
   -- MOV / UMOV / R2UR
   if base == "MOV" || base == "UMOV" || base == "R2UR" then
     if ops.size ≥ 2 then
       if let some dst := parseSassReg ops[0]! then
-        return st.setReg dst (st.evalOperand ops[1]!)
+        return setDst st dst (st.evalOperand ops[1]!)
     return st
   -- Constant-bank loads: LDC / LDCU / ULDC
   if base == "LDC" || base == "LDCU" || base == "ULDC" then
     if ops.size ≥ 2 then
       if let some dst := parseSassReg ops[0]! then
-        return st.setReg dst (.unif 0 true)
+        return setDst st dst (.unif 0 true)
+    return st
+  -- VOTEU.ALL / VOTEU.ANY: `VOTEU.ALL UP0, P0`
+  if base == "VOTEU" || base == "VOTE" then
+    if ops.size ≥ 2 then
+      if let some (_, isUnifDst, dstIdx) := parsePredToken ops[0]! then
+        if isUnifDst && dstIdx < 7 then
+          if let some (srcNeg, srcUnif, srcIdx) := parsePredToken ops[1]! then
+            if !srcUnif && srcIdx < 7 then
+              if let some m0 := st.pMasks.get? srcIdx then
+                let m := if srcNeg then fullWarpMask32 ^^^ m0 else m0
+                let res :=
+                  if fastHasSub op ".ALL" then m == fullWarpMask32
+                  else if fastHasSub op ".ANY" then m != 0
+                  else false
+                return { st with upVals := st.upVals.insert dstIdx res }
     return st
   -- IMAD / UIMAD (covers IMAD, IMAD.MOV.U32, IMAD.SHL.U32, IMAD.IADD, IMAD.WIDE)
   if base == "IMAD" || base == "UIMAD" then
     if ops.size ≥ 4 then
       if let some dst := parseSassReg ops[0]! then
         if fastHasSub op ".HI" then
-          return st.setReg dst .unknown
+          return setDst st dst .unknown
         let a := st.evalOperand ops[1]!
         let b := st.evalOperand ops[2]!
         let c := st.evalOperand ops[3]!
         let prod := SassVal.mulZeroAnnihilate a b
         let res := SassVal.mapBinary (· + ·) prod c
-        return st.setReg dst res
+        return setDst st dst res
     return st
   -- IADD / UIADD (2-input)
   if base == "IADD" || base == "UIADD" then
@@ -649,24 +687,28 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
       if let some dst := parseSassReg ops[0]! then
         let a := st.evalOperand ops[1]!
         let b := st.evalOperand ops[2]!
-        return st.setReg dst (SassVal.mapBinary (· + ·) a b)
+        return setDst st dst (SassVal.mapBinary (· + ·) a b)
     return st
-  -- IADD3 / UIADD3 (3-input; skip optional carry-out predicate dst like `IADD3 R4, P0, R1, R2, RZ`)
+  -- IADD3 / UIADD3 (3-input; skip 0, 1, or 2 carry-out predicates e.g. `UIADD3 UR5, UPT, UPT, UR4, 0x400, URZ`)
   if base == "IADD3" || base == "UIADD3" then
     if ops.size ≥ 4 then
       if let some dst := parseSassReg ops[0]! then
-        let off := if (parsePredToken ops[1]!).isSome then 1 else 0
+        let mut off := 0
+        while 1 + off < ops.size && (parsePredToken ops[1 + off]!).isSome do
+          off := off + 1
         if ops.size ≥ 4 + off then
           let a := st.evalOperand ops[1 + off]!
           let b := st.evalOperand ops[2 + off]!
           let c := st.evalOperand ops[3 + off]!
-          return st.setReg dst (SassVal.mapTernary (fun x y z => x + y + z) a b c)
+          return setDst st dst (SassVal.mapTernary (fun x y z => x + y + z) a b c)
     return st
-  -- LEA / ULEA: `LEA Rd, Ra, Rb, immShift` => `(Ra <<< immShift) + Rb` (for non-HI forms)
+  -- LEA / ULEA: `LEA Rd, [P0,] Ra, Rb, immShift` => `(Ra <<< immShift) + Rb` (for non-HI forms)
   if base == "LEA" || base == "ULEA" then
     if ops.size ≥ 4 && !fastHasSub op ".HI" then
       if let some dst := parseSassReg ops[0]! then
-        let off := if (parsePredToken ops[1]!).isSome then 1 else 0
+        let mut off := 0
+        while 1 + off < ops.size && (parsePredToken ops[1 + off]!).isSome do
+          off := off + 1
         if ops.size ≥ 4 + off then
           let a := st.evalOperand ops[1 + off]!
           let b := st.evalOperand ops[2 + off]!
@@ -674,9 +716,9 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
           | some sh =>
               let shU := UInt32.ofNat (sh.toNat % 32)
               let shifted := a.mapUnary (fun x => x <<< shU)
-              return st.setReg dst (SassVal.mapBinary (· + ·) shifted b)
+              return setDst st dst (SassVal.mapBinary (· + ·) shifted b)
           | none =>
-              return st.setReg dst .unknown
+              return setDst st dst .unknown
     return st
   -- LOP3 / ULOP3: `LOP3.LUT Rd, Ra, Rb, Rc, immLut, !PT`
   if base == "LOP3" || base == "ULOP3" then
@@ -688,9 +730,9 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
         match parseSassInt ops[4]! with
         | some lutInt =>
             let lut := UInt8.ofNat (lutInt.toNat % 256)
-            return st.setReg dst (SassVal.mapTernary (fun x y z => evalLop3U32 x y z lut) a b c)
+            return setDst st dst (SassVal.mapTernary (fun x y z => evalLop3U32 x y z lut) a b c)
         | none =>
-            return st.setReg dst .unknown
+            return setDst st dst .unknown
     return st
   -- SHF / USHF: funnel shift `SHF.L.U32 Rd, Ra, sh, Rb` / `SHF.R.U32.HI Rd, Ra, sh, Rb`
   if base == "SHF" || base == "USHF" then
@@ -706,7 +748,7 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
               if s == 0 then b else (b <<< UInt32.ofNat s) ||| (a >>> UInt32.ofNat (32 - s))
             else
               a <<< UInt32.ofNat s) lo shv hi
-          return st.setReg dst res
+          return setDst st dst res
         else if fastHasSub op ".R." then
           let res := SassVal.mapTernary (fun a sh b =>
             let s := sh.toNat % 32
@@ -714,7 +756,24 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
               b >>> UInt32.ofNat s
             else
               if s == 0 then a else (a >>> UInt32.ofNat s) ||| (b <<< UInt32.ofNat (32 - s))) lo shv hi
-          return st.setReg dst res
+          return setDst st dst res
+    return st
+  -- SEL / USEL: `SEL Rd, Ra, Rb, P0`
+  if base == "SEL" || base == "USEL" then
+    if ops.size ≥ 4 then
+      if let some dst := parseSassReg ops[0]! then
+        let va := st.evalOperand ops[1]!
+        let vb := st.evalOperand ops[2]!
+        let pMask := st.guardMask (parsePredToken ops[3]!)
+        match va.toVec32, vb.toVec32 with
+        | some aa, some bb =>
+            let merged := Id.run do
+              let mut out := Array.mkEmpty 32
+              for i in [0:32] do
+                out := out.push (if pMask.testBit i then aa[i]! else bb[i]!)
+              return out
+            return setDst st dst (.vec merged (va.isParamBase || vb.isParamBase))
+        | _, _ => return setDst st dst .unknown
     return st
   -- ISETP / UISETP: track warp-active predicate masks on lane-dependent comparisons
   if base == "ISETP" || base == "UISETP" then
@@ -740,10 +799,11 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
   if base != "STS" && base != "STSM" && base != "STG" && base != "STL" &&
      base != "BRA" && base != "BAR" && base != "EXIT" && base != "RET" &&
      base != "NOP" && base != "CALL" && base != "LDGSTS" && base != "MEMBAR" &&
-     base != "FENCE" && base != "BSYNC" && base != "BSSY" && base != "WARPSYNC" then
+     base != "FENCE" && base != "BSYNC" && base != "BSSY" && base != "WARPSYNC" &&
+     base != "DEPBAR" && base != "LDGDEPBAR" then
     if ops.size ≥ 1 then
       if let some dst := parseSassReg ops[0]! then
-        return st.setReg dst .unknown
+        return setDst st dst .unknown
   return st
 
 /-! ### 5. Function Splitter & Loop Detector -/
@@ -817,6 +877,12 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
   let mut prevLds32 : Option (Nat × Array Nat) := none
 
   for ins in instrs do
+    -- Skip statically dead `@!PT` / `@!UPT` hardware delay/padding ops (e.g. `@!PT LDS RZ, [RZ]`)
+    let deadGuard :=
+      match ins.guard with
+      | some (true, _, 7) => true
+      | _ => false
+    if deadGuard then continue
     let inLoop := pcInLoop loops ins.pc
     let b := ins.baseOp
     let op := ins.opcode
@@ -1029,10 +1095,12 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
 
 def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let siteJsons := k.sites.toList.map fun s =>
+    let isSt := s.kind == .store
     "{" ++
     s!"\"pc\":{s.pc}," ++
     s!"\"opcode\":\"{jsonEscape s.opcode}\"," ++
     s!"\"kind\":\"{reprStr s.kind}\"," ++
+    s!"\"is_store\":{isSt}," ++
     s!"\"width\":\"{reprStr s.accessWidth}\"," ++
     s!"\"active_lanes\":{s.activeLanes}," ++
     s!"\"in_loop\":{s.inLoop}," ++
@@ -1043,6 +1111,14 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"misaligned\":{s.misaligned}," ++
     s!"\"write_race\":{s.writeRace}" ++
     "}"
+  let mut errList : List String := []
+  for s in k.sites do
+    let pcHex := String.ofList (Nat.toDigits 16 s.pc)
+    if s.misaligned then
+      errList := errList ++ [s!"pc=0x{pcHex} {s.opcode}: misaligned shared-memory access"]
+    if s.writeRace then
+      errList := errList ++ [s!"pc=0x{pcHex} {s.opcode}: intra-warp shared-memory write race"]
+  let errJsons := errList.map (fun e => s!"\"{jsonEscape e}\"")
   let gJsons := k.globalSites.toList.map fun g =>
     "{" ++
     s!"\"pc\":{g.pc}," ++
@@ -1057,6 +1133,11 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     "}"
   let warnJsons := k.warnings.toList.map (fun w => s!"\"{jsonEscape w}\"")
   let st := k.stats
+  let opsB32 := st.lds32 + st.sts32
+  let opsB64 := st.lds64 + st.sts64
+  let opsB128 := st.lds128 + st.sts128 + st.ldsm + st.stsm + st.ldgsts
+  let spillOps := st.ldlSpills + st.stlSpills
+  let resolvedCnt := k.sites.size - k.unresolvedSites
   let statsJson :=
     "{" ++
     s!"\"lds_32\":{st.lds32},\"lds_64\":{st.lds64},\"lds_128\":{st.lds128}," ++
@@ -1067,6 +1148,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"ldl_spills\":{st.ldlSpills},\"stl_spills\":{st.stlSpills},\"hot_spills\":{st.hotSpills}," ++
     s!"\"mufu\":{st.mufuOps},\"local_calls\":{st.localCalls},\"mma\":{st.mmaOps}" ++
     "}"
+  let sitesArr := "[" ++ String.intercalate "," siteJsons ++ "]"
   return "{" ++
     s!"\"name\":\"{jsonEscape k.name}\"," ++
     s!"\"arch\":\"{jsonEscape k.arch}\"," ++
@@ -1074,8 +1156,17 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"conflict_sites\":{k.conflictSites}," ++
     s!"\"unresolved_sites\":{k.unresolvedSites}," ++
     s!"\"error_sites\":{k.errorSites}," ++
+    s!"\"smem_sites_total\":{k.sites.size}," ++
+    s!"\"smem_sites_sliced\":{resolvedCnt}," ++
+    s!"\"smem_sites_bank_conflicts\":{k.conflictSites}," ++
+    s!"\"smem_ops_b32\":{opsB32}," ++
+    s!"\"smem_ops_b64\":{opsB64}," ++
+    s!"\"smem_ops_b128\":{opsB128}," ++
+    s!"\"local_spill_ops\":{spillOps}," ++
+    s!"\"errors\":[{String.intercalate "," errJsons}]," ++
     s!"\"stats\":{statsJson}," ++
-    s!"\"sites\":[{String.intercalate "," siteJsons}]," ++
+    s!"\"sites\":{sitesArr}," ++
+    s!"\"smem_site_reports\":{sitesArr}," ++
     s!"\"global_sites\":[{String.intercalate "," gJsons}]," ++
     s!"\"warnings\":[{String.intercalate "," warnJsons}]" ++
     "}"

@@ -40,7 +40,7 @@ def _resolve_repo_root() -> str:
 REPO_ROOT = _resolve_repo_root()
 LEAN_CLI = os.path.join(REPO_ROOT, ".lake", "build", "bin", "tilecert-lean")
 
-AUDIT_EXTS = (".cu", ".hip", ".ptx", ".s", ".amdgcn", ".ttgir")
+AUDIT_EXTS = (".cu", ".hip", ".ptx", ".sass", ".s", ".amdgcn", ".ttgir")
 NVIDIA_BIN_EXTS = (".cubin", ".fatbin", ".o", ".so", ".a")
 AMD_BIN_EXTS = (".hsaco", ".co")
 
@@ -636,7 +636,7 @@ def _run_lean_audit(
             fl.append("--hot-only")
         if first_party_only and subcmd in ("audit-ptx", "audit-amdgpu"):
             fl.append("--first-party-only")
-        if check_global and subcmd in ("audit-ptx", "audit-amdgpu"):
+        if check_global and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--check-global")
         if strict and subcmd in ("audit-ptx", "audit-amdgpu"):
             fl.append("--strict")
@@ -723,9 +723,9 @@ def _print_lean_summary(
         arch = k.get("arch", "")
         k_errs = k.get("errors") or []
         unmodeled = 0
-        if subcmd == "audit-ptx":
-            sites = k.get("smem_site_reports") or []
-            kc = int(k.get("smem_sites_bank_conflicts", 0))
+        if subcmd in ("audit-ptx", "audit-sass"):
+            sites = k.get("smem_site_reports") or k.get("sites") or []
+            kc = int(k.get("smem_sites_bank_conflicts", k.get("conflict_sites", 0)))
             tot_s = int(k.get("smem_sites_sliced", len(sites)))
             tot_all = int(k.get("smem_sites_total", tot_s))
         else:
@@ -923,6 +923,14 @@ def _unpack_binary(fpath: str, tmpdir: str, idx: int, arch: str) -> Tuple[List[T
         p = os.path.join(tmpdir, f"{idx}_{si}_{Path(fpath).stem}.ptx")
         Path(p).write_text(sec_txt)
         out.append(("audit-ptx", p, sec_arch if arch == "auto" else arch))
+    # Fallback for stripped NVIDIA `.cubin`/`.so`/`.o` binaries with no embedded PTX:
+    # disassemble directly to SASS and audit via `tilecert-lean audit-sass`.
+    if not out:
+        rs = subprocess.run([cuobjdump, "--dump-sass", fpath], text=True, capture_output=True)
+        if rs.returncode == 0 and "Function :" in rs.stdout:
+            out_sass = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.sass")
+            Path(out_sass).write_text(rs.stdout)
+            out.append(("audit-sass", out_sass, arch))
     return out, None
 
 
@@ -1022,6 +1030,8 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
             elif low.endswith(".ptx"):
                 ea = _detect_ptx_arch(Path(fpath).read_text(errors="replace")) if args.arch == "auto" else args.arch
                 jobs = [("audit-ptx", fpath, ea)]
+            elif low.endswith(".sass"):
+                jobs = [("audit-sass", fpath, args.arch)]
             elif low.endswith((".s", ".amdgcn")):
                 jobs = [("audit-amdgpu", fpath, args.arch)]
             elif low.endswith(".ttgir"):
@@ -2164,6 +2174,8 @@ def _audit_single_for_compare(
         ok, eff_arch, err = compile_hip_to_asm(fpath, artifact, arch=arch)
         if not ok:
             return None, f"HIP->AMDGPU failed for {fpath}: {err}"
+    elif low.endswith(".sass"):
+        subcmd = "audit-sass"
     elif low.endswith((".s", ".amdgcn")):
         subcmd = "audit-amdgpu"
     elif low.endswith(".ttgir"):

@@ -172,3 +172,101 @@ arch = sm_120
         check=False,
     )
     assert tc.returncode == 0, tc.stdout + tc.stderr
+
+
+def test_sass_sm120_pipelined_uiadd3_voteu_and_predicated_ldgsts(tmp_path: Path):
+    """SM120 2-predicate UIADD3, VOTEU.ALL, @!P0 predicated LDGSTS, and dead @!PT LDS filtering."""
+    sass = """
+arch = sm_120
+		Function : pipelined_tile_kernel
+        /*0010*/  S2R R20, SR_TID.X ;
+        /*0020*/  S2UR UR6, SR_CgaCtaId ;
+        /*0040*/  UMOV UR4, 0x400 ;
+        /*0050*/  UIADD3 UR5, UPT, UPT, UR4, 0x400, URZ ;
+        /*0080*/  ULEA UR7, UR6, UR4, 0x18 ;
+        /*0090*/  ULEA UR5, UR6, UR5, 0x18 ;
+        /*00a0*/  ISETP.GT.U32.AND P0, PT, R20.reuse, 0xf, PT ;
+        /*00c0*/  SHF.L.U32 R0, R20, 0x4, RZ ;
+        /*00e0*/  LOP3.LUT R6, R0, 0xf0, RZ, 0xc0, !PT ;
+        /*0100*/  IADD R7, R0, UR7 ;
+        /*0110*/  VOTEU.ALL UP0, P0 ;
+        /*0120*/  @!P0 IADD R9, R0.reuse, UR5 ;
+        /*0130*/  @!PT LDS RZ, [RZ] ;
+        /*0160*/  LDGSTS.E.LTC128B.128 [R7], desc[UR8][R2.64] ;
+        /*0170*/  @!UP0 UIADD3 UR4, UPT, UPT, UR4, 0x400, URZ ;
+        /*0180*/  @!P0 LDGSTS.E.LTC128B.128 [R9], desc[UR8][R4.64] ;
+        /*0190*/  @!UP0 ULEA UR4, UR6, UR4, 0x18 ;
+        /*01c0*/  @!P0 IADD R21, R0, UR4 ;
+        /*01d0*/  @!P0 LDGSTS.E.LTC128B.128 [R21+0x100], desc[UR8][R4.64+0x100] ;
+        /*0240*/  LDSM.16.M88.2 R10, [R6+UR5] ;
+        /*0250*/  LDSM.16.M88.4 R12, [R0+UR7] ;
+        /*02f0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["stats"]["lds_32"] == 0  # dead @!PT LDS filtered
+    assert len(k["sites"]) == 5  # 3 LDGSTS + 2 LDSM, all resolved and BCF
+    assert all(s["resolved"] and s["bank_conflict_free"] for s in k["sites"])
+
+
+def test_sass_suggest_fix_cert_typechecks(tmp_path: Path):
+    """`audit-sass --suggest-fix --emit-cert` emits kernel-checked Swizzle.Valid + BCF theorems."""
+    sass = """
+arch = sm_120a
+		Function : stsm_conflict_fix_cert
+        /*0000*/  S2R R17, SR_TID.X ;
+        /*0010*/  UMOV UR4, 0x400 ;
+        /*0020*/  LEA R0, R17, UR4, 0x5 ;
+        /*0030*/  STSM.16.M88.4 [R0], R4 ;
+        /*0040*/  EXIT ;
+"""
+    cert_path = tmp_path / "SassFixCert.lean"
+    r = run_sass(sass, "--suggest-fix", "--emit-cert", str(cert_path), tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    txt = cert_path.read_text()
+    assert "suggested_swizzle_valid" in txt
+    assert "suggested_swizzle_bcf" in txt
+    tc = subprocess.run(
+        ["lake", "env", "lean", str(cert_path)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tc.returncode == 0, tc.stdout + tc.stderr
+
+
+def test_python_cli_audit_and_compare_sass(tmp_path: Path):
+    """Python CLI `tilecert audit` and `tilecert compare` support `.sass` directly."""
+    before_sass = tmp_path / "before.sass"
+    after_sass = tmp_path / "after.sass"
+    before_sass.write_text("""
+arch = sm_90a
+		Function : vec_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x8, RZ ;
+        /*0020*/  LDS.64 R4, [R1] ;
+        /*0030*/  EXIT ;
+""")
+    after_sass.write_text("""
+arch = sm_90a
+		Function : vec_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  IMAD.SHL.U32 R1, R0, 0x8, RZ ;
+        /*0020*/  LDS R4, [R1] ;
+        /*0030*/  LDS R5, [R1+0x4] ;
+        /*0040*/  EXIT ;
+""")
+    py = str(REPO_ROOT / ".venv" / "bin" / "tilecert")
+    ra = subprocess.run([py, "audit", str(before_sass)], capture_output=True, text=True, check=False)
+    assert ra.returncode == 0, ra.stdout + ra.stderr
+    assert "vec_kernel" in ra.stdout
+
+    rc = subprocess.run([py, "compare", str(before_sass), str(after_sass), "--json"], capture_output=True, text=True, check=False)
+    assert rc.returncode == 1, rc.stdout + rc.stderr
+    cmp_doc = json.loads(rc.stdout)
+    assert cmp_doc["passed"] is False
+    assert cmp_doc["kernels"][0]["vectorization_regression"] is True

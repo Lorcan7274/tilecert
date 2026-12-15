@@ -1877,6 +1877,39 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
       IO.println s!"EMITTED_CERT={cp}"
   finishAuditExit o baseKeys? (ptxCurrentFindingKeys kernels) (kernels.any (fun k => !k.errors.isEmpty))
 
+private def appendSassSuggestedFixCerts (certTxt : String) (kernels : Array SassKernelResult) : String := Id.run do
+  let mut thms : Array String := #[]
+  let mut kIdx := 0
+  for k in kernels do
+    for s in k.sites do
+      if s.resolved && !s.bankConflictFree && s.kind != .atomic && s.sampleAddrs.size == 32 then
+        if let some fx := suggestPtxFix? k.arch s.accessWidth s.sampleAddrs then
+          let wStr := widthName s.accessWidth
+          let kDoc := sanitizeCommentStr k.name
+          match fx with
+          | .swizzle sw _ _ _ _ =>
+              let addrList := (List.finRange 32).map (fun l => toString (s.sampleAddrs[l.val]?.getD 0))
+              let arrStr := "#[" ++ String.intercalate ", " addrList ++ "]"
+              let nm := s!"k{kIdx}_pc{s.pc}_suggested_swizzle"
+              thms := thms.push s!"/-- Verified suggested SASS fix for `{kDoc}` pc={s.pc} (`{sanitizeCommentStr s.opcode}`): `Swizzle<{sw.B},{sw.M},{sw.S}>`. -/"
+              thms := thms.push s!"theorem {nm}_valid : (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).Valid := by decide"
+              thms := thms.push s!"theorem {nm}_bcf :"
+              thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) := by"
+              thms := thms.push "  decide"
+              thms := thms.push ""
+          | .padRowStride base stride pad _ =>
+              let nm := s!"k{kIdx}_pc{s.pc}_suggested_pad"
+              thms := thms.push s!"/-- Verified suggested SASS row-stride padding fix for `{kDoc}` pc={s.pc} (`{sanitizeCommentStr s.opcode}`): +{pad}B. -/"
+              thms := thms.push s!"theorem {nm}_bcf :"
+              thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => {base} + l.val * {stride + pad}) := by"
+              thms := thms.push "  decide"
+              thms := thms.push ""
+    kIdx := kIdx + 1
+  if thms.isEmpty then return certTxt
+  let withImport := certTxt.replace "import TileCert.Hardware.BankModel\n" "import TileCert.Hardware.BankModel\nimport TileCert.Hardware.OptimizerModel\n"
+  let body := String.intercalate "\n" thms.toList
+  withImport.replace "end TileCert.Cert.Sass" (body ++ "end TileCert.Cert.Sass")
+
 private def cmdAuditSass (args : List String) : IO UInt32 := do
   let mut filePath : Option String := none
   let mut archOverride : Option String := none
@@ -1921,7 +1954,8 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
   let kernels := auditSassText text archOverride checkGlobal
   if let some cp := certOut then
-    let certTxt := emitSassLeanCert kernels maxCertSites
+    let baseCert := emitSassLeanCert kernels maxCertSites
+    let certTxt := if suggestFix then appendSassSuggestedFixCerts baseCert kernels else baseCert
     if let .error e := ← writeFileSafe cp certTxt then
       IO.eprintln s!"ERROR: {e}"; return 2
   let mut hasErrors := false
