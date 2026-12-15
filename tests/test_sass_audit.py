@@ -1134,3 +1134,42 @@ def test_sass_simt_early_exit_and_divergent_bra_reconvergence(tmp_path: Path):
     assert k2["error_sites"] == 0
     assert k2["conflict_sites"] == 0
     assert k2["sites"][0]["active_lanes"] == 32
+
+
+def test_sass_nvdisasm_section_split_and_symbolic_labels(tmp_path: Path):
+    """`nvdisasm` `.headerflags EF_CUDA_SM*`, `.section .text.<name>`, and ``BRA `(.L_x_*)``
+    symbolic labels split multi-kernel cubins cleanly and recover loop/CFG edges."""
+    sass = """
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM90"
+	.section	.text.kernel_alpha,"ax",@progbits
+	.sectioninfo	@"SHI_REGISTERS=24"
+kernel_alpha:
+.L_x_0:
+	/*0000*/  S2R R0, SR_TID.X ;
+	/*0010*/  MOV R4, RZ ;
+.L_x_1:
+	/*0020*/  LEA R7, R0, R4, 0x2 ;
+	/*0030*/  LDS R8, [R7] ;
+	/*0040*/  LDL R9, [R1+0x8] ;
+	/*0050*/  IADD3 R4, R4, 0x80, RZ ;
+	/*0060*/  @P0 BRA `(.L_x_1) ;
+	/*0070*/  EXIT ;
+	.section	.nv.info,"",@progbits
+	.align	4
+	.section	.text.kernel_beta,"ax",@progbits
+kernel_beta:
+	/*0000*/  S2R R0, SR_TID.X ;
+	/*0010*/  IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+	/*0020*/  LDS R4, [R1] ;
+	/*0030*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    ks = json.loads(r.stdout)["kernels"]
+    assert [k["name"] for k in ks] == ["kernel_alpha", "kernel_beta"]
+    assert ks[0]["arch"] == "sm_90"
+    assert ks[0]["sites"][0]["in_loop"] is True
+    assert ks[0]["stats"]["hot_spills"] == 1
+    assert ks[0]["conflict_sites"] == 0
+    assert ks[1]["conflict_sites"] == 1
+    assert ks[1]["sites"][0]["max_way"] == 32

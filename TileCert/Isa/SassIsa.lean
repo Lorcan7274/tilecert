@@ -1459,6 +1459,42 @@ private def stepSassState (st : SassState) (ins : SassInstr)
 
 /-! ### 5. Function Splitter & Loop Detector -/
 
+/-- Parse `EF_CUDA_SM<N>` architecture tag from an `nvdisasm` `.headerflags` line. -/
+private def parseNvdisasmArch? (line : String) : Option String := Id.run do
+  if !fastHasSub line "EF_CUDA_SM" then return none
+  let parts := line.splitOn "EF_CUDA_SM"
+  if parts.length < 2 then return none
+  let tail := parts[1]!
+  let n := tail.utf8ByteSize
+  let mut k := 0
+  while k < n do
+    let b := fastByteAt tail k
+    if 48 ≤ b && b ≤ 57 then k := k + 1 else break
+  if k == 0 then return none
+  return some s!"sm_{fastSlice tail 0 k}"
+
+/-- Parse an `nvdisasm` `.section` directive:
+    - `.section .text.<name>,...` → `some (some name)` (starts a new kernel)
+    - `.section <other>,...`      → `some none` (ends current kernel; skips `.nv.info`/`.rodata`/etc.) -/
+private def parseNvdisasmSection? (t : String) : Option (Option String) := Id.run do
+  if !t.startsWith ".section" then return none
+  -- Must be `.section` followed by whitespace (not `.sectioninfo`)
+  if t.utf8ByteSize ≤ 8 then return none
+  let b8 := fastByteAt t 8
+  if b8 != 32 && b8 != 9 then return none
+  let (_, rest0) := fastSplitFirstWs t
+  let rest := trimStr rest0
+  if rest.startsWith ".text." then
+    let after := fastSlice rest 6 rest.utf8ByteSize
+    let n := after.utf8ByteSize
+    let mut k := 0
+    while k < n do
+      let b := fastByteAt after k
+      if b == 44 || b == 32 || b == 9 || b == 34 then break
+      k := k + 1
+    if k > 0 then return some (some (fastSlice after 0 k))
+  return some none
+
 /-- Split a `cuobjdump --dump-sass` / `nvdisasm` dump into `(arch, funcName, lines)`. -/
 def splitSassFunctions (text : String) : Array (String × String × Array String) := Id.run do
   let rawLines := fastSplitLines text
@@ -1476,6 +1512,8 @@ def splitSassFunctions (text : String) : Array (String × String × Array String
       let parts := t.splitOn "code for "
       if parts.length ≥ 2 then
         curArch := trimStr parts[1]!
+    else if let some a := parseNvdisasmArch? t then
+      curArch := a
     else if t.startsWith ".target" then
       let (_, rest) := fastSplitFirstWs t
       let a := trimStr rest
@@ -1486,25 +1524,48 @@ def splitSassFunctions (text : String) : Array (String × String × Array String
       let parts := t.splitOn "Function : "
       curName := some (if parts.length ≥ 2 then trimStr parts[1]! else "sass_kernel")
       curBody := #[]
+    else if let some secName? := parseNvdisasmSection? t then
+      if let some nm := curName then
+        if !curBody.isEmpty then out := out.push (curArch, nm, curBody)
+      curName := secName?
+      curBody := #[]
     else if curName.isSome then
       curBody := curBody.push ln
     else if (parseLeadingPc t).isSome then
-      -- Bare nvdisasm snippet without `Function :` header
+      -- Bare nvdisasm snippet without `Function :` or `.section .text.` header
       curName := some "sass_kernel"
       curBody := #[ln]
   if let some nm := curName then
     if !curBody.isEmpty then out := out.push (curArch, nm, curBody)
   return out
 
+/-- Resolve a SASS `BRA` target token: either a hex/decimal PC (`0x1a0`) from `cuobjdump`,
+    or a symbolic label (`.L_x_12` / `` `(.L_x_12) ``) from `nvdisasm`. -/
+private def resolveBranchTarget? (labelToPc : Std.HashMap String Nat) (rawTok : String) : Option Nat := Id.run do
+  if let some k := parseSassInt rawTok then
+    return if k ≥ 0 then some k.toNat else none
+  let s0 := trimStr rawTok
+  let n := s0.utf8ByteSize
+  let mut lo := 0
+  let mut hi := n
+  while lo < hi && (fastByteAt s0 lo == 96 || fastByteAt s0 lo == 40) do -- '`' or '('
+    lo := lo + 1
+  while hi > lo && fastByteAt s0 (hi - 1) == 41 do -- ')'
+    hi := hi - 1
+  if lo < hi then
+    return labelToPc.get? (fastSlice s0 lo hi)
+  return none
+
 /-- Detect backward `BRA` loop intervals `(targetPc, branchPc)` in a SASS instruction list. -/
-private def detectSassLoops (instrs : Array SassInstr) : Array (Nat × Nat) := Id.run do
+private def detectSassLoops (instrs : Array SassInstr) (labelToPc : Std.HashMap String Nat := {}) :
+    Array (Nat × Nat) := Id.run do
   let mut loops : Array (Nat × Nat) := #[]
   for ins in instrs do
     if ins.baseOp == "BRA" && ins.operands.size ≥ 1 then
       let targetTok := ins.operands[ins.operands.size - 1]!
-      if let some tgt := parseSassInt targetTok then
-        if tgt ≥ 0 && tgt.toNat ≤ ins.pc then
-          loops := loops.push (tgt.toNat, ins.pc)
+      if let some tgt := resolveBranchTarget? labelToPc targetTok then
+        if tgt ≤ ins.pc then
+          loops := loops.push (tgt, ins.pc)
   return loops
 
 private def pcInLoop (loops : Array (Nat × Nat)) (pc : Nat) : Bool :=
@@ -1549,7 +1610,7 @@ private def mergeIntoOpt (cur : Option SassState) (inc : SassState) : Option Sas
 
 /-- Extract `(targetPc?, hasFallthrough, condPred?, isIndirect)` for a block terminator
     (`BRA`/`BRX`/`BRXU`/`EXIT`/`RET`). -/
-private def analyzeTerminator (ins : SassInstr) :
+private def analyzeTerminator (labelToPc : Std.HashMap String Nat) (ins : SassInstr) :
     Option (Option Nat × Bool × Option (Bool × Bool × Nat) × Bool) :=
   let b := ins.baseOp
   if b == "EXIT" || b == "RET" then
@@ -1562,9 +1623,7 @@ private def analyzeTerminator (ins : SassInstr) :
   else if b == "BRA" then
     let tgt? : Option Nat :=
       if ins.operands.size ≥ 1 then
-        match parseSassInt ins.operands[ins.operands.size - 1]! with
-        | some k => if k ≥ 0 then some k.toNat else none
-        | none   => none
+        resolveBranchTarget? labelToPc ins.operands[ins.operands.size - 1]!
       else none
     -- `BRA.U [!]UP0, 0x...` carries its uniform predicate in operand 0; `@P0 BRA 0x...` in `ins.guard`.
     let cond? : Option (Bool × Bool × Nat) :=
@@ -1599,7 +1658,7 @@ private def preserveNonZeroMask (baseMask : Nat) (s : SassState) : SassState :=
 
 /-- Split a SASS instruction array into basic blocks `(blocks, pcToBlockIdx)` at `BRA` targets
     and immediately after `BRA`/`EXIT`/`RET` terminators. -/
-private def buildSassBlocks (instrs : Array SassInstr) :
+private def buildSassBlocks (instrs : Array SassInstr) (labelToPc : Std.HashMap String Nat := {}) :
     Array (Array SassInstr) × Std.HashMap Nat Nat := Id.run do
   if instrs.isEmpty then return (#[], {})
   let mut pcToIdx : Std.HashMap Nat Nat := {}
@@ -1609,7 +1668,7 @@ private def buildSassBlocks (instrs : Array SassInstr) :
   isLeader := isLeader.set! 0 true
   for i in [0:instrs.size] do
     let ins := instrs[i]!
-    if let some (tgt?, _, _, _) := analyzeTerminator ins then
+    if let some (tgt?, _, _, _) := analyzeTerminator labelToPc ins then
       if let some tpc := tgt? then
         if let some tidx := pcToIdx.get? tpc then
           isLeader := isLeader.set! tidx true
@@ -1772,22 +1831,31 @@ private def mergeSecondarySiteEval (sites : Array SassSiteResult)
 def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal : Bool := false) :
     SassKernelResult := Id.run do
   let mut instrs : Array SassInstr := #[]
+  let mut labelToPc : Std.HashMap String Nat := {}
+  let mut pendingLabels : Array String := #[]
   let mut curFile : Option String := none
   let mut curLine : Option Nat := none
   let mut hasTidY := false
   let mut hasWarpId := false
   for ln in lines do
-    if let some (sf, sl) := parseLineInfoComment ln then
+    let tl := trimStr ln
+    if let some (sf, sl) := parseLineInfoComment tl then
       curFile := some sf
       curLine := some sl
-    else if let some ins := parseSassLine ln curFile curLine then
+    else if tl.startsWith ".L" && tl.endsWith ":" && !fastHasSub tl " " then
+      pendingLabels := pendingLabels.push (fastSlice tl 0 (tl.utf8ByteSize - 1))
+    else if let some ins := parseSassLine tl curFile curLine then
+      if !pendingLabels.isEmpty then
+        for lbl in pendingLabels do
+          labelToPc := labelToPc.insert lbl ins.pc
+        pendingLabels := #[]
       if (ins.baseOp == "S2R" || ins.baseOp == "S2UR") && ins.operands.size ≥ 2 then
         let sr := trimStr ins.operands[1]!
         if sr == "SR_TID.Y" then hasTidY := true
         else if sr == "SR_WARPID" then hasWarpId := true
       instrs := instrs.push ins
-  let loops := detectSassLoops instrs
-  let (blocks, pcToBlk) := buildSassBlocks instrs
+  let loops := detectSassLoops instrs labelToPc
+  let (blocks, pcToBlk) := buildSassBlocks instrs labelToPc
   let numBlks := blocks.size
   -- Forward DAG dataflow tables: feasible incoming states + structural fallback + BRX switch join.
   let mut feasIn   : Array (Option SassState) := Array.replicate numBlks none
@@ -2000,7 +2068,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
       st := stepSassState st ins
 
     -- Propagate block-exit state along forward CFG edges (ignoring back-edges to preserve loop-entry state).
-    let term? := if blk.isEmpty then none else analyzeTerminator blk[blk.size - 1]!
+    let term? := if blk.isEmpty then none else analyzeTerminator labelToPc blk[blk.size - 1]!
     match term? with
     | none =>
         if bi + 1 < numBlks then
@@ -2051,7 +2119,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
                       if lj == bi then
                         latchExit? := some lst
                       else
-                        let lterm? := if lblk.isEmpty then none else analyzeTerminator lblk[lblk.size - 1]!
+                        let lterm? := if lblk.isEmpty then none else analyzeTerminator labelToPc lblk[lblk.size - 1]!
                         match lterm? with
                         | none =>
                             if offB + 1 < span then
@@ -2104,7 +2172,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
               mergeSecondarySiteEval sites siteIdxByPc ins.pc ev conflictSites unresolvedSites errorSites
             sites := s'; conflictSites := c'; unresolvedSites := u'; errorSites := e'
         pst := stepSassState pst ins pTidY pWarpId
-      let term? := if blk.isEmpty then none else analyzeTerminator blk[blk.size - 1]!
+      let term? := if blk.isEmpty then none else analyzeTerminator labelToPc blk[blk.size - 1]!
       match term? with
       | none =>
           if bi + 1 < numBlks then
