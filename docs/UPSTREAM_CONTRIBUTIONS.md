@@ -1,6 +1,6 @@
 # Upstream Contributions
 
-Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-14.
+Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-15.
 
 | Repo | PR / Issue | Status | What it fixes |
 |---|---|---|---|
@@ -12,19 +12,28 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
 | `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
 | `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Approved | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
+| `NVIDIA/TransformerEngine` | [#4108](https://github.com/NVIDIA/TransformerEngine/pull/4108) | Open | Guard `IVec staged[8]` with `sizeof(IType) < 4` in `group_block_scaled_2d_tma_kernel` to eliminate FP32 local-memory spills (`3.42M -> 0` sectors, +4.6% to +7.7% faster on H100, up to 2.90 TB/s) |
 | `NVIDIA/cuvs` | [#3180](https://github.com/NVIDIA/cuvs/pull/3180) | Open | Fix out-of-bounds SMEM read and shift UB in `compress_to_bits_kernel` and drop unused SMEM staging (1.2x to 7.25x faster on H100) |
+| `NVIDIA/cuvs` | [#3193](https://github.com/NVIDIA/cuvs/pull/3193) | Open | Specialize Vamana `SortPairsKernel<CANDS, BLOCK_DIM>` with compact local `SortPair`, coalesced striped loads, and `cub::BlockStore` (2.13x to 7.32x faster on H100, `14.1M -> 0` local spill sectors, `255 -> 30-32` regs, -90% to -92% SMEM store conflicts) |
+| `NVIDIA/cuvs` | [#3194](https://github.com/NVIDIA/cuvs/pull/3194) | Open | Port `facebookresearch/faiss#6104` warp-shuffle final strides to vendored `faiss_select/MergeNetworkBlock.cuh` (1.11x to 1.35x faster `FinalBlockMerge` on H100, -99.3% to -99.9% SMEM bank conflicts, 0 extra regs/SMEM) |
 | `NVIDIA/cutlass` | [#3989](https://github.com/NVIDIA/cutlass/pull/3989) | Open | Fix 2-way SMEM bank conflicts in Ampere HSTU attention (1.47x faster on H100, 1.33x on A100) |
 | `NVIDIA/cutlass` | [#3990](https://github.com/NVIDIA/cutlass/pull/3990) | Open | Fix FP8 SMEM swizzle shift in Ampere `tensorop_gemm.py` (98.8% fewer H100 bank conflicts) |
 | `NVIDIA/cutlass` | [#3995](https://github.com/NVIDIA/cutlass/pull/3995) | Open | Validate `b >= 0`, `m >= 0`, `abs(s) >= b` in CuTeDSL `make_swizzle` and `base_dsl.Swizzle` |
 | `NVIDIA/cutlass` | [#3996](https://github.com/NVIDIA/cutlass/pull/3996) | Open | Fix `M == 6` (64B-base) TMA swizzle mapping in `copy_traits_sm90_tma_swizzle.hpp` (verified on RTX 5090) |
+| `NVIDIA/cutlass` | [#4053](https://github.com/NVIDIA/cutlass/pull/4053) | Open | Pad `SM90StructuredSparseCompressor` SMEM rows by +4B and preserve `uint4` 128-bit gmem copies (1.60x to 2.44x faster on H100 FP8, 1.47x to 1.59x on BF16, 98.4% to 99.1% fewer bank conflicts, 34% to 43% less SMEM) |
+| `NVIDIA/nccl` | [#2715](https://github.com/NVIDIA/nccl/pull/2715) | Open | Decouple source 16B load alignment from destination store width in `reduceCopy` (when `!dstMultimem`) and enforce documented `UNROLL_PACKS <= 4` cap (9.64x faster on 2B-aligned BF16/FP16, 1.75x on 8B-aligned int64, 1.23x to 3.93x on non-16B-aligned 2D rows on 4x H100 NVLink) |
+| `NVIDIA/cutlass` | [#4054](https://github.com/NVIDIA/cutlass/pull/4054) | Open | Hoist blockwise scale out of `warp_mma_k` in `MmaMultistageBlockwise` and use 4-warp `WarpShape<32,64,128>` in `94_ada_fp8_blockwise` (3.81x to 5.01x faster on Ada L4, 25 -> 125.4 TFLOPS, 0 register spills vs 19.8M local sectors) |
+| `bitsandbytes-foundation/bitsandbytes` | [#2205](https://github.com/bitsandbytes-foundation/bitsandbytes/pull/2205) | Open | Replace `+8` SMEM padding with 16B-aligned XOR swizzle, vectorize B dequant stores to `uint4` (`STS.128`), and coalesce A loads in `gemm_4bit_sm80.cu` (1.15x to 1.40x faster on H100, -99.7% to -99.97% store bank conflicts, 6% to 11% less SMEM) |
 | `ROCm/aiter` | [#9333](https://github.com/ROCm/aiter/pull/9333) | Open | Replace padded V LDS layout with Gray-code XOR swizzle in `mha_native/fused` (removes scratch spills, up to 2.1% faster on MI300X) |
 | `ROCm/aiter` | [#9579](https://github.com/ROCm/aiter/pull/9579) | Open | Use block-striped `vec_f4` LDS staging in `situv2_and_mul_quant_kernel` (0 LDS bank conflicts, 1.05x to 1.10x faster on MI350X) |
 | `pytorch/pytorch` | [#209355](https://github.com/pytorch/pytorch/pull/209355) | Open | Replace bank-conflicted Sklansky SMEM scan with warp-shuffle scan in CUDA `cummax`/`cummin` (`ScanUtils.cuh`, 1.26x to 2.23x faster on H100, 0 bank conflicts) |
+| `pytorch/pytorch` | [#209756](https://github.com/pytorch/pytorch/pull/209756) | Open | Use warp-per-row (`ncclCoopWarp`) for narrow `dim=1` blocks and contiguous per-CTA chunks for `dim=0` in `nccl_reduce_scatter_offset.cu` (1.94x to 3.54x faster on `dim=1` LSA, 1.97x to 3.34x on NVLS multimem, 1.07x to 1.20x on `dim=0` on 4x H100 NVLink) |
 | `pytorch/FBGEMM` | [#6979](https://github.com/pytorch/FBGEMM/pull/6979) | Open | Add pair-preserving XOR swizzle and `float2` loads in `jagged_jagged_bmm_forward.cu` (1.09x faster on H100) |
 | `pytorch/FBGEMM` | [#6984](https://github.com/pytorch/FBGEMM/pull/6984) | Open | Add pair-preserving XOR swizzle and `float2` loads in `jagged_dense_bmm_forward.cu` (1.13x faster on H100) |
 | `pytorch/FBGEMM` | [#6992](https://github.com/pytorch/FBGEMM/pull/6992) | Open | Use SoA layout with 32-slot XOR swizzle in MoE `index_shuffling_kernel` for `TopK >= 4` (1.02x to 1.26x faster on H100) |
 | `pytorch/ao` | [#5212](https://github.com/pytorch/ao/pull/5212) | Open | Eliminate 8-way SMEM store conflicts in `mx_blocked_layout_2d_M_groups_kernel` (1.07x to 1.11x faster on H100) |
 | `facebookresearch/faiss` | [#6071](https://github.com/facebookresearch/faiss/pull/6071) | Open | Pad `ckeys` stride in `OptimalKMeansDense` to remove 16-way SMEM store conflicts (1.06x faster on H100, 0 extra SMEM) |
+| `facebookresearch/faiss` | [#6104](https://github.com/facebookresearch/faiss/pull/6104) | Open | Finish final `stride <= kWarpSize` stages of `blockMergeLarge`/`blockMergeSmall` in registers via `warpBitonicMergeLE16` (1.11x to 1.35x faster `FinalBlockMerge` on H100, -99.9% SMEM bank conflicts, 0 extra regs/SMEM) |
 | `vllm-project/vllm` | [#72041](https://github.com/vllm-project/vllm/pull/72041) | Open | Fix odd `block.x` halving, padded scale-factor offsets, and stream handling in FP4 MoE kernels |
 | `vllm-project/vllm` | [#72042](https://github.com/vllm-project/vllm/pull/72042) | Open | Enforce `head_size % 64 == 0` in NVFP4 KV cache kernel |
 | `vllm-project/vllm` | [#72044](https://github.com/vllm-project/vllm/pull/72044) | Open | Fix SMEM WAR race, page-table OOB, div-by-zero, and `split_kv` bound in SM100 CUTLASS MLA |

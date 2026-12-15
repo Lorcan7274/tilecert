@@ -7,7 +7,7 @@ branding:
 
 inputs:
   files:
-    description: 'Glob pattern(s) or whitespace-separated paths to .ptx, .s, .amdgcn, .ttgir, .cu, .hip, or compiled binaries (.so, .o, .a, .cubin, .fatbin, .hsaco)'
+    description: 'Glob pattern(s) or whitespace-separated paths to .ptx, .sass, .s, .amdgcn, .ttgir, .cu, .hip, or compiled binaries (.so, .o, .a, .cubin, .fatbin, .hsaco)'
     required: true
   arch:
     description: 'Target GPU architecture (e.g. sm_90a, sm_100a, sm_120, cdna3, cdna4, gfx942, gfx950, or auto)'
@@ -297,11 +297,11 @@ runs:
                 cmd.extend(["--arch", eff_arch])
             if suggest_fix:
                 cmd.append("--suggest-fix")
-            if first_party_only and subcmd in ("audit-ptx", "audit-amdgpu"):
+            if first_party_only and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
                 cmd.append("--first-party-only")
-            if strict_mode and subcmd in ("audit-ptx", "audit-amdgpu"):
+            if strict_mode and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
                 cmd.append("--strict")
-            if hot_only and subcmd in ("audit-ptx", "audit-amdgpu"):
+            if hot_only and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
                 cmd.append("--hot-only")
             if emit_cert_dir:
                 os.makedirs(emit_cert_dir, exist_ok=True)
@@ -381,6 +381,14 @@ runs:
                     )
                     reports.append(run_lean_audit("audit-ptx", fp, ptx_arch, fp, idx))
 
+                elif low.endswith(".sass"):
+                    sass_arch = (
+                        "auto"
+                        if (not arch_opt or arch_opt.lower() == "auto" or is_amd_arch(arch_opt))
+                        else arch_opt
+                    )
+                    reports.append(run_lean_audit("audit-sass", fp, sass_arch, fp, idx))
+
                 elif low.endswith((".s", ".amdgcn")):
                     amd_arch = (
                         "auto"
@@ -409,9 +417,20 @@ runs:
                         sys.exit(2)
                     sections = _split_cuobjdump_ptx(dump.stdout)
                     if not sections:
-                        print(
-                            f"::warning::{gh_escape_msg(f'No embedded PTX sections found in {fp} (compile with -gencode arch=...,code=compute_... to embed PTX).')}"
-                        )
+                        sass_dump = subprocess.run([cuobjdump, "--dump-sass", fp], text=True, capture_output=True)
+                        if sass_dump.returncode == 0 and "Function :" in sass_dump.stdout:
+                            sass_path = os.path.join(tmpdir, f"{idx}_{Path(fp).stem}.sass")
+                            Path(sass_path).write_text(sass_dump.stdout, encoding="utf-8")
+                            eff_arch = (
+                                "auto"
+                                if (not arch_opt or arch_opt.lower() == "auto" or is_amd_arch(arch_opt))
+                                else arch_opt
+                            )
+                            reports.append(run_lean_audit("audit-sass", sass_path, eff_arch, fp, idx))
+                        else:
+                            print(
+                                f"::warning::{gh_escape_msg(f'No embedded PTX or SASS sections found in {fp}.')}"
+                            )
                         continue
                     for sidx, (sec_arch, ptx_txt) in enumerate(sections):
                         sec_path = os.path.join(tmpdir, f"{idx}_{sidx}_{Path(fp).stem}.ptx")

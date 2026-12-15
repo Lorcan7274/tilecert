@@ -395,3 +395,43 @@ def test_sass_uniform_sts_after_branch_no_false_write_race(tmp_path: Path):
     k = json.loads(r.stdout)["kernels"][0]
     assert k["error_sites"] == 0
     assert k["sites"][0]["write_race"] is False
+
+
+def test_sass_unresolved_coverage_and_hot_only_exit(tmp_path):
+    """`smem_sites_sliced` tracks resolved sites only, and `--hot-only` filters exit keys."""
+    sass = """
+\tcode for sm_90a
+\tFunction : cold_conflict_and_unresolved
+\t/*0000*/ S2R R0, SR_TID.X ;
+\t/*0010*/ IMAD.SHL.U32 R1, R0, 0x80, RZ ;
+\t/*0020*/ LDS R2, [R1] ;
+\t/*0030*/ LDS R3, [R99] ;
+\t/*0040*/ EXIT ;
+"""
+    p = tmp_path / "cold.sass"
+    p.write_text(sass)
+    empty_base = tmp_path / "base.json"
+    empty_base.write_text('{"findings": []}\n')
+
+    r_all = subprocess.run(
+        [str(BIN), "audit-sass", str(p), "--baseline", str(empty_base), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_all.returncode == 1
+    k = json.loads(r_all.stdout)["kernels"][0]
+    assert k["smem_sites_total"] == 2
+    assert k["resolved_sites"] == 1
+    assert k["smem_sites_sliced"] == 1
+    assert "smem_site_reports" not in k
+
+    r_hot = subprocess.run(
+        [str(BIN), "audit-sass", str(p), "--baseline", str(empty_base), "--hot-only", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_hot.returncode == 0
+
+    r_strict = subprocess.run(
+        [str(BIN), "audit-sass", str(p), "--strict", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_strict.returncode == 1

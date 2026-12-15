@@ -150,36 +150,32 @@ structure SassKernelResult where
 
 /-! ### 3. Low-Level SASS Line & Operand Parsing -/
 
+private def hexDigitVal (b : UInt8) : Option Nat :=
+  if 48 ≤ b && b ≤ 57 then some (b.toNat - 48)
+  else if 97 ≤ b && b ≤ 102 then some (b.toNat - 87)
+  else if 65 ≤ b && b ≤ 70 then some (b.toNat - 55)
+  else none
+
 /-- Parse decimal or `0x`-prefixed hex integer (with optional leading `-`). -/
 private def parseSassInt (raw : String) : Option Int := Id.run do
   let s := trimStr raw
   if s.isEmpty then return none
   let neg := fastByteAt s 0 == 45 -- '-'
   let body := if neg then fastSlice s 1 s.utf8ByteSize else s
-  if body.isEmpty then return none
+  let n := body.utf8ByteSize
+  if n == 0 then return none
   let mut acc : Nat := 0
-  if body.utf8ByteSize ≥ 2 && fastByteAt body 0 == 48 &&
+  if n ≥ 2 && fastByteAt body 0 == 48 &&
      (fastByteAt body 1 == 120 || fastByteAt body 1 == 88) then
-    let n := body.utf8ByteSize
     if n == 2 then return none
     for i in [2:n] do
-      let b := fastByteAt body i
-      if 48 ≤ b && b ≤ 57 then
-        acc := acc * 16 + (b.toNat - 48)
-      else if 97 ≤ b && b ≤ 102 then
-        acc := acc * 16 + (b.toNat - 87)
-      else if 65 ≤ b && b ≤ 70 then
-        acc := acc * 16 + (b.toNat - 55)
-      else
-        return none
+      let some d := hexDigitVal (fastByteAt body i) | return none
+      acc := acc * 16 + d
   else
-    let n := body.utf8ByteSize
     for i in [0:n] do
       let b := fastByteAt body i
-      if 48 ≤ b && b ≤ 57 then
-        acc := acc * 10 + (b.toNat - 48)
-      else
-        return none
+      if 48 ≤ b && b ≤ 57 then acc := acc * 10 + (b.toNat - 48)
+      else return none
   return some (if neg then -(Int.ofNat acc) else Int.ofNat acc)
 
 private def intToU32 (x : Int) : UInt32 :=
@@ -189,24 +185,17 @@ private def intToU32 (x : Int) : UInt32 :=
 /-- Parse hex PC token like `/*00a0*/` at the start of a trimmed SASS line. -/
 private def parseLeadingPc (s : String) : Option (Nat × String) := Id.run do
   let n := s.utf8ByteSize
-  if n < 5 then return none
-  if fastByteAt s 0 != 47 || fastByteAt s 1 != 42 then return none -- "/*"
+  if n < 5 || fastByteAt s 0 != 47 || fastByteAt s 1 != 42 then return none
   let mut i := 2
   let mut acc : Nat := 0
   let mut digits := 0
   while i < n do
     let b := fastByteAt s i
     if b == 42 && i + 1 < n && fastByteAt s (i + 1) == 47 then -- "*/"
-      if digits == 0 then return none
-      return some (acc, fastTrimSlice s (i + 2) n)
-    else if 48 ≤ b && b ≤ 57 then
-      acc := acc * 16 + (b.toNat - 48); digits := digits + 1
-    else if 97 ≤ b && b ≤ 102 then
-      acc := acc * 16 + (b.toNat - 87); digits := digits + 1
-    else if 65 ≤ b && b ≤ 70 then
-      acc := acc * 16 + (b.toNat - 55); digits := digits + 1
-    else
-      return none
+      return if digits == 0 then none else some (acc, fastTrimSlice s (i + 2) n)
+    let some d := hexDigitVal b | return none
+    acc := acc * 16 + d
+    digits := digits + 1
     i := i + 1
   return none
 
@@ -466,20 +455,20 @@ def evalOperand (st : SassState) (raw : String) : SassVal := Id.run do
     | none   => return (st.evalAtomOperand (fastTrimSlice s0 1 s0.utf8ByteSize)).mapUnary (fun x => 0 - x)
   return st.evalAtomOperand s0
 
-/-- Resolve active 32-lane warp mask for an optional `@P0` / `@!P0` guard. -/
-def guardMask (st : SassState) : Option (Bool × Bool × Nat) → Nat
-  | none => fullWarpMask32
+/-- Resolve active 32-lane warp mask for an optional `@P0` / `@!P0` guard (`none` if predicate is unknown). -/
+def evalGuardMask (st : SassState) : Option (Bool × Bool × Nat) → Option Nat
+  | none => some fullWarpMask32
   | some (neg, isUnif, idx) =>
       if idx == 7 then
-        if neg then 0 else fullWarpMask32
+        some (if neg then 0 else fullWarpMask32)
       else if isUnif then
-        match st.upVals.get? idx with
-        | some b => if (if neg then !b else b) then fullWarpMask32 else 0
-        | none   => fullWarpMask32
+        st.upVals.get? idx |>.map fun b => if (if neg then !b else b) then fullWarpMask32 else 0
       else
-        match st.pMasks.get? idx with
-        | some m => if neg then fullWarpMask32 ^^^ m else m
-        | none   => fullWarpMask32
+        st.pMasks.get? idx |>.map fun m => if neg then fullWarpMask32 ^^^ m else m
+
+/-- Active 32-lane warp mask for a guard, defaulting to full warp when predicate is unknown. -/
+def guardMask (st : SassState) (g : Option (Bool × Bool × Nat)) : Nat :=
+  (st.evalGuardMask g).getD fullWarpMask32
 
 end SassState
 
@@ -518,36 +507,25 @@ private def evalMemAddr (st : SassState) (raw : String) : SassVal := Id.run do
     i := i + 1
   return acc
 
-/-- Classify shared-memory SASS opcodes into `(AccessKind, AccessWidth, isMatrix)`. -/
+/-- Decode width suffix of `LDS`/`STS` into `AccessWidth`. -/
+private def sassLdsStsWidth (opcode : String) : AccessWidth :=
+  if fastHasSub opcode ".128" then .b128
+  else if fastHasSub opcode ".64" then .b64
+  else if fastHasSub opcode ".U16" || fastHasSub opcode ".S16" then .b16
+  else if fastHasSub opcode ".U8" || fastHasSub opcode ".S8" then .b8
+  else .b32
+
+/-- Classify shared-memory SASS opcodes into `(AccessKind, AccessWidth)`. -/
 private def classifySassSmemOp (opcode baseOp : String) : Option (AccessKind × AccessWidth) :=
-  if baseOp == "LDS" then
-    let w :=
-      if fastHasSub opcode ".128" then AccessWidth.b128
-      else if fastHasSub opcode ".64" then AccessWidth.b64
-      else if fastHasSub opcode ".U16" || fastHasSub opcode ".S16" then AccessWidth.b16
-      else if fastHasSub opcode ".U8" || fastHasSub opcode ".S8" then AccessWidth.b8
-      else AccessWidth.b32
-    some (.load, w)
-  else if baseOp == "STS" then
-    let w :=
-      if fastHasSub opcode ".128" then AccessWidth.b128
-      else if fastHasSub opcode ".64" then AccessWidth.b64
-      else if fastHasSub opcode ".U16" || fastHasSub opcode ".S16" then AccessWidth.b16
-      else if fastHasSub opcode ".U8" || fastHasSub opcode ".S8" then AccessWidth.b8
-      else AccessWidth.b32
-    some (.store, w)
-  else if baseOp == "LDSM" then
+  if baseOp == "LDS" then some (.load, sassLdsStsWidth opcode)
+  else if baseOp == "STS" then some (.store, sassLdsStsWidth opcode)
+  else if baseOp == "LDSM" || baseOp == "STSM" then
+    let kind := if baseOp == "LDSM" then AccessKind.load else AccessKind.store
     let w :=
       if fastHasSub opcode ".4" then AccessWidth.ldmatrix_x4
       else if fastHasSub opcode ".2" then AccessWidth.ldmatrix_x2
       else AccessWidth.ldmatrix_x1
-    some (.load, w)
-  else if baseOp == "STSM" then
-    let w :=
-      if fastHasSub opcode ".4" then AccessWidth.ldmatrix_x4
-      else if fastHasSub opcode ".2" then AccessWidth.ldmatrix_x2
-      else AccessWidth.ldmatrix_x1
-    some (.store, w)
+    some (kind, w)
   else if baseOp == "LDGSTS" then
     let w :=
       if fastHasSub opcode ".128" then AccessWidth.b128
@@ -555,10 +533,7 @@ private def classifySassSmemOp (opcode baseOp : String) : Option (AccessKind × 
       else AccessWidth.b32
     some (.store, w)
   else if baseOp == "ATOMS" || baseOp == "REDS" then
-    let w :=
-      if fastHasSub opcode ".64" then AccessWidth.b64
-      else AccessWidth.b32
-    some (.atomic, w)
+    some (.atomic, if fastHasSub opcode ".64" then .b64 else .b32)
   else
     none
 
@@ -659,15 +634,26 @@ private def evalBfeU32 (x desc : UInt32) (isUnsigned : Bool) : UInt32 :=
     let shifted := if isUnsigned then x >>> UInt32.ofNat pos else asrU32 x pos
     evalSgxtU32 shifted (UInt32.ofNat len) isUnsigned
 
+/-- High register of a 64-bit register pair (`R(idx+1)` / `UR(idx+1)`). -/
+private def nextReg? : SassReg → Option SassReg
+  | .r idx  => some (.r (idx + 1))
+  | .ur idx => some (.ur (idx + 1))
+  | _       => none
+
 /-- Invalidate a destination register (plus optional high word `idx + 1` for 64-bit pair writes). -/
 private def invalidateDst (st : SassState) (dst : SassReg) (wide64 : Bool := false) : SassState :=
   let st1 := st.setReg dst .unknown
   if !wide64 then st1
-  else
-    match dst with
-    | .r idx  => st1.setReg (.r (idx + 1)) .unknown
-    | .ur idx => st1.setReg (.ur (idx + 1)) .unknown
-    | _       => st1
+  else match nextReg? dst with
+    | some hi => st1.setReg hi .unknown
+    | none    => st1
+
+/-- Count leading predicate operands (e.g. carry-out predicates on `IADD3`/`LEA`/`VIMNMX`) starting at `start`. -/
+private def skipPredPrefix (ops : Array String) (start : Nat) : Nat := Id.run do
+  let mut off := 0
+  while start + off < ops.size && (parsePredToken ops[start + off]!).isSome do
+    off := off + 1
+  return off
 
 /-- Return whether `baseOp` is a non-register-writing instruction (stores, branches, barriers). -/
 private def isNonRegWriteOp (base : String) : Bool :=
@@ -684,21 +670,7 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
   let base := ins.baseOp
   let ops := ins.operands
   -- Distinguish statically-false guard (no-op) from unknown guard (must soundly invalidate dst!).
-  let guardRes : Option Nat :=
-    match ins.guard with
-    | none => some fullWarpMask32
-    | some (neg, isUnif, idx) =>
-        if idx == 7 then
-          some (if neg then 0 else fullWarpMask32)
-        else if isUnif then
-          match st.upVals.get? idx with
-          | some b => some (if (if neg then !b else b) then fullWarpMask32 else 0)
-          | none   => none
-        else
-          match st.pMasks.get? idx with
-          | some m => some (if neg then fullWarpMask32 ^^^ m else m)
-          | none   => none
-  let gMask : Nat ← match guardRes with
+  let gMask : Nat ← match st.evalGuardMask ins.guard with
     | some 0 => return st
     | some m => pure m
     | none =>
@@ -717,17 +689,17 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
         return st
   let setDst (s : SassState) (dst : SassReg) (v : SassVal) : SassState :=
     s.setRegMasked dst gMask v
+  let setDstPair (s : SassState) (dst : SassReg) (lo hi : SassVal) : SassState :=
+    let s1 := setDst s dst lo
+    match nextReg? dst with
+    | some hiReg => setDst s1 hiReg hi
+    | none       => s1
   -- Special register reads: S2R / S2UR / CS2R
   if base == "CS2R" then
     if ops.size ≥ 2 then
       if let some dst := parseSassReg ops[0]! then
-        let sr := trimStr ops[1]!
-        if sr == "SRZ" then
-          let s1 := setDst st dst (.unif 0 false)
-          match dst with
-          | .r idx  => return setDst s1 (.r (idx + 1)) (.unif 0 false)
-          | .ur idx => return setDst s1 (.ur (idx + 1)) (.unif 0 false)
-          | _       => return s1
+        if trimStr ops[1]! == "SRZ" then
+          return setDstPair st dst (.unif 0 false) (.unif 0 false)
         return invalidateDst st dst true
     return st
   if base == "S2R" || base == "S2UR" then
@@ -755,13 +727,9 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
   if base == "LDC" || base == "LDCU" || base == "ULDC" then
     if ops.size ≥ 2 then
       if let some dst := parseSassReg ops[0]! then
-        let s1 := setDst st dst (.unif 0 true)
         if fastHasSub op ".64" then
-          match dst with
-          | .r idx  => return setDst s1 (.r (idx + 1)) (.unif 0 true)
-          | .ur idx => return setDst s1 (.ur (idx + 1)) (.unif 0 true)
-          | _       => return s1
-        return s1
+          return setDstPair st dst (.unif 0 true) (.unif 0 true)
+        return setDst st dst (.unif 0 true)
     return st
   -- VOTEU.ALL / VOTEU.ANY: `VOTEU.ALL UP0, P0`
   if base == "VOTEU" || base == "VOTE" then
@@ -787,33 +755,26 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
         let a := st.evalOperand ops[1]!
         let b := st.evalOperand ops[2]!
         let c := st.evalOperand ops[3]!
-        let prod := SassVal.mulZeroAnnihilate a b
-        let res := SassVal.mapBinary (· + ·) prod c
+        let res := SassVal.mapBinary (· + ·) (SassVal.mulZeroAnnihilate a b) c
         let s1 := setDst st dst res
         if fastHasSub op ".WIDE" then
-          match dst with
-          | .r idx  => return s1.setReg (.r (idx + 1)) .unknown
-          | .ur idx => return s1.setReg (.ur (idx + 1)) .unknown
-          | _       => return s1
+          match nextReg? dst with
+          | some hi => return s1.setReg hi .unknown
+          | none    => return s1
         return s1
     return st
   -- IADD / UIADD / VIADD / UVIADD (2-input integer add, including Blackwell VIADD)
   if base == "IADD" || base == "UIADD" || base == "VIADD" || base == "UVIADD" then
     if ops.size ≥ 3 then
       if let some dst := parseSassReg ops[0]! then
-        let a := st.evalOperand ops[1]!
-        let b := st.evalOperand ops[2]!
-        return setDst st dst (SassVal.mapBinary (· + ·) a b)
+        return setDst st dst (SassVal.mapBinary (· + ·) (st.evalOperand ops[1]!) (st.evalOperand ops[2]!))
     return st
   -- IADD3 / UIADD3 (3-input; carry-in `.X` is conservative `.unknown`; skip 0..2 carry-out preds)
   if base == "IADD3" || base == "UIADD3" then
     if ops.size ≥ 4 then
       if let some dst := parseSassReg ops[0]! then
-        if fastHasSub op ".X" then
-          return setDst st dst .unknown
-        let mut off := 0
-        while 1 + off < ops.size && (parsePredToken ops[1 + off]!).isSome do
-          off := off + 1
+        if fastHasSub op ".X" then return setDst st dst .unknown
+        let off := skipPredPrefix ops 1
         if ops.size ≥ 4 + off then
           let a := st.evalOperand ops[1 + off]!
           let b := st.evalOperand ops[2 + off]!
@@ -823,13 +784,11 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
   -- LEA / ULEA:
   --   non-HI: `LEA Rd, [P0,] Ra, Rb, immShift` => `(Ra <<< immShift) + Rb`
   --   .HI 5-op: `LEA.HI Rd, [P0,] Ra, Rb, Rc, immShift` => `(Ra >>> (32 - immShift)) + (Rc <<< immShift) + Rb`
-  --   .HI 4-op: `LEA.HI[.SX32] Rd, [P0,] Ra, Rb, immShift` => `(asr/lsr Ra (32 - immShift)) + Rb` (e.g. CUB `idx + (idx >> 5)`)
+  --   .HI 4-op: `LEA.HI[.SX32] Rd, [P0,] Ra, Rb, immShift` => `(asr/lsr Ra (32 - immShift)) + Rb`
   if base == "LEA" || base == "ULEA" then
     if ops.size ≥ 4 then
       if let some dst := parseSassReg ops[0]! then
-        let mut off := 0
-        while 1 + off < ops.size && (parsePredToken ops[1 + off]!).isSome do
-          off := off + 1
+        let off := skipPredPrefix ops 1
         if fastHasSub op ".HI" then
           if ops.size ≥ 5 + off then
             let a := st.evalOperand ops[1 + off]!
@@ -906,9 +865,7 @@ private def stepSassState (st : SassState) (ins : SassInstr) : SassState := Id.r
   if base == "VIMNMX" || base == "IMNMX" then
     if ops.size ≥ 4 then
       if let some dst := parseSassReg ops[0]! then
-        let mut off := 0
-        while 1 + off < ops.size && (parsePredToken ops[1 + off]!).isSome do
-          off := off + 1
+        let off := skipPredPrefix ops 1
         if ops.size ≥ 4 + off then
           let a := st.evalOperand ops[1 + off]!
           let b := st.evalOperand ops[2 + off]!
@@ -1096,17 +1053,19 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
 
     -- Update `sass-king` pattern counters
     if b == "LDS" then
-      if fastHasSub op ".128" then stats := { stats with lds128 := stats.lds128 + 1 }
-      else if fastHasSub op ".64" then stats := { stats with lds64 := stats.lds64 + 1 }
-      else if fastHasSub op ".U16" || fastHasSub op ".S16" then stats := { stats with lds16 := stats.lds16 + 1 }
-      else if fastHasSub op ".U8" || fastHasSub op ".S8" then stats := { stats with lds8 := stats.lds8 + 1 }
-      else stats := { stats with lds32 := stats.lds32 + 1 }
+      match sassLdsStsWidth op with
+      | .b128 => stats := { stats with lds128 := stats.lds128 + 1 }
+      | .b64  => stats := { stats with lds64 := stats.lds64 + 1 }
+      | .b16  => stats := { stats with lds16 := stats.lds16 + 1 }
+      | .b8   => stats := { stats with lds8 := stats.lds8 + 1 }
+      | _     => stats := { stats with lds32 := stats.lds32 + 1 }
     else if b == "STS" then
-      if fastHasSub op ".128" then stats := { stats with sts128 := stats.sts128 + 1 }
-      else if fastHasSub op ".64" then stats := { stats with sts64 := stats.sts64 + 1 }
-      else if fastHasSub op ".U16" || fastHasSub op ".S16" then stats := { stats with sts16 := stats.sts16 + 1 }
-      else if fastHasSub op ".U8" || fastHasSub op ".S8" then stats := { stats with sts8 := stats.sts8 + 1 }
-      else stats := { stats with sts32 := stats.sts32 + 1 }
+      match sassLdsStsWidth op with
+      | .b128 => stats := { stats with sts128 := stats.sts128 + 1 }
+      | .b64  => stats := { stats with sts64 := stats.sts64 + 1 }
+      | .b16  => stats := { stats with sts16 := stats.sts16 + 1 }
+      | .b8   => stats := { stats with sts8 := stats.sts8 + 1 }
+      | _     => stats := { stats with sts32 := stats.sts32 + 1 }
     else if b == "LDSM" then stats := { stats with ldsm := stats.ldsm + 1 }
     else if b == "STSM" then stats := { stats with stsm := stats.stsm + 1 }
     else if b == "LDGSTS" then stats := { stats with ldgsts := stats.ldgsts + 1 }
@@ -1375,7 +1334,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"unresolved_sites\":{k.unresolvedSites}," ++
     s!"\"error_sites\":{k.errorSites}," ++
     s!"\"smem_sites_total\":{k.sites.size}," ++
-    s!"\"smem_sites_sliced\":{k.sites.size}," ++
+    s!"\"smem_sites_sliced\":{resolvedCnt}," ++
     s!"\"resolved_sites\":{resolvedCnt}," ++
     s!"\"smem_sites_bank_conflicts\":{k.conflictSites}," ++
     s!"\"smem_ops_b32\":{opsB32}," ++
@@ -1385,7 +1344,6 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"errors\":[{String.intercalate "," errJsons}]," ++
     s!"\"stats\":{statsJson}," ++
     s!"\"sites\":{sitesArr}," ++
-    s!"\"smem_site_reports\":{sitesArr}," ++
     s!"\"global_sites\":[{String.intercalate "," gJsons}]," ++
     s!"\"warnings\":[{String.intercalate "," warnJsons}]" ++
     "}"

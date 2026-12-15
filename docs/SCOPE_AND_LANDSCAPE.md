@@ -1,6 +1,6 @@
 # Scope & Related Tools
 
-TileCert is a zero-spec static verifier for **GPU memory layouts, hardware descriptors (TMA/TMEM), parametric swizzle/stride rules, and silicon-calibrated bank conflicts and coalescing** across NVIDIA PTX (`sm_80`–`sm_121a`), AMD CDNA3/CDNA4 machine assembly (`gfx942`/`gfx950`), and Triton `.ttgir`. It also synthesizes conflict-free swizzles, padding, and `∀`-quantified rules with kernel-checked Lean 4 proofs (no `sorry` or `native_decide`).
+TileCert is a zero-spec static verifier for **GPU memory layouts, hardware descriptors (TMA/TMEM), parametric swizzle/stride rules, and silicon-calibrated bank conflicts and coalescing** across NVIDIA PTX & compiled SASS (`sm_80`–`sm_121a`), AMD CDNA3/CDNA4 machine assembly (`gfx942`/`gfx950`), and Triton `.ttgir`. It also synthesizes conflict-free swizzles, padding, and `∀`-quantified rules with kernel-checked Lean 4 proofs (no `sorry` or `native_decide`).
 
 It does not try to be a full functional-correctness prover or a CTA weak-memory concurrency checker.
 
@@ -18,4 +18,4 @@ It does not try to be a full functional-correctness prover or a CTA weak-memory 
 
 - **Functional correctness & FP accuracy:** TileCert verifies memory-access properties, not that a GEMM or attention kernel computes the right values.
 - **CTA concurrency & synchronization protocols:** TileCert checks intra-warp/wavefront write collisions and basic TMEM wait hazards, not arbitrary multi-warp `mbarrier`, proxy-fence, or deadlock freedom.
-- **NVIDIA `ptxas` lowering & wall-clock speed:** PTX-to-SASS lowering is trusted on NVIDIA ([#18](https://github.com/djsaunde/tilecert/issues/18)); use `tilecert compare` and `audit-binary` SASS histograms to catch `ptxas` de-vectorization, and confirm wall-clock speedups with `ncu` or `rocprofv3` since a rewrite can add ALU or register pressure.
+- **Wall-clock speed & register/ALU trade-offs:** `audit-sass` closes the NVIDIA PTX-to-SASS gap by auditing final compiled `sm_80`–`sm_121a` machine instructions (`LDS`/`STS`/`LDSM`/`STSM`/`LDGSTS`/`ATOMS`, `LDS.64` splits, and `LDL`/`STL` spills), and `tilecert compare` checks before/after PTX or SASS for de-vectorization; still confirm wall-clock speedups with `ncu` or `rocprofv3` since a rewrite can add ALU or register pressure.

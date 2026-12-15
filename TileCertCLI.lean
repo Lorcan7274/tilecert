@@ -1910,10 +1910,11 @@ private def appendSassSuggestedFixCerts (certTxt : String) (kernels : Array Sass
   let body := String.intercalate "\n" thms.toList
   withImport.replace "end TileCert.Cert.Sass" (body ++ "end TileCert.Cert.Sass")
 
-private def sassCurrentFindingKeys (kernels : Array SassKernelResult) : List String := Id.run do
+private def sassCurrentFindingKeys (kernels : Array SassKernelResult) (hotOnly : Bool := false) : List String := Id.run do
   let mut keys : List String := []
   for k in kernels do
     for s in k.sites do
+      if hotOnly && !s.inLoop then continue
       if s.resolved && (s.maxWay > 1 || s.excessWavefronts > 0) then
         keys := keys ++ [s!"{k.name}|bank_conflict|{s.opcode}"]
       if s.misaligned then
@@ -2003,7 +2004,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
         IO.println s!"  [WARN] {w}"
     if let some cp := o.certOut then
       IO.println s!"EMITTED_CERT={cp}"
-  finishAuditExit o baseKeys? (sassCurrentFindingKeys kernels) hasErrors
+  finishAuditExit o baseKeys? (sassCurrentFindingKeys kernels o.hotOnly) hasErrors
 
 private def cmdAuditTtgir (args : List String) : IO UInt32 := do
   let mut filePath : Option String := none
