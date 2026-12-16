@@ -4,7 +4,7 @@ Static analyzer and Lean 4 verifier for GPU shared-memory layouts, swizzles, ban
 
 A native Lean 4 binary (`tilecert-lean`, built on Lean `v4.36.0` using `Init` and `Std` only, with no Mathlib, `sorry`, or `native_decide`) audits compiled NVIDIA PTX (`.ptx`), NVIDIA SASS (`.sass` from `cuobjdump --dump-sass` / `nvdisasm`), AMDGPU assembly (`.s`), and Triton/Gluon `.ttgir`. It can synthesize conflict-free rewrites and emit standalone `.lean` proof certificates.
 
-Read the write-up: **[Hunting GPU Memory Layout Bugs with Lean 4](https://djsaunde.github.io/tilecert.html)** (hardware-model calibration, AMD MI350X 32/64-bank findings, and upstream PR case studies).
+Blog: [Hunting GPU Memory Layout Bugs with Lean 4](https://djsaunde.github.io/tilecert.html).
 
 ## Quick Start
 
