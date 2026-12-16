@@ -2529,12 +2529,22 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
         b_sass = b_sass if isinstance(b_sass, dict) else None
         a_sass = a_sass if isinstance(a_sass, dict) else None
         sass_vec_regressed = False
+        sass_global_vec_regressed = False
         if b_sass and a_sass:
             b_sv = int(b_sass.get("lds_64", 0)) + int(b_sass.get("lds_128", 0)) + int(b_sass.get("sts_64", 0)) + int(b_sass.get("sts_128", 0))
             a_sv = int(a_sass.get("lds_64", 0)) + int(a_sass.get("lds_128", 0)) + int(a_sass.get("sts_64", 0)) + int(a_sass.get("sts_128", 0))
             b_s32 = int(b_sass.get("lds_32", 0)) + int(b_sass.get("sts_32", 0))
             a_s32 = int(a_sass.get("lds_32", 0)) + int(a_sass.get("sts_32", 0))
             sass_vec_regressed = (a_sv < b_sv) and (a_s32 > b_s32)
+            b_gv = int(b_sass.get("ldg_64", 0)) + int(b_sass.get("ldg_128", 0)) + int(b_sass.get("stg_64", 0)) + int(b_sass.get("stg_128", 0))
+            a_gv = int(a_sass.get("ldg_64", 0)) + int(a_sass.get("ldg_128", 0)) + int(a_sass.get("stg_64", 0)) + int(a_sass.get("stg_128", 0))
+            b_gn = int(b_sass.get("ldg_narrow", 0)) + int(b_sass.get("stg_narrow", 0)) + int(b_sass.get("ldg_32", 0)) + int(b_sass.get("stg_32", 0))
+            a_gn = int(a_sass.get("ldg_narrow", 0)) + int(a_sass.get("stg_narrow", 0)) + int(a_sass.get("ldg_32", 0)) + int(a_sass.get("stg_32", 0))
+            sass_global_vec_regressed = (a_gv < b_gv) and (a_gn > b_gn)
+
+        b_gdevec = int(bk.get("global_devec_bursts", 0))
+        a_gdevec = int(ak.get("global_devec_bursts", 0))
+        global_devec_reg = (a_gdevec > b_gdevec) or sass_global_vec_regressed
 
         vec_regressed = sass_vec_regressed or (
             (a_vec < b_vec) and (a_b32 > b_b32) and (a_wf >= b_wf)
@@ -2595,6 +2605,10 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
             regressions.append(
                 f"[VECTORIZATION REGRESSION] {nm}: ops(b32/b64/b128) {b_b32}/{b_b64}/{b_b128} -> {a_b32}/{a_b64}/{a_b128}"
             )
+        if global_devec_reg:
+            regressions.append(
+                f"[GLOBAL DE-VECTORIZATION REGRESSION] {nm}: global devec bursts {b_gdevec}->{a_gdevec}"
+            )
         if wr_reg:
             trap = " (2-sided buffer trap: loads improved while stores regressed)" if rd_improved else ""
             regressions.append(
@@ -2623,6 +2637,9 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
 
         if vec_regressed:
             status = "VECTORIZATION_REGRESSION"
+            any_regression = True
+        elif global_devec_reg:
+            status = "GLOBAL_DEVEC_REGRESSION"
             any_regression = True
         elif wr_reg:
             status = "STORE_REGRESSION"
@@ -2670,6 +2687,7 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
             "after_spills": a_spills,
             "new_errors": new_errs,
             "vectorization_regression": vec_regressed,
+            "global_devectorization_regression": global_devec_reg,
             "wavefront_regression": wf_regressed,
             "load_regression": rd_reg,
             "store_regression": wr_reg,

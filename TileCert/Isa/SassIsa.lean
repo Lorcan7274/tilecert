@@ -509,12 +509,16 @@ structure SassPatternStats where
   stsm       : Nat := 0
   ldgsts     : Nat := 0
   atoms      : Nat := 0
-  ldg32      : Nat := 0
-  ldg64      : Nat := 0
-  ldg128     : Nat := 0
-  stg32      : Nat := 0
-  stg64      : Nat := 0
-  stg128     : Nat := 0
+  ldgNarrow            : Nat := 0   -- LDG.E.{U8,S8,U16,S16} narrow global loads
+  ldg32                : Nat := 0
+  ldg64                : Nat := 0
+  ldg128               : Nat := 0
+  stgNarrow            : Nat := 0   -- STG.E.{U8,S8,U16,S16} narrow global stores
+  stg32                : Nat := 0
+  stg64                : Nat := 0
+  stg128               : Nat := 0
+  globalDevecBursts    : Nat := 0   -- >=4 contiguous same-base narrow global ops (vectorizable)
+  globalDevecHotBursts : Nat := 0   -- hot-loop global de-vectorization bursts
   ldlSpills  : Nat := 0   -- PATTERN-09: local-memory register spill loads
   stlSpills  : Nat := 0   -- PATTERN-09: local-memory register spill stores
   hotSpills  : Nat := 0   -- PATTERN-09: LDL/STL inside detected loops
@@ -2995,12 +2999,18 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
       else if b == "LDGSTS" then stats := { stats with ldgsts := stats.ldgsts + 1 }
       else if b == "ATOMS" || b == "REDS" then stats := { stats with atoms := stats.atoms + 1 }
       else if b == "LDG" then
-        if fastHasSub op ".128" then stats := { stats with ldg128 := stats.ldg128 + 1 }
+        if fastHasSub op ".128" || fastHasSub op ".256" then stats := { stats with ldg128 := stats.ldg128 + 1 }
         else if fastHasSub op ".64" then stats := { stats with ldg64 := stats.ldg64 + 1 }
+        else if fastHasSub op ".U8" || fastHasSub op ".S8" || fastHasSub op ".8" ||
+                fastHasSub op ".U16" || fastHasSub op ".S16" || fastHasSub op ".16" then
+          stats := { stats with ldgNarrow := stats.ldgNarrow + 1 }
         else stats := { stats with ldg32 := stats.ldg32 + 1 }
       else if b == "STG" then
-        if fastHasSub op ".128" then stats := { stats with stg128 := stats.stg128 + 1 }
+        if fastHasSub op ".128" || fastHasSub op ".256" then stats := { stats with stg128 := stats.stg128 + 1 }
         else if fastHasSub op ".64" then stats := { stats with stg64 := stats.stg64 + 1 }
+        else if fastHasSub op ".U8" || fastHasSub op ".S8" || fastHasSub op ".8" ||
+                fastHasSub op ".U16" || fastHasSub op ".S16" || fastHasSub op ".16" then
+          stats := { stats with stgNarrow := stats.stgNarrow + 1 }
         else stats := { stats with stg32 := stats.stg32 + 1 }
       else if b == "LDL" then
         stats := { stats with ldlSpills := stats.ldlSpills + 1,
@@ -3283,6 +3293,104 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
                 pFeas := pFeas.set! dstBlk (mergeIntoOpt pFeas[dstBlk]! pTaken)
           if falls && pFall.activeWarpMask != 0 && bi + 1 < numBlks then
             pFeas := pFeas.set! (bi + 1) (mergeIntoOpt pFeas[bi + 1]! pFall)
+
+  -- Detect same-base contiguous narrow global load/store bursts (`LDG`/`STG` <= 4B, >=4 adjacent offsets)
+  let parseGlobalBaseOff? (raw : String) : Option (Nat × Int) := Id.run do
+    let s := trimStr raw
+    let n := s.utf8ByteSize
+    let mut lb : Option Nat := none
+    let mut rb : Option Nat := none
+    for i in [0:n] do
+      let ch := fastByteAt s i
+      if ch == 91 then lb := some i
+      else if ch == 93 then rb := some i
+    let (some l, some r) := (lb, rb) | return none
+    if r ≤ l + 1 then return none
+    let inner := fastTrimSlice s (l + 1) r
+    let m := inner.utf8ByteSize
+    let mut baseReg? : Option Nat := none
+    let mut offAcc : Int := 0
+    let mut termStart := 0
+    let mut termNeg := false
+    let mut i := 0
+    while i ≤ m do
+      let isEnd := i == m
+      let ch := if isEnd then 0 else fastByteAt inner i
+      if isEnd || (i > termStart && (ch == 43 || ch == 45)) then
+        let tok := fastTrimSlice inner termStart i
+        if !tok.isEmpty then
+          match parseSassReg tok with
+          | some (.r rIdx) =>
+              if termNeg || baseReg?.isSome then return none
+              baseReg? := some rIdx
+          | some .rz | some .urz => pure ()
+          | some (.ur _) => return none
+          | none =>
+              match parseSassInt tok with
+              | some k => offAcc := offAcc + (if termNeg then -k else k)
+              | none => return none
+        termStart := i + 1
+        termNeg := (ch == 45)
+      i := i + 1
+    match baseReg? with
+    | some rIdx => some (rIdx, offAcc)
+    | none => none
+  let mut gDevecBursts : Nat := 0
+  let mut gDevecHotBursts : Nat := 0
+  for blk in blocks do
+    let mut gBursts : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) := {}
+    let flushEntries (entries : Array (Bool × Nat × Nat × Array (Int × Bool)))
+        (bCnt hCnt : Nat) (warns : Array String) : Nat × Nat × Array String := Id.run do
+      let mut bc := bCnt
+      let mut hc := hCnt
+      let mut ws := warns
+      for (isSt, bpl, rIdx, arr) in entries do
+        for (runLen, o0, oLast, isHot) in findContiguousAccessBursts bpl arr do
+          bc := bc + 1
+          if isHot then hc := hc + 1
+          let span := runLen * bpl
+          let tgtW := if span ≥ 16 then "b128" else if span ≥ 8 then "b64" else "b32"
+          let opNm := if isSt then "STG" else "LDG"
+          let hotTag := if isHot then " (hot loop)" else ""
+          ws := ws.push s!"GLOBAL-DEVEC{hotTag}: {runLen}x contiguous {bpl}B `{opNm}` on [R{rIdx}+{o0}..+{oLast}] ({span}B span; vectorizable to {tgtW})"
+      return (bc, hc, ws)
+    for ins in blk do
+      let deadG := match ins.guard with | some (true, _, 7) => true | _ => false
+      if deadG then continue
+      let b := ins.baseOp
+      let op := ins.opcode
+      if let some (isSt, bpl) := classifySassGlobalOp op b then
+        if bpl ≤ 4 then
+          if let some addrTok := ins.operands.find? (fun tok => fastHasSub tok "[") then
+            if let some (rIdx, off) := parseGlobalBaseOff? addrTok then
+              let key := (isSt, bpl, rIdx)
+              let prev := gBursts.getD key #[]
+              gBursts := gBursts.insert key (prev.push (off, pcInLoop loops ins.pc))
+      -- Flush any burst whose base register (or 64-bit pair high register) is overwritten
+      if !isNonRegWriteOp b then
+        let offP := skipPredPrefix ins.operands 0
+        if ins.operands.size > offP then
+          if let some (.r dstIdx) := parseSassReg ins.operands[offP]! then
+            let widthRegs : Nat :=
+              if fastHasSub op ".128" then 4
+              else if fastHasSub op ".64" || fastHasSub op ".WIDE" || b == "CS2R" then 2
+              else 1
+            let mut toFlush : Array (Bool × Nat × Nat × Array (Int × Bool)) := #[]
+            let mut nextMap : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) := {}
+            for ((isSt, bpl, br), arr) in gBursts.toList do
+              let overlaps := (br ≥ dstIdx && br < dstIdx + widthRegs) ||
+                              (br + 1 ≥ dstIdx && br + 1 < dstIdx + widthRegs)
+              if overlaps then toFlush := toFlush.push (isSt, bpl, br, arr)
+              else nextMap := nextMap.insert (isSt, bpl, br) arr
+            if !toFlush.isEmpty then
+              let (bc', hc', ws') := flushEntries toFlush gDevecBursts gDevecHotBursts warnings
+              gDevecBursts := bc'; gDevecHotBursts := hc'; warnings := ws'
+              gBursts := nextMap
+    if !gBursts.isEmpty then
+      let allEntries := gBursts.toList.toArray.map (fun ((isSt, bpl, br), arr) => (isSt, bpl, br, arr))
+      let (bc', hc', ws') := flushEntries allEntries gDevecBursts gDevecHotBursts warnings
+      gDevecBursts := bc'; gDevecHotBursts := hc'; warnings := ws'
+  stats := { stats with globalDevecBursts := gDevecBursts, globalDevecHotBursts := gDevecHotBursts }
 
   if stats.hotSpills > 0 then
     warnings := warnings.push s!"PATTERN-09: {stats.hotSpills} local-memory register spill op(s) (`LDL`/`STL`) inside detected loop(s)"
@@ -3651,14 +3759,15 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let resolvedTotal := resolvedConcrete + k.parametricSites.size
   let boundaryJson := jsonVerificationBoundary
     ["layout_bank_conflicts", "alignment", "write_race_idempotence", "known_bits_predicates", "tma_alignment", "wgmma_umma_descriptors", "tmem_bounds", "parametric_periodicity"]
-    ["hot_loop_ldl_stl_spills", "lds64_split_detection", "opcode_histograms"]
+    ["hot_loop_ldl_stl_spills", "lds64_split_detection", "global_devectorization", "opcode_histograms"]
   let statsJson :=
     "{" ++
     s!"\"lds_32\":{st.lds32},\"lds_64\":{st.lds64},\"lds_128\":{st.lds128}," ++
     s!"\"sts_32\":{st.sts32},\"sts_64\":{st.sts64},\"sts_128\":{st.sts128}," ++
     s!"\"ldsm\":{st.ldsm},\"stsm\":{st.stsm},\"ldgsts\":{st.ldgsts},\"atoms\":{st.atoms}," ++
-    s!"\"ldg_32\":{st.ldg32},\"ldg_64\":{st.ldg64},\"ldg_128\":{st.ldg128}," ++
-    s!"\"stg_32\":{st.stg32},\"stg_64\":{st.stg64},\"stg_128\":{st.stg128}," ++
+    s!"\"ldg_narrow\":{st.ldgNarrow},\"ldg_32\":{st.ldg32},\"ldg_64\":{st.ldg64},\"ldg_128\":{st.ldg128}," ++
+    s!"\"stg_narrow\":{st.stgNarrow},\"stg_32\":{st.stg32},\"stg_64\":{st.stg64},\"stg_128\":{st.stg128}," ++
+    s!"\"global_devec_bursts\":{st.globalDevecBursts},\"global_devec_hot_bursts\":{st.globalDevecHotBursts}," ++
     s!"\"ldl_spills\":{st.ldlSpills},\"stl_spills\":{st.stlSpills},\"hot_spills\":{st.hotSpills}," ++
     s!"\"mufu\":{st.mufuOps},\"local_calls\":{st.localCalls},\"mma\":{st.mmaOps},\"tma\":{st.tmaOps},\"tmem\":{st.tmemOps}" ++
     "}"
@@ -3672,6 +3781,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"conflicts\":{k.conflictSites}," ++
     s!"\"hot_conflicts\":{hotConflicts}," ++
     s!"\"hot_spills\":{st.hotSpills}," ++
+    s!"\"global_devec_bursts\":{st.globalDevecBursts}," ++
     s!"\"verification_boundary\":{boundaryJson}," ++
     s!"\"conflict_sites\":{k.conflictSites}," ++
     s!"\"unresolved_sites\":{k.unresolvedSites}," ++

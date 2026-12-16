@@ -150,6 +150,44 @@ def jsonVerificationBoundary (proved staticGuardrails : List String) : String :=
   "{\"proved\":" ++ jsonStrList proved ++
   ",\"static_guardrails\":" ++ jsonStrList staticGuardrails ++ "}"
 
+/-- Detect maximal contiguous same-base narrow memory-access runs from `(offset, inLoop)` entries
+    for an element stride `elemBytes` (`1`, `2`, or `4`). Returns `(runLen, startOff, endOff, anyInLoop)`
+    for every run with `runLen ≥ 4` that is either inside a loop (`anyInLoop`) or spans `≥ 8` bytes. -/
+def findContiguousAccessBursts (elemBytes : Nat) (entries : Array (Int × Bool)) :
+    Array (Nat × Int × Int × Bool) := Id.run do
+  if elemBytes == 0 || entries.size < 4 then return #[]
+  let sorted := entries.qsort (fun a b => a.1 < b.1)
+  let mut uniq : Array (Int × Bool) := Array.mkEmpty sorted.size
+  for (off, inLp) in sorted do
+    if !uniq.isEmpty && uniq[uniq.size - 1]!.1 == off then
+      let prev := uniq[uniq.size - 1]!
+      uniq := uniq.set! (uniq.size - 1) (off, prev.2 || inLp)
+    else
+      uniq := uniq.push (off, inLp)
+  if uniq.size < 4 then return #[]
+  let step : Int := Int.ofNat elemBytes
+  let mut out : Array (Nat × Int × Int × Bool) := #[]
+  let mut runStart := uniq[0]!.1
+  let mut runPrev := uniq[0]!.1
+  let mut runLen : Nat := 1
+  let mut runHot : Bool := uniq[0]!.2
+  for i in [1:uniq.size] do
+    let (o, h) := uniq[i]!
+    if o == runPrev + step then
+      runPrev := o
+      runLen := runLen + 1
+      runHot := runHot || h
+    else
+      if runLen ≥ 4 && (runHot || runLen * elemBytes ≥ 8) then
+        out := out.push (runLen, runStart, runPrev, runHot)
+      runStart := o
+      runPrev := o
+      runLen := 1
+      runHot := h
+  if runLen ≥ 4 && (runHot || runLen * elemBytes ≥ 8) then
+    out := out.push (runLen, runStart, runPrev, runHot)
+  return out
+
 /-- Neutralize Lean block-comment delimiters (`/-`, `-/`) inside generated doc comments. -/
 def sanitizeCommentStr (s : String) : String :=
   ((s.replace "-/" "- /").replace "/-" "/ -").replace "\r" " " |>.replace "\n" " "

@@ -1628,6 +1628,9 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
         findings := findings ++ [{ ruleId := "tilecert/bounds-violation", level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
       if k.scratchHotOps > 0 then
         findings := findings ++ [{ ruleId := "tilecert/hot-loop-spills", level := "warning", message := s!"{k.name}: {k.scratchHotOps} hot-loop scratch/spill op(s) ({k.scratchLoadOps} loads, {k.scratchStoreOps} stores, {k.scratchBytes}B private segment)", uri := defaultUri, line := 1 }]
+      for w in k.warnings do
+        if w.startsWith "GLOBAL-DEVEC" then
+          findings := findings ++ [{ ruleId := "tilecert/global-devectorization", level := "warning", message := s!"{k.name}: {w}", uri := defaultUri, line := 1 }]
     IO.println (emitSarifJson findings)
   else if o.jsonMode then
     let baseJson := auditAmdResultsToJson kernels
@@ -2018,7 +2021,11 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
           let msg := String.intercalate "; " tm.errors.toList
           findings := findings ++ [{ ruleId := "tilecert/tmem-error", level := "error", message := s!"{k.name}: SASS {tm.opcode} pc=0x{Nat.toDigits 16 tm.pc |> String.ofList} {msg}", uri := fUri, line := fLine }]
       for w in k.warnings do
-        findings := findings ++ [{ ruleId := "tilecert/sass-pattern", level := "note", message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
+        let (ruleId, lvl) :=
+          if w.startsWith "GLOBAL-DEVEC" then ("tilecert/global-devectorization", "warning")
+          else if w.startsWith "PATTERN-09" then ("tilecert/hot-loop-spills", "warning")
+          else ("tilecert/sass-pattern", "note")
+        findings := findings ++ [{ ruleId, level := lvl, message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
     IO.println (emitSarifJson findings)
   else if o.jsonMode then
     let kJsons := kernels.toList.map sassKernelToJson

@@ -1388,6 +1388,8 @@ structure AmdKernelResult where
   scratchLoadOps       : Nat := 0
   scratchStoreOps      : Nat := 0
   scratchHotOps        : Nat := 0
+  globalDevecBursts    : Nat := 0
+  globalDevecHotBursts : Nat := 0
   ldsSitesTotal        : Nat
   ldsSitesSliced       : Nat
   ldsSitesBcf          : Nat
@@ -4138,6 +4140,84 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
     parametricSites := parametricSites
   }, sawStaticWaveSkip)
 
+/-- Detect same-base contiguous narrow AMDGPU global load/store bursts (`global_load/store` <= 4B,
+    >= 4 adjacent offsets within one basic block without intervening base-register mutation). -/
+private def detectAmdGlobalDevecBursts (instrs : Array AmdInstr) (depths : Array Nat) :
+    Nat × Nat × Array String := Id.run do
+  let mut bursts : Nat := 0
+  let mut hotBursts : Nat := 0
+  let mut warns : Array String := #[]
+  let mut gBursts : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) := {}
+  let flushEntries (entries : Array (Bool × Nat × Nat × Array (Int × Bool)))
+      (bc hc : Nat) (ws : Array String) : Nat × Nat × Array String := Id.run do
+    let mut b := bc
+    let mut h := hc
+    let mut w := ws
+    for (isSt, eb, rk, arr) in entries do
+      for (runLen, o0, oLast, isHot) in findContiguousAccessBursts eb arr do
+        b := b + 1
+        if isHot then h := h + 1
+        let span := runLen * eb
+        let tgtW := if span ≥ 16 then "b128" else if span ≥ 8 then "b64" else "b32"
+        let opNm := if isSt then "global_store" else "global_load"
+        let regNm := if rk ≥ 1000 then s!"s{rk - 1000}" else s!"v{rk}"
+        let hotTag := if isHot then " (hot loop)" else ""
+        w := w.push s!"GLOBAL-DEVEC{hotTag}: {runLen}x contiguous {eb}B `{opNm}` on [{regNm}+{o0}..+{oLast}] ({span}B span; vectorizable to {tgtW})"
+    return (b, h, w)
+  let flushAll (m : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)))
+      (bc hc : Nat) (ws : Array String) : Nat × Nat × Array String :=
+    if m.isEmpty then (bc, hc, ws)
+    else
+      let arr := m.toList.toArray.map (fun ((isSt, eb, rk), a) => (isSt, eb, rk, a))
+      flushEntries arr bc hc ws
+  let flushRegRange (m : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)))
+      (kind : AmdRegKind) (lo hi : Nat) (bc hc : Nat) (ws : Array String) :
+      Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) × Nat × Nat × Array String := Id.run do
+    if m.isEmpty then return (m, bc, hc, ws)
+    let baseOff : Nat := match kind with | .vgpr => 0 | .sgpr => 1000
+    let kLo := baseOff + lo
+    let kHi := baseOff + hi
+    let mut toFlush : Array (Bool × Nat × Nat × Array (Int × Bool)) := #[]
+    let mut nextM : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) := {}
+    for ((isSt, eb, rk), arr) in m.toList do
+      -- 64-bit AMDGPU global base pointers occupy register pair `[rk : rk+1]`
+      let ov := (rk ≥ kLo && rk ≤ kHi) || (rk + 1 ≥ kLo && rk + 1 ≤ kHi)
+      if ov then toFlush := toFlush.push (isSt, eb, rk, arr)
+      else nextM := nextM.insert (isSt, eb, rk) arr
+    if toFlush.isEmpty then return (m, bc, hc, ws)
+    let (b', h', w') := flushEntries toFlush bc hc ws
+    return (nextM, b', h', w')
+  for pc in [0:instrs.size] do
+    let inLp := (depths.getD pc 0) > 0
+    match instrs[pc]! with
+    | .label _ | .branch _ =>
+        let (b', h', w') := flushAll gBursts bursts hotBursts warns
+        bursts := b'; hotBursts := h'; warns := w'; gBursts := {}
+    | .globalMem _ eb isStore addrOp off dstInv? =>
+        if eb ≤ 4 then
+          if let .reg r := addrOp then
+            let key := (isStore, eb, amdRegKey r)
+            let prev := gBursts.getD key #[]
+            gBursts := gBursts.insert key (prev.push (Int.ofNat off, inLp))
+        if !isStore then
+          if let some rng := dstInv? then
+            let (m', b', h', w') := flushRegRange gBursts rng.kind rng.lo rng.hi bursts hotBursts warns
+            gBursts := m'; bursts := b'; hotBursts := h'; warns := w'
+    | .mov dst _ | .mbcntLo dst | .mbcntHi dst _ | .readfirstlane dst _
+    | .laneShuffle _ dst _ _ _ | .binOp _ dst _ _ | .triOp _ dst _ _ _ =>
+        let (m', b', h', w') := flushRegRange gBursts dst.kind dst.idx dst.idx bursts hotBursts warns
+        gBursts := m'; bursts := b'; hotBursts := h'; warns := w'
+    | .permlaneSwap _ dst src =>
+        let (m1, b1, h1, w1) := flushRegRange gBursts dst.kind dst.idx dst.idx bursts hotBursts warns
+        let (m2, b2, h2, w2) := flushRegRange m1 src.kind src.idx src.idx b1 h1 w1
+        gBursts := m2; bursts := b2; hotBursts := h2; warns := w2
+    | .dsMem _ _ _ _ _ (some rng) | .scratch _ (some rng) | .invalidate rng =>
+        let (m', b', h', w') := flushRegRange gBursts rng.kind rng.lo rng.hi bursts hotBursts warns
+        gBursts := m'; bursts := b'; hotBursts := h'; warns := w'
+    | _ => pure ()
+  let (b', h', w') := flushAll gBursts bursts hotBursts warns
+  return (b', h', w')
+
 /-- Fast array-backed runtime audit of a single AMDGPU kernel (exact parity with `stepAmdInstr`
     and `fastMaskedAmdLdsStats`), with wave-specialization live-wavefront probing (`waveIdx = 0..7`),
     static LDS bounds, cross-`s_barrier` read-before-write, direct-to-LDS DMA, CDNA4 transpose,
@@ -4149,7 +4229,13 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     (alignedArgs : List (String × Nat) := []) : AmdKernelResult := Id.run do
   let instrs := lines.map parseAmdLine
   let loopInfo := computeLoopAnalysis instrs lines
-  let (res0, sawWaveSkip) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 0
+  let (gDevecB, gDevecHotB, gDevecWarns) := detectAmdGlobalDevecBursts instrs loopInfo.depths
+  let (res0Raw, sawWaveSkip) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 0
+  let res0 := { res0Raw with
+    globalDevecBursts := gDevecB,
+    globalDevecHotBursts := gDevecHotB,
+    warnings := res0Raw.warnings ++ gDevecWarns
+  }
   let hasDeadSite := res0.sites.any (fun s => s.activeLanes == 0)
   if !sawWaveSkip && !hasDeadSite then
     return res0
@@ -4567,7 +4653,7 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
   let resolvedTotal := k.ldsSitesSliced + k.parametricSites.size
   let boundaryJson := jsonVerificationBoundary
     ["cdna3_cdna4_lds_bank_conflicts", "alignment", "bounds", "exec_mask_pruning", "parametric_periodicity"]
-    ["hot_loop_scratch_spills"]
+    ["hot_loop_scratch_spills", "global_devectorization"]
   "{" ++ String.intercalate "," [
     s!"\"name\":{jsonStr k.name}",
     s!"\"arch\":{jsonStr (amdArchStr k.arch)}",
@@ -4577,6 +4663,7 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     s!"\"conflicts\":{k.ldsSitesConf}",
     s!"\"hot_conflicts\":{k.ldsSitesHotConf}",
     s!"\"hot_spills\":{k.scratchHotOps}",
+    s!"\"global_devec_bursts\":{k.globalDevecBursts}",
     s!"\"verification_boundary\":{boundaryJson}",
     s!"\"isa_lines\":{k.isaLines}",
     s!"\"static_lds_bytes\":{k.staticLdsBytes}",
