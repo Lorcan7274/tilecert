@@ -570,7 +570,7 @@ def test_findings_to_sarif_schema_and_locations():
 
 def _run_baseline_cli(*args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(REPO_ROOT) + (
+    env["PYTHONPATH"] = str(REPO_ROOT / "python") + (
         os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
     )
     return subprocess.run(

@@ -57,13 +57,6 @@ theorem sm90_sw128_ldmatrix_x4_all_cols (stage : Nat) (col : Fin 8) :
       (fun l => sm90Sw128Bytes.applyNat (stage * 1024 + (l.val % 8) * 128 + col.val * 16)) := by
   prove_bank_conflict_free
 
-/-- Same Hopper SM90 `SW128` `ldmatrix.x4` layout written with explicit inner-tile parentheses,
-    discharged in a **single one-line call** to `prove_bank_conflict_free`! -/
-theorem sm90_sw128_ldmatrix_x4_oneline (stage : Nat) (col : Fin 8) :
-    BankConflictFree .ldmatrix_x4
-      (fun l => sm90Sw128Bytes.applyNat (stage * 1024 + ((l.val % 8) * 128 + col.val * 16))) := by
-  prove_bank_conflict_free
-
 /-- **Hopper SM90 `SW64` (`Swizzle<2, 4, 3>`) `b128` tile:**
     8 lanes per quarter-warp read 2 consecutive 64B-wide rows × 4-row blocks (`64B` stride = 16 banks/row,
     4 distinct rows fill all 32 banks across 2 adjacent 16B columns = 2×4 = 8 lanes per phase),

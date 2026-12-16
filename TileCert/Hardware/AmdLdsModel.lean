@@ -155,10 +155,6 @@ end AmdLdsWidth
 @[inline] def amdWordAddr (byteAddr : Nat) (j : Nat) : Nat :=
   byteAddr / 4 + j
 
-/-- Architecture-level LDS bank index (`0..31` on CDNA3, `0..63` on CDNA4 wide path). -/
-@[inline] def amdBankOf (arch : AmdGpuArch) (byteAddr : Nat) (j : Nat) : Nat :=
-  amdWordAddr byteAddr j % arch.numBanks
-
 /-- Width-aware LDS bank index (`0..31` for CDNA3 and CDNA4 `b8/b16/b32`; `0..63` for CDNA4 `b64/b96/b128`). -/
 @[inline] def amdBankOfW (arch : AmdGpuArch) (w : AmdLdsWidth) (byteAddr : Nat) (j : Nat) : Nat :=
   amdWordAddr byteAddr j % w.effectiveBanks arch
@@ -239,18 +235,6 @@ def AmdPhaseConflictFree (arch : AmdGpuArch) (w : AmdLdsWidth)
 /-- Unmasked (full 64-lane wavefront) AMD LDS bank-conflict freedom across all phases. -/
 def AmdLdsConflictFree (arch : AmdGpuArch) (w : AmdLdsWidth) (addr : Fin 64 → Nat) : Prop :=
   ∀ p : Fin (w.numPhases arch), AmdPhaseConflictFree arch w addr p
-
-/-- Strict phase bank-injection (both bank-conflict-free AND intra-phase write-write
-    collision-free on `effectiveBanks`): distinct lane/word pairs never map to the same bank. -/
-def AmdPhaseStoreConflictFree (arch : AmdGpuArch) (w : AmdLdsWidth)
-    (addr : Fin 64 → Nat) (p : Fin (w.numPhases arch)) : Prop :=
-  ∀ (k1 k2 : Fin (w.lanesPerPhase arch)) (j1 j2 : Fin w.wordsPerLane),
-    amdBankOfW arch w (addr (w.phaseLane arch p k1)) j1.val =
-      amdBankOfW arch w (addr (w.phaseLane arch p k2)) j2.val →
-    k1 = k2 ∧ j1 = j2
-
-def AmdLdsStoreConflictFree (arch : AmdGpuArch) (w : AmdLdsWidth) (addr : Fin 64 → Nat) : Prop :=
-  ∀ p : Fin (w.numPhases arch), AmdPhaseStoreConflictFree arch w addr p
 
 /-! ### Verified Single-Pass `O(lanes × words)` AMD Runtime Evaluator & Soundness Equivalence -/
 
@@ -975,10 +959,6 @@ def fastMaskedAmdLdsWriteCollisionStats (w : AmdLdsWidth) (mask : Nat) (addr : F
 
 /-! ### AMD Global L1/TCC Cache-Line Coalescing Model (`64B` CDNA3 / `128B` CDNA4) -/
 
-private def insertUniqueAmd (x : Nat) : List Nat → List Nat
-  | [] => [x]
-  | y :: ys => if x == y then y :: ys else y :: insertUniqueAmd x ys
-
 /-- CDNA3 global L1/TCC cache-line size in bytes (64B). -/
 abbrev amdCacheLineBytes : Nat := 64
 
@@ -998,7 +978,7 @@ def amdTouchedCacheLinesWith (lineBytes bytesPerLane : Nat) (addr : Fin 64 → N
           let rec loopLine (i : Nat) (lAcc : List Nat) : List Nat :=
             match i with
             | 0 => lAcc
-            | i' + 1 => loopLine i' (insertUniqueAmd (s0 + i') lAcc)
+            | i' + 1 => loopLine i' (insertUnique (s0 + i') lAcc)
           loopLane k' (loopLine span acc)
         else acc
     loopLane 64 []
@@ -1019,16 +999,6 @@ def amdTouchedCacheLines (bytesPerLane : Nat) (addr : Fin 64 → Nat) : List Nat
 
 def amdDistinctCacheLines64 (bytesPerLane : Nat) (addr : Fin 64 → Nat) : Nat :=
   (amdTouchedCacheLines bytesPerLane addr).length
-
-def amdOptimalCacheLines64 (bytesPerLane : Nat) : Nat :=
-  (64 * bytesPerLane + amdCacheLineBytes - 1) / amdCacheLineBytes
-
-def AmdCoalesced64 (bytesPerLane maxLines : Nat) (addr : Fin 64 → Nat) : Prop :=
-  amdDistinctCacheLines64 bytesPerLane addr ≤ maxLines
-
-instance instDecidableAmdCoalesced64 (bytesPerLane maxLines : Nat) (addr : Fin 64 → Nat) :
-    Decidable (AmdCoalesced64 bytesPerLane maxLines addr) :=
-  inferInstanceAs (Decidable (amdDistinctCacheLines64 bytesPerLane addr ≤ maxLines))
 
 /-- Silicon-validated global coalescing benchmarks:
     - 64B L1/TCP lines (CDNA3): `u32 = 4`, `u128 = 16`, `stride-64B = 64`
@@ -1287,7 +1257,7 @@ theorem amdPeriod256_mul_mod (s : Nat) : (amdPeriod256 s * s) % 256 = 0 := by
     rw [hmul]
     omega
 
-private theorem amdLds_add_const_mul_256 (arch : AmdGpuArch) (kind : AccessKind)
+theorem maskedAmdLdsConflictFree_add_const_mul_256 (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (addr : Fin 64 → Nat) (c : Nat) :
     MaskedAmdLdsConflictFree arch kind w mask (fun l => addr l + 256 * c) ↔
       MaskedAmdLdsConflictFree arch kind w mask addr := by
@@ -1367,7 +1337,7 @@ theorem maskedAmdLdsConflictFree_multiAffine_forall (arch : AmdGpuArch) (kind : 
       Nat.mul_add 256 _ _
     rw [h1, h2, hstMod, hc]
     omega
-  rw [hfun, amdLds_add_const_mul_256]
+  rw [hfun, maskedAmdLdsConflictFree_add_const_mul_256]
   exact hfin (k1 % P1) (Nat.mod_lt k1 hP1pos) (k2 % P2) (Nat.mod_lt k2 hP2pos)
     (stage % N) (Nat.mod_lt stage hN)
 
@@ -1492,47 +1462,6 @@ theorem amdBufferLoadLds_cdna3_cdna4_bcf (arch : AmdGpuArch) (m0Base immOff : Na
 
 /-! ### CDNA4 (`gfx950`) Transpose Load (`ds_read_b64_tr_*` / `ds_read_b96_tr_b6`) Model -/
 
-/-- CDNA4 (`gfx950`) hardware LDS transpose load instruction kinds. -/
-inductive AmdTransposeKind where
-  | tr16_b64  -- `ds_read_b64_tr_b16` / `ds_load_tr16_b64` (4×4 b16 transpose, 8B/lane)
-  | tr8_b64   -- `ds_read_b64_tr_b8`  / `ds_load_tr8_b64`  (8×8 b8 transpose, 8B/lane)
-  | tr4_b64   -- `ds_read_b64_tr_b4`  / `ds_load_tr4_b64`  (16×16 b4 transpose, 8B/lane)
-  | tr6_b96   -- `ds_read_b96_tr_b6`  / `ds_load_tr6_b96`  (16×16 b6 transpose, 12B/lane)
-  deriving Repr, BEq, DecidableEq
-
-namespace AmdTransposeKind
-
-/-- Element bit-width transposed by the CDNA4 LDS transpose instruction. -/
-def elemBits : AmdTransposeKind → Nat
-  | .tr16_b64 => 16
-  | .tr8_b64  => 8
-  | .tr4_b64  => 4
-  | .tr6_b96  => 6
-
-/-- Number of cooperating lanes in each hardware sub-tile transpose group. -/
-def groupLanes : AmdTransposeKind → Nat
-  | .tr16_b64 => 4
-  | .tr8_b64  => 8
-  | .tr4_b64  => 16
-  | .tr6_b96  => 16
-
-/-- Number of bytes read from LDS per lane. -/
-def bytesPerLane : AmdTransposeKind → Nat
-  | .tr16_b64 | .tr8_b64 | .tr4_b64 => 8
-  | .tr6_b96                        => 12
-
-/-- Underlying `AmdLdsWidth` for CDNA4 bank-conflict phasing. -/
-def ldsWidth : AmdTransposeKind → AmdLdsWidth
-  | .tr16_b64 | .tr8_b64 | .tr4_b64 => .b64
-  | .tr6_b96                        => .b96
-
-/-- Destination MFMA operand width in bits per lane (`64` for `b64`, `96` for `b96`). -/
-def mfmaOperandWidth : AmdTransposeKind → Nat
-  | .tr16_b64 | .tr8_b64 | .tr4_b64 => 64
-  | .tr6_b96                        => 96
-
-end AmdTransposeKind
-
 /-- CDNA4 64-bank 256B-cycle byte-space swizzle `Swizzle<4, 4, 4>`. -/
 def cdna4Sw444Bytes : Swizzle := ⟨4, 4, 4⟩
 
@@ -1643,7 +1572,7 @@ theorem maskedAmdLdsConflictFree_affineList_of_check (arch : AmdGpuArch) (kind :
             dsimp only [affineDot]
             rw [hks]
             omega
-          rw [hfun, amdLds_add_const_mul_256]
+          rw [hfun, maskedAmdLdsConflictFree_add_const_mul_256]
           exact ih (fun l => addr l + (k % p) * s)
             (hchk (k % p) (List.mem_range.mpr (Nat.mod_lt k hp))) kt
 

@@ -8,8 +8,8 @@
   - **Python CuTe DSL** (`cute.make_layout`, `Layout`, `cute.make_swizzle`, `Swizzle`,
     `cute.make_composed_layout`, `cute.composition`, `ComposedLayout`, `upcast`/`downcast`).
 
-  All functions are total (structurally terminating / fuel-bounded) so kernel-checked
-  `decide` proofs execute directly with zero `sorry` and zero `native_decide`.
+  All functions are total (structurally terminating / fuel-bounded) with zero `sorry`
+  and zero `native_decide`.
 -/
 
 import TileCert.Bridge.Ast
@@ -112,19 +112,6 @@ def tokenize (s : String) : Except String (List Token) :=
 
 /-! ### Recursive-Descent Parser -/
 
-instance {ε α : Type} [DecidableEq ε] [DecidableEq α] : DecidableEq (Except ε α) := fun a b =>
-  match a, b with
-  | .ok x, .ok y =>
-      match decEq x y with
-      | isTrue h => isTrue (by rw [h])
-      | isFalse h => isFalse (by intro heq; cases heq; exact h rfl)
-  | .error e1, .error e2 =>
-      match decEq e1 e2 with
-      | isTrue h => isTrue (by rw [h])
-      | isFalse h => isFalse (by intro heq; cases heq; exact h rfl)
-  | .ok _, .error _ => isFalse (by intro h; cases h)
-  | .error _, .ok _ => isFalse (by intro h; cases h)
-
 abbrev ParseResult (α : Type) := Except String (α × List Token)
 
 private def skipOptionalBraces : List Token → List Token
@@ -212,9 +199,10 @@ private def parseNatAtomAux (fuel : Nat) (toks : List Token) : ParseResult Nat :
       else .error s!"expected non-negative integer, got {v}"
   | .error e => .error e
 
-private def parseShapeListAux (parseOne : List Token → ParseResult Shape) :
-    Nat → Token → List Token → List Shape → ParseResult (List Shape × Bool)
-  | 0, _, _, _ => .error "parser fuel exhausted in shape list"
+private def parseDelimitedListAux {α : Type} (label : String)
+    (parseOne : List Token → ParseResult α) :
+    Nat → Token → List Token → List α → ParseResult (List α × Bool)
+  | 0, _, _, _ => .error s!"parser fuel exhausted in {label} list"
   | fuel + 1, closeTok, toks, acc =>
       match toks with
       | tok :: rest =>
@@ -230,50 +218,22 @@ private def parseShapeListAux (parseOne : List Token → ParseResult Shape) :
                         if t2 == closeTok then
                           .ok (((elem :: acc).reverse, true), rest3)
                         else
-                          parseShapeListAux parseOne fuel closeTok rest2 (elem :: acc)
+                          parseDelimitedListAux label parseOne fuel closeTok rest2 (elem :: acc)
                     | [] => .error "unexpected end of input after ','"
                 | t2 :: rest2 =>
                     if t2 == closeTok then
                       .ok (((elem :: acc).reverse, acc.length > 0), rest2)
                     else
-                      .error "expected ',' or closing delimiter in Shape"
-                | [] => .error "unexpected end of input in Shape"
-      | [] => .error "unexpected end of input in Shape"
-
-private def parseStrideListAux (parseOne : List Token → ParseResult Stride) :
-    Nat → Token → List Token → List Stride → ParseResult (List Stride × Bool)
-  | 0, _, _, _ => .error "parser fuel exhausted in stride list"
-  | fuel + 1, closeTok, toks, acc =>
-      match toks with
-      | tok :: rest =>
-          if tok == closeTok then .ok ((acc.reverse, false), rest)
-          else
-            match parseOne toks with
-            | .error e => .error e
-            | .ok (elem, rest1) =>
-                match rest1 with
-                | .comma :: rest2 =>
-                    match rest2 with
-                    | t2 :: rest3 =>
-                        if t2 == closeTok then
-                          .ok (((elem :: acc).reverse, true), rest3)
-                        else
-                          parseStrideListAux parseOne fuel closeTok rest2 (elem :: acc)
-                    | [] => .error "unexpected end of input after ','"
-                | t2 :: rest2 =>
-                    if t2 == closeTok then
-                      .ok (((elem :: acc).reverse, acc.length > 0), rest2)
-                    else
-                      .error "expected ',' or closing delimiter in Stride"
-                | [] => .error "unexpected end of input in Stride"
-      | [] => .error "unexpected end of input in Stride"
+                      .error s!"expected ',' or closing delimiter in {label}"
+                | [] => .error s!"unexpected end of input in {label}"
+      | [] => .error s!"unexpected end of input in {label}"
 
 /-- Parse a hierarchical `Shape` in either Python tuple syntax `(8, (2, 32))` or
     CUTLASS C++20 `Shape<_8, _64>` / `Shape<Shape<_2, _4>, _64>` syntax. -/
 private def parseShapeAux : Nat → List Token → ParseResult Shape
   | 0, _ => .error "parser fuel exhausted in Shape"
   | fuel + 1, .lParen :: rest =>
-      match parseShapeListAux (parseShapeAux fuel) (fuel + 1) .rParen rest [] with
+      match parseDelimitedListAux "Shape" (parseShapeAux fuel) (fuel + 1) .rParen rest [] with
       | .ok (([single], false), rest') => .ok (single, rest')
       | .ok ((elems, _), rest') => .ok (.tuple elems, rest')
       | .error e => .error e
@@ -284,11 +244,11 @@ private def parseShapeAux : Nat → List Token → ParseResult Shape
           if base == "Shape" || base == "Tuple" || base == "make_shape" then
             match rest with
             | .lAngle :: rest1 =>
-                match parseShapeListAux (parseShapeAux fuel) (fuel + 1) .rAngle rest1 [] with
+                match parseDelimitedListAux "Shape" (parseShapeAux fuel) (fuel + 1) .rAngle rest1 [] with
                 | .ok ((elems, _), rest2) => .ok (.tuple elems, skipOptionalBraces rest2)
                 | .error e => .error e
             | .lParen :: rest1 =>
-                match parseShapeListAux (parseShapeAux fuel) (fuel + 1) .rParen rest1 [] with
+                match parseDelimitedListAux "Shape" (parseShapeAux fuel) (fuel + 1) .rParen rest1 [] with
                 | .ok ((elems, _), rest2) => .ok (.tuple elems, rest2)
                 | .error e => .error e
             | _ => .error s!"expected '<' or '(' after '{base}'"
@@ -306,7 +266,7 @@ private def parseShapeAux : Nat → List Token → ParseResult Shape
 private def parseStrideAux : Nat → List Token → ParseResult Stride
   | 0, _ => .error "parser fuel exhausted in Stride"
   | fuel + 1, .lParen :: rest =>
-      match parseStrideListAux (parseStrideAux fuel) (fuel + 1) .rParen rest [] with
+      match parseDelimitedListAux "Stride" (parseStrideAux fuel) (fuel + 1) .rParen rest [] with
       | .ok (([single], false), rest') => .ok (single, rest')
       | .ok ((elems, _), rest') => .ok (.tuple elems, rest')
       | .error e => .error e
@@ -317,11 +277,11 @@ private def parseStrideAux : Nat → List Token → ParseResult Stride
           if base == "Stride" || base == "Tuple" || base == "make_stride" then
             match rest with
             | .lAngle :: rest1 =>
-                match parseStrideListAux (parseStrideAux fuel) (fuel + 1) .rAngle rest1 [] with
+                match parseDelimitedListAux "Stride" (parseStrideAux fuel) (fuel + 1) .rAngle rest1 [] with
                 | .ok ((elems, _), rest2) => .ok (.tuple elems, skipOptionalBraces rest2)
                 | .error e => .error e
             | .lParen :: rest1 =>
-                match parseStrideListAux (parseStrideAux fuel) (fuel + 1) .rParen rest1 [] with
+                match parseDelimitedListAux "Stride" (parseStrideAux fuel) (fuel + 1) .rParen rest1 [] with
                 | .ok ((elems, _), rest2) => .ok (.tuple elems, rest2)
                 | .error e => .error e
             | _ => .error s!"expected '<' or '(' after '{base}'"
@@ -586,45 +546,39 @@ private def parseInlineInt : List Token → Option (Int × List Token)
   | .minus :: .nat n :: rest => some (-(Int.ofNat n), rest)
   | _ => none
 
+private def parseInlineSwizzleArgs (closeTok : Token) (rest : List Token) :
+    Option (Int × Int × Int × List Token) := do
+  let (bInt, r0) ← parseInlineInt rest
+  let .comma :: r1 := r0 | none
+  let (mInt, r2) ← parseInlineInt r1
+  let .comma :: r3 := r2 | none
+  let (sInt, r4) ← parseInlineInt r3
+  let t :: tail := r4 | none
+  if t == closeTok then some (bInt, mInt, sInt, tail) else none
+
 /-- Extract concrete inline `Swizzle<B, M, S>` (C++) and `make_swizzle(B, M, S)` (Python)
     literals from a single source line when a full declaration wasn't already matched. -/
 private def extractInlineSwizzlesFromToks (lineNum : Nat) : Nat → List Token → List NamedLayout
   | 0, _ => []
   | _, [] => []
-  | fuel + 1, .ident "Swizzle" :: .lAngle :: rest =>
-      match parseInlineInt rest with
-      | some (bInt, .comma :: r1) =>
-          match parseInlineInt r1 with
-          | some (mInt, .comma :: r2) =>
-              match parseInlineInt r2 with
-              | some (sInt, .rAngle :: tail) =>
-                  if 0 ≤ bInt && 0 ≤ mInt then
-                    let sw : Swizzle := ⟨bInt.toNat, mInt.toNat, sInt⟩
-                    { name := s!"inline_Swizzle_{bInt}_{mInt}_{sInt}",
-                      sourceKind := "cpp", expr := .swizzle sw, line := lineNum } ::
-                      extractInlineSwizzlesFromToks lineNum fuel tail
-                  else
-                    extractInlineSwizzlesFromToks lineNum fuel tail
-              | _ => extractInlineSwizzlesFromToks lineNum fuel rest
-          | _ => extractInlineSwizzlesFromToks lineNum fuel rest
-      | _ => extractInlineSwizzlesFromToks lineNum fuel rest
-  | fuel + 1, .ident "make_swizzle" :: .lParen :: rest =>
-      match parseInlineInt rest with
-      | some (bInt, .comma :: r1) =>
-          match parseInlineInt r1 with
-          | some (mInt, .comma :: r2) =>
-              match parseInlineInt r2 with
-              | some (sInt, .rParen :: tail) =>
-                  if 0 ≤ bInt && 0 ≤ mInt then
-                    let sw : Swizzle := ⟨bInt.toNat, mInt.toNat, sInt⟩
-                    { name := s!"inline_make_swizzle_{bInt}_{mInt}_{sInt}",
-                      sourceKind := "python", expr := .swizzle sw, line := lineNum } ::
-                      extractInlineSwizzlesFromToks lineNum fuel tail
-                  else
-                    extractInlineSwizzlesFromToks lineNum fuel tail
-              | _ => extractInlineSwizzlesFromToks lineNum fuel rest
-          | _ => extractInlineSwizzlesFromToks lineNum fuel rest
-      | _ => extractInlineSwizzlesFromToks lineNum fuel rest
+  | fuel + 1, tok :: openTok :: rest =>
+      let spec? : Option (Token × String × String) :=
+        match tok, openTok with
+        | .ident "Swizzle", .lAngle => some (.rAngle, "Swizzle", "cpp")
+        | .ident "make_swizzle", .lParen => some (.rParen, "make_swizzle", "python")
+        | _, _ => none
+      match spec? with
+      | some (closeTok, prefixName, srcKind) =>
+          match parseInlineSwizzleArgs closeTok rest with
+          | some (bInt, mInt, sInt, tail) =>
+              if 0 ≤ bInt && 0 ≤ mInt then
+                { name := s!"inline_{prefixName}_{bInt}_{mInt}_{sInt}",
+                  sourceKind := srcKind, expr := .swizzle ⟨bInt.toNat, mInt.toNat, sInt⟩, line := lineNum } ::
+                  extractInlineSwizzlesFromToks lineNum fuel tail
+              else
+                extractInlineSwizzlesFromToks lineNum fuel tail
+          | none => extractInlineSwizzlesFromToks lineNum fuel rest
+      | none => extractInlineSwizzlesFromToks lineNum fuel (openTok :: rest)
   | fuel + 1, _ :: rest => extractInlineSwizzlesFromToks lineNum fuel rest
 
 private def extractInlineSwizzles (lineNum : Nat) (clean : String) : List NamedLayout :=

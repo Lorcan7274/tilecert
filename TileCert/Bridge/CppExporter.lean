@@ -34,12 +34,6 @@ structure ExportCert where
 def ExportCert.isVerified (cert : ExportCert) : Bool :=
   cert.swizzleValid && cert.bankConflictFree
 
-/-- Join a list of strings with `sep` (pure structural recursion for fast kernel reduction). -/
-private def joinWith (sep : String) : List String → String
-  | [] => ""
-  | [x] => x
-  | x :: xs => x ++ sep ++ joinWith sep xs
-
 /-- Emit a CUTLASS `cute::Int<N>` static natural constant. -/
 def emitNatInt (n : Nat) : String :=
   "cute::Int<" ++ toString n ++ ">"
@@ -52,7 +46,7 @@ mutual
   /-- Recursively emit a CUTLASS `cute::Shape<...>` type expression from an `HTuple Nat`. -/
   def emitShape : Shape → String
     | .atom n => emitNatInt n
-    | .tuple xs => "cute::Shape<" ++ joinWith ", " (emitShapeList xs) ++ ">"
+    | .tuple xs => "cute::Shape<" ++ String.intercalate ", " (emitShapeList xs) ++ ">"
 
   def emitShapeList : List Shape → List String
     | [] => []
@@ -63,7 +57,7 @@ mutual
   /-- Recursively emit a CUTLASS `cute::Stride<...>` type expression from an `HTuple Int`. -/
   def emitStride : Stride → String
     | .atom d => emitSignedInt d
-    | .tuple xs => "cute::Stride<" ++ joinWith ", " (emitStrideList xs) ++ ">"
+    | .tuple xs => "cute::Stride<" ++ String.intercalate ", " (emitStrideList xs) ++ ">"
 
   def emitStrideList : List Stride → List String
     | [] => []
@@ -91,10 +85,7 @@ private def boolStr (b : Bool) : String :=
   if b then "true" else "false"
 
 private def emitSwizzleAbsExpr (s : Int) : String :=
-  if s < 0 then
-    "(" ++ toString s ++ " < 0 ? -(" ++ toString s ++ ") : " ++ toString s ++ ")"
-  else
-    "(" ++ toString s ++ " < 0 ? -" ++ toString s ++ " : " ++ toString s ++ ")"
+  "(" ++ toString s ++ " < 0 ? -(" ++ toString s ++ ") : " ++ toString s ++ ")"
 
 /-- Build the serialized certificate string embedded as `<Name>_certificate`. -/
 def formatCertificateString (name : String) (L : SwizzledLayout) (cert : ExportCert) : String :=
@@ -161,6 +152,6 @@ def exportHeader (name : String) (L : SwizzledLayout) (cert : ExportCert) : Stri
     "}  // namespace cute_lean",
     ""
   ]
-  joinWith "\n" lines
+  String.intercalate "\n" lines
 
 end TileCert.Bridge

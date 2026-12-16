@@ -43,43 +43,6 @@ open TileCert.Hardware
 
 /-! ### 1. Bitwise, `UInt32`, and Exact Bank-Congruence Foundations -/
 
-private theorem nat_testBit_false_of_lt {n i : Nat} (h : n < 2 ^ i) : n.testBit i = false := by
-  rw [Nat.testBit_eq_decide_div_mod_eq, Nat.div_eq_of_lt h]
-  decide
-
-private theorem nat_testBit_add_pow2_aligned (base a k i : Nat)
-    (halign : base % 2 ^ k = 0) (ha : a < 2 ^ k) :
-    (base + a).testBit i = if i < k then a.testBit i else base.testBit i := by
-  obtain ⟨q, rfl⟩ : ∃ q, base = q * 2 ^ k := ⟨base / 2 ^ k, by
-    have := Nat.div_add_mod base (2 ^ k)
-    rw [halign, Nat.add_zero, Nat.mul_comm] at this
-    exact this.symm⟩
-  rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq,
-      Nat.testBit_eq_decide_div_mod_eq]
-  by_cases hi : i < k
-  · simp only [hi, ↓reduceIte]
-    obtain ⟨d, rfl⟩ : ∃ d, k = i + 1 + d := ⟨k - i - 1, by omega⟩
-    have hpow : 2 ^ (i + 1 + d) = (2 * 2 ^ d) * 2 ^ i := by
-      rw [Nat.pow_add, Nat.pow_add, Nat.pow_one]
-      ac_rfl
-    have hdiv : (q * 2 ^ (i + 1 + d) + a) / 2 ^ i = q * (2 * 2 ^ d) + a / 2 ^ i := by
-      rw [hpow, ← Nat.mul_assoc, Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.two_pow_pos i),
-          Nat.add_comm]
-    have heven : (q * (2 * 2 ^ d)) % 2 = 0 := by
-      have : q * (2 * 2 ^ d) = 2 * (q * 2 ^ d) := by ac_rfl
-      rw [this]
-      omega
-    rw [hdiv]
-    congr 2
-    omega
-  · simp only [hi, ↓reduceIte]
-    obtain ⟨d, rfl⟩ : ∃ d, i = k + d := ⟨i - k, by omega⟩
-    have hdiv1 : (q * 2 ^ k + a) / 2 ^ k = q := by
-      rw [Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.two_pow_pos k), Nat.div_eq_of_lt ha,
-          Nat.zero_add]
-    have hdiv2 : (q * 2 ^ k) / 2 ^ k = q := Nat.mul_div_cancel q (Nat.two_pow_pos k)
-    rw [Nat.pow_add, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, hdiv1, hdiv2]
-
 private theorem nat_xor_lt_pow2 {a b k : Nat} (ha : a < 2 ^ k) (hb : b < 2 ^ k) :
     (a ^^^ b) < 2 ^ k := by
   have heq : (a ^^^ b) = (a ^^^ b) % 2 ^ k := by
@@ -89,8 +52,8 @@ private theorem nat_xor_lt_pow2 {a b k : Nat} (ha : a < 2 ^ k) (hb : b < 2 ^ k) 
     by_cases hi : i < k
     · simp [hi]
     · have hle : 2 ^ k ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-      have ha' : a.testBit i = false := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le ha hle)
-      have hb' : b.testBit i = false := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le hb hle)
+      have ha' : a.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha hle)
+      have hb' : b.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb hle)
       simp [hi, Nat.testBit_xor, ha', hb']
   rw [heq]
   exact Nat.mod_lt _ (Nat.two_pow_pos k)
@@ -104,8 +67,8 @@ private theorem nat_or_lt_pow2 {a b k : Nat} (ha : a < 2 ^ k) (hb : b < 2 ^ k) :
     by_cases hi : i < k
     · simp [hi]
     · have hle : 2 ^ k ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-      have ha' : a.testBit i = false := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le ha hle)
-      have hb' : b.testBit i = false := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le hb hle)
+      have ha' : a.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha hle)
+      have hb' : b.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb hle)
       simp [hi, Nat.testBit_or, ha', hb']
   rw [heq]
   exact Nat.mod_lt _ (Nat.two_pow_pos k)
@@ -213,7 +176,7 @@ theorem uint32_and_add_aligned (a m base : UInt32) (k : Nat)
       rw [Nat.testBit_mod_two_pow]; simp [hi]
     rw [← h1, hmod, h2]
   · have hle : 2 ^ k ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-    have hm0 : m.toNat.testBit i = false := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le hm hle)
+    have hm0 : m.toNat.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hm hle)
     simp [hm0]
 
 /-- XORing a `2^k`-aligned base-shifted `UInt32` (with low offset `< 2^k`) with a swizzle mask
@@ -234,12 +197,12 @@ theorem uint32_xor_add_aligned (a b base : UInt32) (k : Nat)
       Nat.add_comm a.toNat base.toNat, Nat.add_comm (a.toNat ^^^ b.toNat) base.toNat]
   apply Nat.eq_of_testBit_eq
   intro i
-  rw [Nat.testBit_xor, nat_testBit_add_pow2_aligned base.toNat a.toNat k i halign ha,
-      nat_testBit_add_pow2_aligned base.toNat (a.toNat ^^^ b.toNat) k i halign hxorLt]
+  rw [Nat.testBit_xor, testBit_add_pow2_aligned base.toNat a.toNat k i halign ha,
+      testBit_add_pow2_aligned base.toNat (a.toNat ^^^ b.toNat) k i halign hxorLt]
   by_cases hi : i < k
   · simp [hi, Nat.testBit_xor]
   · have hle : 2 ^ k ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-    have hb0 : b.toNat.testBit i = false := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le hb hle)
+    have hb0 : b.toNat.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb hle)
     simp [hi, hb0]
 
 /-- Bitwise OR with a low operand `< 2^k` commutes with a `2^k`-aligned base shift when the
@@ -260,12 +223,12 @@ theorem uint32_or_add_aligned (a b base : UInt32) (k : Nat)
       Nat.add_comm a.toNat base.toNat, Nat.add_comm (a.toNat ||| b.toNat) base.toNat]
   apply Nat.eq_of_testBit_eq
   intro i
-  rw [Nat.testBit_or, nat_testBit_add_pow2_aligned base.toNat a.toNat k i halign ha,
-      nat_testBit_add_pow2_aligned base.toNat (a.toNat ||| b.toNat) k i halign horLt]
+  rw [Nat.testBit_or, testBit_add_pow2_aligned base.toNat a.toNat k i halign ha,
+      testBit_add_pow2_aligned base.toNat (a.toNat ||| b.toNat) k i halign horLt]
   by_cases hi : i < k
   · simp [hi, Nat.testBit_or]
   · have hle : 2 ^ k ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-    have hb0 : b.toNat.testBit i = false := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le hb hle)
+    have hb0 : b.toNat.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb hle)
     simp [hi, hb0]
 
 /-! #### Exact Bank-Congruence vs. Naive Modulo-128 Counterexample -/
@@ -291,18 +254,6 @@ theorem naive_mod128_congruence_unsound :
   · intro h
     have hc := (checkMaskedBankConflictFree_eq_true_iff .load .b32 fullWarpMask32 _).mpr h
     exact absurd hc (by decide)
-
-/-- Lane-uniform 128B-aligned shift invariance for NVIDIA SMEM (`MaskedBankConflictFree`). -/
-theorem maskedBankConflictFree_add_aligned128 (kind : AccessKind) (w : AccessWidth)
-    (mask : Nat) (addr : Fin 32 → Nat) (baseOff : Nat)
-    (halign : baseOff % 128 = 0) :
-    MaskedBankConflictFree kind w mask (fun l => addr l + baseOff) ↔
-      MaskedBankConflictFree kind w mask addr := by
-  have hbase : baseOff = 128 * (baseOff / 128) := by omega
-  have hfun : (fun l => addr l + baseOff) = (fun l => addr l + 128 * (baseOff / 128)) := by
-    funext l; omega
-  rw [hfun]
-  exact maskedBankConflictFree_add_const_mul_128 kind w mask addr (baseOff / 128)
 
 /-- 32-bit wrapped 128B-aligned shift invariance under non-overflow (`addr l + shift < 2^32`). -/
 theorem maskedBankConflictFree_add_mod32_aligned128 (kind : AccessKind) (w : AccessWidth)
@@ -396,31 +347,6 @@ theorem maskedBankConflictFree_ptxSite_shifted (kind : AccessKind) (w : AccessWi
     halign (fun l => by have := hsite l; omega)
 
 /-! #### AMD CDNA3 + CDNA4 Unified 256B Shift & Dual-Offset Invariance -/
-
-/-- Unified 256B shift invariance for AMD LDS (`MaskedAmdLdsConflictFree`):
-    adding any lane-uniform multiple of 256 bytes preserves bank-conflict-freedom on BOTH
-    CDNA3 (32 banks × 4B = 128B cycle, dividing 256B) AND CDNA4 (64 banks × 4B = 256B cycle)
-    for every `AmdLdsWidth` (`b8`..`b128`). -/
-theorem maskedAmdLdsConflictFree_add_const_mul_256 (arch : AmdGpuArch) (kind : AccessKind)
-    (w : AmdLdsWidth) (mask : Nat) (addr : Fin 64 → Nat) (c : Nat) :
-    MaskedAmdLdsConflictFree arch kind w mask (fun l => addr l + 256 * c) ↔
-      MaskedAmdLdsConflictFree arch kind w mask addr := by
-  cases arch with
-  | cdna3 =>
-      have hfun : (fun l => addr l + 256 * c) =
-          (fun l => addr l + AmdGpuArch.cdna3.bankCycleBytes * (2 * c)) := by
-        funext l
-        dsimp [AmdGpuArch.bankCycleBytes, AmdGpuArch.numBanks]
-        omega
-      rw [hfun]
-      exact maskedAmdLdsConflictFree_add_const_mul_cycle .cdna3 kind w mask addr (2 * c)
-  | cdna4 =>
-      have hfun : (fun l => addr l + 256 * c) =
-          (fun l => addr l + AmdGpuArch.cdna4.bankCycleBytes * c) := by
-        funext l
-        dsimp [AmdGpuArch.bankCycleBytes, AmdGpuArch.numBanks]
-      rw [hfun]
-      exact maskedAmdLdsConflictFree_add_const_mul_cycle .cdna4 kind w mask addr c
 
 theorem maskedAmdLdsConflictFree_add_aligned256 (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (addr : Fin 64 → Nat) (baseOff : Nat)
@@ -3421,12 +3347,6 @@ theorem maskSub64_sound {m1 m2 : Nat} (h : maskSub64 m1 m2 = true) :
   have h2 : laneActive64 (m2 &&& fullWaveMask64) l = true := htb
   rwa [laneActive64_and_full] at h2
 
-/-- Bitwise-subset partial order on 64-lane `EXEC` mask upper bounds (`AmdCertAbsState`). -/
-def AmdExecMaskLeq : Option Nat → Option Nat → Prop
-  | _,       none    => True
-  | some m1, some m2 => ∀ l : Fin 64, laneActive64 m1 l = true → laneActive64 m2 l = true
-  | none,    some m2 => ∀ l : Fin 64, laneActive64 m2 l = true
-
 def amdExecMaskLeq : Option Nat → Option Nat → Bool
   | _, none    => true
   | a, some m2 => maskSub64 (a.getD fullWaveMask64) m2
@@ -3565,15 +3485,6 @@ def runPtxBlock (st : PtxWarpState) (instrs : List PtxInstr) : PtxWarpState :=
 /-- Abstract execution of a basic block's instruction list. -/
 def runAbsPtxBlock (st : AbsPtxState) (instrs : List PtxInstr) : AbsPtxState :=
   instrs.foldl stepAbsPtxInstr st
-
-theorem runAbsPtxBlock_alignBits (st : AbsPtxState) (instrs : List PtxInstr) :
-    (runAbsPtxBlock st instrs).alignBits = st.alignBits := by
-  induction instrs generalizing st with
-  | nil => rfl
-  | cons ins rest ih =>
-      unfold runAbsPtxBlock at ih ⊢
-      simp only [List.foldl_cons]
-      rw [ih (stepAbsPtxInstr st ins), stepAbsPtxInstr_alignBits]
 
 theorem runAbsPtxBlock_sound (abs : AbsPtxState) (dyn : PtxWarpState)
     (base : UInt32) (instrs : List PtxInstr)
@@ -3764,15 +3675,6 @@ def runAmdBlock (st : AmdWaveState) (instrs : List AmdInstr) : AmdWaveState :=
 def runAbsAmdBlock (st : AbsAmdState) (instrs : List AmdInstr) : AbsAmdState :=
   instrs.foldl stepAbsAmdInstr st
 
-theorem runAbsAmdBlock_alignBits (st : AbsAmdState) (instrs : List AmdInstr) :
-    (runAbsAmdBlock st instrs).alignBits = st.alignBits := by
-  induction instrs generalizing st with
-  | nil => rfl
-  | cons ins rest ih =>
-      unfold runAbsAmdBlock at ih ⊢
-      simp only [List.foldl_cons]
-      rw [ih (stepAbsAmdInstr st ins), stepAbsAmdInstr_alignBits]
-
 theorem runAbsAmdBlock_sound (abs : AbsAmdState) (dyn : AmdWaveState)
     (base : UInt32) (instrs : List AmdInstr)
     (hbits : abs.alignBits ≤ 32)
@@ -3935,15 +3837,6 @@ def PtxCertCfgBlock.toPtxCfgBlock (nm : PtxNameMap) (b : PtxCertCfgBlock) : PtxC
 
 def runPtxCertAbsBlock (st : PtxCertAbsState) (instrs : List PtxCertInstr) : PtxCertAbsState :=
   instrs.foldl stepPtxCertAbs st
-
-private theorem runPtxCertAbsBlock_alignBits (st : PtxCertAbsState) (instrs : List PtxCertInstr) :
-    (runPtxCertAbsBlock st instrs).alignBits = st.alignBits := by
-  induction instrs generalizing st with
-  | nil => rfl
-  | cons ins rest ih =>
-      unfold runPtxCertAbsBlock at ih ⊢
-      simp only [List.foldl_cons]
-      rw [ih (stepPtxCertAbs st ins), stepPtxCertAbs_alignBits]
 
 private theorem runPtxCertAbsBlock_sound (nm : PtxNameMap) (abs : PtxCertAbsState)
     (dyn : PtxWarpState) (base : UInt32) (instrs : List PtxCertInstr)
@@ -4112,15 +4005,6 @@ def AmdCertCfgBlock.toAmdCfgBlock (b : AmdCertCfgBlock) : AmdCfgBlock :=
 
 def runAmdCertAbsBlock (st : AmdCertAbsState) (instrs : List AmdCertInstr) : AmdCertAbsState :=
   instrs.foldl stepAmdCertAbs st
-
-private theorem runAmdCertAbsBlock_alignBits (st : AmdCertAbsState) (instrs : List AmdCertInstr) :
-    (runAmdCertAbsBlock st instrs).alignBits = st.alignBits := by
-  induction instrs generalizing st with
-  | nil => rfl
-  | cons ins rest ih =>
-      unfold runAmdCertAbsBlock at ih ⊢
-      simp only [List.foldl_cons]
-      rw [ih (stepAmdCertAbs st ins), stepAmdCertAbs_alignBits]
 
 private theorem runAmdCertAbsBlock_sound (abs : AmdCertAbsState)
     (dyn : AmdWaveState) (base : UInt32) (instrs : List AmdCertInstr)
@@ -4621,10 +4505,6 @@ theorem checkPtxAstSafe_sound (smemLimitBytes : Nat) (maxBaseBytes : Nat := 0)
 
 /-! #### 9B. AMDGPU CDNA3 & CDNA4 Static LDS Bounds Safety & Write-Collision Freedom -/
 
-/-- Alias matching `AmdLdsModel.lean`'s `MaskedAmdLdsWriteCollisionFree`. -/
-abbrev MaskedAmdWriteCollisionFree := MaskedAmdLdsWriteCollisionFree
-abbrev checkMaskedAmdWriteCollisionFree := checkMaskedAmdLdsWriteCollisionFree
-
 /-- Exact masked LDS bounds safety for a 64-lane AMDGPU wavefront access:
     every active lane's byte interval `[addr l, addr l + w.bytesPerAccess)` stays within
     `ldsLimitBytes`. -/
@@ -5123,7 +5003,7 @@ private theorem ui32_shr_getLsbD (x : UInt32) (sh i : Nat) (hsh : sh < 32) (hi :
   · simp only [h, ↓reduceIte]
     rw [BitVec.getLsbD_eq_getElem h, BitVec.getElem_eq_testBit_toNat, UInt32.toNat_toBitVec]
   · simp only [h, ↓reduceIte]
-    exact nat_testBit_false_of_lt (Nat.lt_of_lt_of_le x.toNat_lt_size
+    exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.toNat_lt_size
       (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 32 ≤ i + sh)))
 
 private theorem ui32_lowOnes_getLsbD (sh i : Nat) (hsh32 : sh < 32) (hi : i < 32) :
@@ -5363,7 +5243,7 @@ private theorem ui32_isolate_lsb_eq_pow2 (inv : UInt32) (k : Nat)
         rw [hinv_m, hneg_m, hcomp, decide_eq_false heq]
         cases r.testBit d <;> rfl
       · have hm0 : inv.toNat.testBit m = false :=
-          nat_testBit_false_of_lt (Nat.lt_of_lt_of_le hlt32
+          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt32
             (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 32 ≤ m)))
         simp [heq, hm0]
 
@@ -5486,7 +5366,7 @@ private theorem ui32_and_0xf_eq_mod16 (addr : UInt32) : (addr &&& 0xf).toNat = a
   by_cases hi : i < 4
   · rw [testBit_0xf_lt i hi, decide_eq_true hi, Bool.and_true, Bool.true_and]
   · have h15 : (15 : Nat).testBit i = false :=
-      nat_testBit_false_of_lt (Nat.lt_of_lt_of_le (by decide : (15 : Nat) < 2 ^ 4)
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : (15 : Nat) < 2 ^ 4)
         (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega)))
     rw [h15, decide_eq_false hi, Bool.and_false, Bool.false_and]
 
@@ -5561,7 +5441,7 @@ private theorem pairU32ToU64_getLsbD (lo hi : UInt32) (i : Nat) (h64 : i < 64) :
   · have hge : 32 ≤ i := by omega
     have hisub : i - 32 < 32 := by omega
     have hlo0 : lo.toNat.testBit i = false :=
-      nat_testBit_false_of_lt (Nat.lt_of_lt_of_le lo.toNat_lt_size
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le lo.toNat_lt_size
         (Nat.pow_le_pow_right (by decide : 0 < 2) hge))
     simp only [h32, ↓reduceIte, decide_eq_true hge, Bool.true_and, hlo0, Bool.or_false]
     rw [BitVec.getLsbD_eq_getElem hisub, BitVec.getElem_eq_testBit_toNat, UInt32.toNat_toBitVec]
@@ -5687,9 +5567,9 @@ theorem laneXorSymmetric_mono {α : Type} {m1 m2 : Nat} {v : Fin 32 → α}
       simpa using h1
     · simp
   · have hi0 : i.val.testBit b = false :=
-      nat_testBit_false_of_lt (Nat.lt_of_lt_of_le i.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le i.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
     have hj0 : j.val.testBit b = false :=
-      nat_testBit_false_of_lt (Nat.lt_of_lt_of_le j.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le j.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
     simp [hi0, hj0]
 
 /-- Pure lane-independent unary ops preserve `LaneXorSymmetric m`. -/
@@ -5763,8 +5643,8 @@ theorem laneXorSymmetric_bfly_combine {α : Type} {m k : Nat} (hk : k < 5) {v : 
           · subst hbk; simp [hkeq]
           · simp [hbit_eq b hb hbk hm]
         · simp
-      · have hi0 := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le i.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
-        have hj0 := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le j.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
+      · have hi0 := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le i.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
+        have hj0 := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le j.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
         simp [hi0, hj0]
     have hv1 : v i = v j := h i j hsame
     have hv2 : v (bflyLane i d hd) = v (bflyLane j d hd) :=
@@ -5789,9 +5669,9 @@ theorem laneXorSymmetric_bfly_combine {α : Type} {m k : Nat} (hk : k < 5) {v : 
             rw [hdb, hbit_eq b hb hbk hm]
             simp
         · simp
-      · have hi0 := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le i.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
-        have hj0 := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le j.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
-        have hd0 := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le hd (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
+      · have hi0 := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le i.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
+        have hj0 := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le j.isLt (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
+        have hd0 := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hd (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ b)))
         simp [hi0, hj0, hd0]
     have hswap2 : (((bflyLane i d hd).val ^^^ j.val) &&& (0x1f ^^^ m)) = 0 := by
       have heq : (bflyLane i d hd).val ^^^ j.val = i.val ^^^ (bflyLane j d hd).val := by
@@ -5871,7 +5751,7 @@ theorem sass_tmem_bounds_sound (v : UInt32) (shape : TmemShape) (mult : Nat) (pa
     by_cases hb : b < 16
     · rw [testBit_0xffff_lt b hb, decide_eq_true hb, Bool.and_true, Bool.true_and]
     · have hff : (65535 : Nat).testBit b = false :=
-        nat_testBit_false_of_lt (Nat.lt_of_lt_of_le (by decide : (65535 : Nat) < 2 ^ 16)
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : (65535 : Nat) < 2 ^ 16)
           (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega)))
       rw [hff, decide_eq_false hb, Bool.and_false, Bool.false_and]
   have hrowEq : tmemAddrRow v.toNat = (v.toNat >>> 16) &&& 0xffff := by
@@ -5936,7 +5816,7 @@ theorem le_kb32MaxNat (a : KnownBits32) (x : UInt32) (hx : a.Matches x) :
       simp only [UInt32.toBitVec_or, BitVec.getLsbD_or, hxB, Bool.true_or]
     have hRes := hEq.trans hOr
     rwa [BitVec.getLsbD_eq_getElem hlt, BitVec.getElem_eq_testBit_toNat, UInt32.toNat_toBitVec] at hRes
-  · have h0 := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le x.toNat_lt_size
+  · have h0 := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.toNat_lt_size
       (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 32 ≤ i)))
     rw [h0] at hi; cases hi
 

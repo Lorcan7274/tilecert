@@ -243,10 +243,6 @@ def PtxExpr.eval (env : String → Nat) : PtxExpr → Nat
 
 /-! ## 3. Bitwise Lemmas for Universal Power-of-Two Swizzle Proofs -/
 
-private theorem xor_lt_8_of_lt_8 {a b : Nat} (ha : a < 8) (hb : b < 8) : a ^^^ b < 8 := by
-  have h : ∀ x < 8, ∀ y < 8, x ^^^ y < 8 := by decide
-  exact h a ha b hb
-
 private theorem xor_div8_eq {c m : Nat} (hm : m < 8) : (c ^^^ m) / 8 = c / 8 := by
   have hshift : ∀ k : Nat, Nat.testBit ((c ^^^ m) / 8) k = Nat.testBit (c / 8) k := by
     intro k

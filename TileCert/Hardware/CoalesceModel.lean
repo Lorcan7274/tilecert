@@ -28,34 +28,6 @@ namespace TileCert.Hardware
 /-- Hardware global-memory transaction sector size in bytes (NVIDIA L1TEX/L2 = 32B). -/
 abbrev sectorSizeBytes : Nat := 32
 
-/-- Full L1/L2 cache-line size in bytes (`4 × 32B = 128B`). -/
-abbrev cacheLineBytes : Nat := 128
-
-/-- Global memory access width per warp lane (1, 2, 4, 8, or 16 bytes). -/
-inductive GlobalAccessWidth where
-  | gb1   -- ld/st.global.b8   (1B/lane, optimal = 1 sector / warp)
-  | gb2   -- ld/st.global.b16  (2B/lane, optimal = 2 sectors / warp)
-  | gb4   -- ld/st.global.b32  (4B/lane, optimal = 4 sectors / warp)
-  | gb8   -- ld/st.global.b64  (8B/lane, optimal = 8 sectors / warp)
-  | gb16  -- ld/st.global.b128 (16B/lane, optimal = 16 sectors / warp)
-  deriving Repr, BEq, DecidableEq
-
-namespace GlobalAccessWidth
-
-/-- Access width in bytes per lane. -/
-def bytes : GlobalAccessWidth → Nat
-  | .gb1  => 1
-  | .gb2  => 2
-  | .gb4  => 4
-  | .gb8  => 8
-  | .gb16 => 16
-
-/-- Optimal (minimum) number of 32B sectors for a contiguous 32-lane warp access. -/
-def optimalSectors (w : GlobalAccessWidth) : Nat :=
-  (32 * w.bytes + sectorSizeBytes - 1) / sectorSizeBytes
-
-end GlobalAccessWidth
-
 /-- Ideal (optimal) number of 32-byte sectors for a warp accessing `bytesPerLane` bytes/lane:
     `⌈32 * bytesPerLane / 32⌉ = (32 * bytesPerLane + 31) / 32`. -/
 def optimalSectorCount (bytesPerLane : Nat) : Nat :=

@@ -549,33 +549,8 @@ structure SassKernelResult where
 
 /-! ### 3. Low-Level SASS Line & Operand Parsing -/
 
-private def hexDigitVal (b : UInt8) : Option Nat :=
-  if 48 ≤ b && b ≤ 57 then some (b.toNat - 48)
-  else if 97 ≤ b && b ≤ 102 then some (b.toNat - 87)
-  else if 65 ≤ b && b ≤ 70 then some (b.toNat - 55)
-  else none
-
 /-- Parse decimal or `0x`-prefixed hex integer (with optional leading `-`). -/
-private def parseSassInt (raw : String) : Option Int := Id.run do
-  let s := trimStr raw
-  if s.isEmpty then return none
-  let neg := fastByteAt s 0 == 45 -- '-'
-  let body := if neg then fastSlice s 1 s.utf8ByteSize else s
-  let n := body.utf8ByteSize
-  if n == 0 then return none
-  let mut acc : Nat := 0
-  if n ≥ 2 && fastByteAt body 0 == 48 &&
-     (fastByteAt body 1 == 120 || fastByteAt body 1 == 88) then
-    if n == 2 then return none
-    for i in [2:n] do
-      let some d := hexDigitVal (fastByteAt body i) | return none
-      acc := acc * 16 + d
-  else
-    for i in [0:n] do
-      let b := fastByteAt body i
-      if 48 ≤ b && b ≤ 57 then acc := acc * 10 + (b.toNat - 48)
-      else return none
-  return some (if neg then -(Int.ofNat acc) else Int.ofNat acc)
+@[inline] private def parseSassInt (raw : String) : Option Int := parseIntHexDec? raw
 
 private def intToU32 (x : Int) : UInt32 :=
   if x ≥ 0 then UInt32.ofNat x.toNat
@@ -592,7 +567,7 @@ private def parseLeadingPc (s : String) : Option (Nat × String) := Id.run do
     let b := fastByteAt s i
     if b == 42 && i + 1 < n && fastByteAt s (i + 1) == 47 then -- "*/"
       return if digits == 0 then none else some (acc, fastTrimSlice s (i + 2) n)
-    let some d := hexDigitVal b | return none
+    let some d := hexDigitVal? b | return none
     acc := acc * 16 + d
     digits := digits + 1
     i := i + 1
@@ -616,33 +591,12 @@ private def stripSassTrail (s : String) : String := Id.run do
   return trimStr s
 
 /-- Split comma-separated operands respecting `[...]` brackets. -/
-private def splitSassOps (s : String) : Array String := Id.run do
-  let n := s.utf8ByteSize
-  let mut out : Array String := #[]
-  let mut start := 0
-  let mut depth : Nat := 0
-  let mut i := 0
-  while i < n do
-    let b := fastByteAt s i
-    if b == 91 then depth := depth + 1 -- '['
-    else if b == 93 && depth > 0 then depth := depth - 1 -- ']'
-    else if b == 44 && depth == 0 then -- ','
-      let tok := fastTrimSlice s start i
-      if !tok.isEmpty then out := out.push tok
-      start := i + 1
-    i := i + 1
-  let tail := fastTrimSlice s start n
-  if !tail.isEmpty then out := out.push tail
-  return out
+@[inline] private def splitSassOps (s : String) : Array String :=
+  splitDelimitedOps s 91 93
 
 /-- Strip SASS operand suffixes like `.reuse`, `.64`, `.X16`, `.H1_H0`, `.B0`. -/
-private def stripRegModifiers (tok : String) : String := Id.run do
-  let s := trimStr tok
-  let n := s.utf8ByteSize
-  for i in [0:n] do
-    if fastByteAt s i == 46 then -- '.'
-      return fastSlice s 0 i
-  return s
+@[inline] private def stripRegModifiers (tok : String) : String :=
+  fastBeforeDot (trimStr tok)
 
 /-- Parse a SASS vector/uniform register name (`R0`..`R255`, `RZ`, `UR0`..`UR63`, `URZ`). -/
 private inductive SassReg where
@@ -1053,24 +1007,22 @@ def setPredMasked (st : SassState) (pTok : String) (gMask : Nat) (m? : Option Na
 
 end SassState
 
-/-- Parse a SASS memory address expression `[R0]`, `[R0+0x8]`, `[R7+UR5]`, `[R7+UR5+0x10]`,
-    `desc[UR6][R2.64+0x80]`, `[R2.64]`, etc. -/
-private def evalMemAddr (st : SassState) (raw : String) : SassVal := Id.run do
+/-- Extract signed additive terms from the last `[...]` memory expression in `raw`
+    (handles `[R0+0x8]`, `[R7+UR5+0x10]`, `desc[UR6][R2.64+0x80]`, `tmem[UR4+0x40]`). -/
+private def parseSassMemTerms? (raw : String) : Option (Array (Bool × String)) := Id.run do
   let s := trimStr raw
   let n := s.utf8ByteSize
-  -- Find the LAST `[...]` pair (handles both `[R0+0x8]` and `desc[UR6][R2.64+0x80]`).
   let mut lb : Option Nat := none
   let mut rb : Option Nat := none
   for i in [0:n] do
     let b := fastByteAt s i
     if b == 91 then lb := some i
     else if b == 93 then rb := some i
-  let (some l, some r) := (lb, rb) | return .unknown
-  if r ≤ l + 1 then return .unknown
+  let (some l, some r) := (lb, rb) | return none
+  if r ≤ l + 1 then return none
   let inner := fastTrimSlice s (l + 1) r
-  -- Split inner on `+` / `-` signs into additive terms
   let m := inner.utf8ByteSize
-  let mut acc : SassVal := .unif 0 false
+  let mut terms : Array (Bool × String) := #[]
   let mut termStart := 0
   let mut termNeg := false
   let mut i := 0
@@ -1079,13 +1031,20 @@ private def evalMemAddr (st : SassState) (raw : String) : SassVal := Id.run do
     let b := if isEnd then 0 else fastByteAt inner i
     if isEnd || (i > termStart && (b == 43 || b == 45)) then -- '+' or '-'
       let tok := fastTrimSlice inner termStart i
-      if !tok.isEmpty then
-        let tv := st.evalOperand tok
-        let signed := if termNeg then tv.neg else tv
-        acc := SassVal.add acc signed
+      if !tok.isEmpty then terms := terms.push (termNeg, tok)
       termStart := i + 1
       termNeg := (b == 45)
     i := i + 1
+  return some terms
+
+/-- Parse a SASS memory address expression `[R0]`, `[R0+0x8]`, `[R7+UR5]`, `[R7+UR5+0x10]`,
+    `desc[UR6][R2.64+0x80]`, `[R2.64]`, etc. -/
+private def evalMemAddr (st : SassState) (raw : String) : SassVal := Id.run do
+  let some terms := parseSassMemTerms? raw | return .unknown
+  let mut acc : SassVal := .unif 0 false
+  for (isNeg, tok) in terms do
+    let tv := st.evalOperand tok
+    acc := SassVal.add acc (if isNeg then tv.neg else tv)
   return acc
 
 /-- Decode width suffix of `LDS`/`STS` into `AccessWidth`. -/
@@ -1132,13 +1091,6 @@ private def classifySassGlobalOp (opcode baseOp : String) : Option (Bool × Nat)
     some (isSt, bpl)
   else
     none
-
-/-- Count active lanes in a 32-bit warp mask. -/
-private def popcount32 (m : Nat) : Nat := Id.run do
-  let mut c := 0
-  for i in [0:32] do
-    if m.testBit i then c := c + 1
-  return c
 
 /-- Evaluate `ISETP.<cmp>` on two `SassVal`s into a 32-bit lane mask if concrete (non-param). -/
 private def evalIsetpMask (opcode : String) (va vb : SassVal) : Option Nat := do
@@ -1270,12 +1222,7 @@ theorem evalSassShflLane_lt (opcode : String) (l : Nat) (hl : l < 32) (b c : UIn
       · split <;> dsimp only <;> omega
 
 /-- Exact 32-bit population count (for NVIDIA SASS `POPC`). -/
-private def popcU32 (x : UInt32) : UInt32 := Id.run do
-  let mut c : UInt32 := 0
-  let n := x.toNat
-  for i in [0:32] do
-    if n.testBit i then c := c + 1
-  return c
+@[inline] private def popcU32 (x : UInt32) : UInt32 := UInt32.ofNat (popcount32 x.toNat)
 
 /-- Exact NVIDIA SASS `FLO[.U32][.SH]` / `UFLO` find-leading-one bit position. -/
 private def evalFloU32 (x : UInt32) (isUnsigned isShift : Bool) : UInt32 := Id.run do
@@ -2418,15 +2365,17 @@ private structure ConcreteSmemEval where
   activeLanes       : Nat
   hasParamBase      : Bool
 
+@[inline] private def effectiveSmemMask (st : SassState) (ins : SassInstr) (width : AccessWidth) : Nat :=
+  let rawMask := st.guardMask ins.guard &&& st.activeWarpMask
+  match width with
+  | .ldmatrix_x1 => rawMask &&& 0xff
+  | .ldmatrix_x2 => rawMask &&& 0xffff
+  | _ => rawMask
+
 private def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
     (kind : AccessKind) (width : AccessWidth) : Option ConcreteSmemEval := Id.run do
   let some addrTok := ins.operands.find? (fun tok => fastHasSub tok "[") | return none
-  let rawMask := st.guardMask ins.guard &&& st.activeWarpMask
-  let mask :=
-    match width with
-    | .ldmatrix_x1 => rawMask &&& 0xff
-    | .ldmatrix_x2 => rawMask &&& 0xffff
-    | _ => rawMask
+  let mask := effectiveSmemMask st ins width
   let actLanes := popcount32 mask
   let aval := evalMemAddr st addrTok
   let some (addrsU32, isUnifAddr) := resolveConcreteAddr? mask aval | return none
@@ -2580,38 +2529,15 @@ private def parseSassGpuArch (s : String) : Option GpuArch :=
 
 /-- Evaluate known-bits of a SASS `[...]` uniform address expression (`[UR4]`, `[UR4+0x100]`, `tmem[UR4+0x40]`). -/
 private def evalMemAddrKb32 (st : SassState) (raw : String) : KnownBits32 := Id.run do
-  let s := trimStr raw
-  let n := s.utf8ByteSize
-  let mut lb : Option Nat := none
-  let mut rb : Option Nat := none
-  for i in [0:n] do
-    let b := fastByteAt s i
-    if b == 91 then lb := some i
-    else if b == 93 then rb := some i
-  let (some l, some r) := (lb, rb) | return KnownBits32.top
-  if r ≤ l + 1 then return KnownBits32.top
-  let inner := fastTrimSlice s (l + 1) r
-  let m := inner.utf8ByteSize
+  let some terms := parseSassMemTerms? raw | return KnownBits32.top
   let mut acc : KnownBits32 := KnownBits32.const 0
-  let mut termStart := 0
-  let mut termNeg := false
-  let mut i := 0
-  while i ≤ m do
-    let b : UInt8 := if i < m then fastByteAt inner i else 43
-    if i == m || ((b == 43 || b == 45) && i > termStart) then
-      let tok := fastTrimSlice inner termStart i
-      if !tok.isEmpty then
-        let tv := st.evalUrKbOperand tok
-        if termNeg then
-          if tv.mask == 0xffffffff then
-            acc := kb32Add acc (KnownBits32.const (0 - tv.val))
-          else
-            return KnownBits32.top
-        else
-          acc := kb32Add acc tv
-      termStart := i + 1
-      termNeg := (b == 45)
-    i := i + 1
+  for (isNeg, tok) in terms do
+    let tv := st.evalUrKbOperand tok
+    if isNeg then
+      if tv.mask == 0xffffffff then acc := kb32Add acc (KnownBits32.const (0 - tv.val))
+      else return KnownBits32.top
+    else
+      acc := kb32Add acc tv
   return acc
 
 /-- Extract uniform register index `n` from a `gdesc[UR<n>]` operand (ignoring `.tnspA`/`.tnspB` suffixes). -/
@@ -3088,12 +3014,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
               sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
             }
         | none =>
-            let rawMask := st.guardMask ins.guard &&& st.activeWarpMask
-            let mask :=
-              match width with
-              | .ldmatrix_x1 => rawMask &&& 0xff
-              | .ldmatrix_x2 => rawMask &&& 0xffff
-              | _ => rawMask
+            let mask := effectiveSmemMask st ins width
             let actLanes := popcount32 mask
             match ins.operands.find? (fun tok => fastHasSub tok "[") with
             | none => unresolvedSites := unresolvedSites + 1
@@ -3536,44 +3457,41 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
       let kb : KnownBits64 := ⟨d.kbMask, d.kbVal⟩
       let thmName := s!"k{kIdx}_{kTag}_pc{d.pc}_desc{dIdx}"
       let opDoc := sanitizeCommentStr d.opcode
-      let mHex := String.ofList (Nat.toDigits 16 d.kbMask.toNat)
-      let vHex := String.ofList (Nat.toDigits 16 d.kbVal.toNat)
-      if d.status == "certified" then
-        if d.kind == "wgmma" && checkWgmmaDescKbBool effArch kb then
-          lines := lines.push s!"/-- Universally certified 64-bit SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}) at pc={d.pc}. -/"
-          lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw) :"
-          lines := lines.push s!"    ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw) :="
-          lines := lines.push s!"  checkWgmmaDescKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h"
-          lines := lines.push ""
-          descEmitted := descEmitted + 1
-          dIdx := dIdx + 1
-        else if d.kind != "wgmma" && checkUmmaDescKbBool effArch kb then
-          lines := lines.push s!"/-- Universally certified 64-bit SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}) at pc={d.pc}. -/"
-          lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw) :"
-          lines := lines.push s!"    ∃ mode, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) mode :="
-          lines := lines.push s!"  checkUmmaDescKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h"
-          lines := lines.push ""
-          descEmitted := descEmitted + 1
-          dIdx := dIdx + 1
-      else if d.status == "verified_hi32" then
-        if d.kind == "wgmma" && checkWgmmaDescHiKbBool effArch kb then
-          lines := lines.push s!"/-- Universally certified high-word SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}, explicit low-word reserved-bit hypothesis) at pc={d.pc}. -/"
+      let mHex := toHexStr d.kbMask.toNat
+      let vHex := toHexStr d.kbVal.toNat
+      let isWgmma := d.kind == "wgmma"
+      let goalStr :=
+        if isWgmma then s!"ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw)"
+        else s!"∃ mode, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) mode"
+      let certSpec? : Option (String × String × Bool) :=
+        if d.status == "certified" then
+          if isWgmma && checkWgmmaDescKbBool effArch kb then
+            some ("64-bit", "checkWgmmaDescKbBool_sound", false)
+          else if !isWgmma && checkUmmaDescKbBool effArch kb then
+            some ("64-bit", "checkUmmaDescKbBool_sound", false)
+          else none
+        else if d.status == "verified_hi32" then
+          if isWgmma && checkWgmmaDescHiKbBool effArch kb then
+            some ("high-word", "checkWgmmaDescHiKbBool_sound", true)
+          else if !isWgmma && checkUmmaDescHiKbBool effArch kb then
+            some ("high-word", "checkUmmaDescHiKbBool_sound", true)
+          else none
+        else none
+      if let some (label, soundFn, needsHiRes) := certSpec? then
+        let note := if needsHiRes then ", explicit low-word reserved-bit hypothesis" else ""
+        lines := lines.push s!"/-- Universally certified {label} SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}{note}) at pc={d.pc}. -/"
+        if needsHiRes then
           lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw)"
           lines := lines.push s!"    (hres : (raw &&& descLowResMask64) = 0) :"
-          lines := lines.push s!"    ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw) :="
-          lines := lines.push s!"  checkWgmmaDescHiKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h hres"
-          lines := lines.push ""
-          descEmitted := descEmitted + 1
-          dIdx := dIdx + 1
-        else if d.kind != "wgmma" && checkUmmaDescHiKbBool effArch kb then
-          lines := lines.push s!"/-- Universally certified high-word SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}, explicit low-word reserved-bit hypothesis) at pc={d.pc}. -/"
-          lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw)"
-          lines := lines.push s!"    (hres : (raw &&& descLowResMask64) = 0) :"
-          lines := lines.push s!"    ∃ mode, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) mode :="
-          lines := lines.push s!"  checkUmmaDescHiKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h hres"
-          lines := lines.push ""
-          descEmitted := descEmitted + 1
-          dIdx := dIdx + 1
+          lines := lines.push s!"    {goalStr} :="
+          lines := lines.push s!"  {soundFn} {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h hres"
+        else
+          lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw) :"
+          lines := lines.push s!"    {goalStr} :="
+          lines := lines.push s!"  {soundFn} {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h"
+        lines := lines.push ""
+        descEmitted := descEmitted + 1
+        dIdx := dIdx + 1
     -- 4. Universal TMA / bulk-copy 16-byte SMEM alignment certificates
     let mut tmaEmitted := 0
     let mut tIdx := 0
@@ -3581,8 +3499,8 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
       if tmaEmitted ≥ maxCertSites then break
       if !t.ok || t.aligned16 != some true then continue
       if (t.kbMask &&& 0xf) != 0xf || (t.kbVal &&& 0xf) != 0 then continue
-      let mHex := String.ofList (Nat.toDigits 16 t.kbMask.toNat)
-      let vHex := String.ofList (Nat.toDigits 16 t.kbVal.toNat)
+      let mHex := toHexStr t.kbMask.toNat
+      let vHex := toHexStr t.kbVal.toNat
       let thmName := s!"k{kIdx}_{kTag}_pc{t.pc}_tma{tIdx}_align16"
       let opDoc := sanitizeCommentStr t.opcode
       lines := lines.push s!"/-- Universally certified 16B-aligned SASS TMA `{opDoc}` ({t.direction}) at pc={t.pc}. -/"
@@ -3599,7 +3517,7 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
       if tmemEmitted ≥ maxCertSites then break
       if !tm.ok || tm.inBounds != some true then continue
       let (some v, some sh) := (tm.rawAddr, tm.shape) | continue
-      let vHex := String.ofList (Nat.toDigits 16 v.toNat)
+      let vHex := toHexStr v.toNat
       let shC := sassTmemShapeCtor sh
       let pkC := sassTmemPackingCtor tm.packing
       let thmName := s!"k{kIdx}_{kTag}_pc{tm.pc}_tmem{tmIdx}_bounds"
@@ -3623,30 +3541,11 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
 
 private def sassParamSiteToJson (p : SassParamSiteResult) : String :=
   let kindStr := match p.kind with | .load => "load" | .store => "store" | .atomic => "atomic"
-  "{" ++
-  s!"\"pc\":{p.pc}," ++
-  s!"\"opcode\":{jsonStr p.opcode}," ++
-  s!"\"kind\":\"{kindStr}\"," ++
-  s!"\"access_bytes\":{p.accessBytes}," ++
-  s!"\"is_store\":{p.isStore}," ++
-  s!"\"active_mask\":{p.activeMask}," ++
-  s!"\"active_lanes\":{p.activeLanes}," ++
-  s!"\"in_loop\":{p.inLoop}," ++
-  s!"\"param_name\":{jsonStr p.paramName}," ++
-  s!"\"param2_name\":null," ++
-  s!"\"modulus\":{p.modulus}," ++
-  s!"\"align_step\":{p.alignStep}," ++
-  s!"\"periodicity_proved\":true," ++
-  s!"\"proof_method\":\"periodic_exact\"," ++
-  s!"\"verdict\":\"{p.verdict.toStr}\"," ++
-  s!"\"precondition\":{jsonStr p.precondition}," ++
-  s!"\"good_residues\":{jsonNatList p.goodResidues}," ++
-  s!"\"bad_residues\":{jsonNatList p.badResidues}," ++
-  s!"\"worst_way\":{p.worstWay}," ++
-  s!"\"worst_witness\":{jsonOptNat p.worstWitness}," ++
-  s!"\"source_file\":{jsonOptStr p.sourceFile}," ++
-  s!"\"source_line\":{jsonOptNat p.sourceLine}" ++
-  "}"
+  jsonParamSite p.pc p.opcode kindStr
+    [ s!"\"access_bytes\":{p.accessBytes}", s!"\"is_store\":{p.isStore}" ]
+    p.activeMask p.activeLanes p.inLoop p.paramName none
+    p.modulus p.alignStep true "periodic_exact" p.verdict.toStr p.precondition
+    p.goodResidues p.badResidues p.worstWay p.worstWitness p.sourceFile p.sourceLine
 
 def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let siteJsons := k.sites.toList.map fun s =>

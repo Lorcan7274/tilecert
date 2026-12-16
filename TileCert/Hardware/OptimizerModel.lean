@@ -28,24 +28,13 @@ namespace TileCert.Hardware
 
 /-! ### Unconditional `Nat`-Level Swizzle Involution & Equivalence Theorems -/
 
-private theorem yyyMskNat_testBit (sw : Swizzle) (i : Nat) :
-    sw.yyyMskNat.testBit i = (decide (sw.yShift ≤ i) && decide (i < sw.yShift + sw.B)) := by
-  unfold Swizzle.yyyMskNat
-  rw [Nat.testBit_shiftLeft]
-  by_cases hge : sw.yShift ≤ i
-  · have hpow : 1 <<< sw.B = 2 ^ sw.B := by simp [Nat.shiftLeft_eq]
-    rw [hpow, Nat.testBit_two_pow_sub_one]
-    have hiff : (i - sw.yShift < sw.B) ↔ (i < sw.yShift + sw.B) := by omega
-    simp [hge, hiff]
-  · simp [hge]
-
 private theorem applyNat_testBit_nonneg (sw : Swizzle) (hs : 0 ≤ sw.S) (x i : Nat) :
     (sw.applyNat x).testBit i =
       (x.testBit i ^^ (decide (sw.M ≤ i) && decide (i < sw.M + sw.B) &&
         x.testBit (i + sw.S.toNat))) := by
   unfold Swizzle.applyNat Swizzle.shiftrNat
   simp only [hs, ↓reduceIte, Nat.testBit_xor, Nat.testBit_shiftRight, Nat.testBit_and]
-  have hmsk := yyyMskNat_testBit sw (sw.S.toNat + i)
+  have hmsk := testBit_yyyMskNat sw (sw.S.toNat + i)
   unfold Swizzle.yShift at hmsk
   simp only [hs, ↓reduceIte] at hmsk
   rw [hmsk]
@@ -65,7 +54,7 @@ private theorem applyNat_testBit_neg (sw : Swizzle) (hs : sw.S < 0) (x i : Nat) 
   have hnot : ¬ (0 ≤ sw.S) := by omega
   simp only [hnot, ↓reduceIte, Nat.testBit_xor, Nat.testBit_shiftLeft, Nat.testBit_and]
   by_cases hge : sw.S.natAbs ≤ i
-  · have hmsk := yyyMskNat_testBit sw (i - sw.S.natAbs)
+  · have hmsk := testBit_yyyMskNat sw (i - sw.S.natAbs)
     unfold Swizzle.yShift at hmsk
     simp only [hnot, ↓reduceIte, Nat.add_zero] at hmsk
     rw [hmsk]
@@ -816,13 +805,7 @@ def amdCandidateSwizzles : List Swizzle :=
 
 /-- Integer base-2 logarithm for exact powers of two (`none` if not a power of two). -/
 private def amdExactLog2? (n : Nat) : Option Nat :=
-  if n == 0 || (n &&& (n - 1)) != 0 then none
-  else
-    let rec go (k : Nat) (fuel : Nat) (acc : Nat) : Nat :=
-      match fuel with
-      | 0 => acc
-      | fuel' + 1 => if k ≤ 1 then acc else go (k / 2) fuel' (acc + 1)
-    some (go n 32 0)
+  if n == 0 || (n &&& (n - 1)) != 0 then none else some (Nat.log2 n)
 
 /-- Candidate involutive GF(2) row-to-column XOR swizzles for a given `(rowBytes, vecBytes)`.
     Includes dual-shift CDNA3+CDNA4 swizzles (`mhc_kernels.cu` `tile_k=64` & `tile_k=32`),
@@ -983,11 +966,7 @@ def optimizeAmdTile2D (target : AmdOptTarget) (rows cols elemBytes : Nat)
           let rotAddrs : Fin 64 → Nat := fun l => amdRotatingRowOffset period vecBytes (l.val % rMod) 0
           let (ok3, _, s3After) := fastMaskedAmdLdsStats .cdna3 .load width fullWaveMask64 rotAddrs
           let (ok4, _, s4After) := fastMaskedAmdLdsStats .cdna4 .load width fullWaveMask64 rotAddrs
-          let clean := match target with
-            | .cdna3 => ok3
-            | .cdna4 => ok4
-            | .cdna3And4 => ok3 && ok4
-          if clean then
+          if amdTargetOk target ok3 ok4 then
             some { rewrite := .rotating period vecBytes, target := target,
                    beforeStallsCdna3 := s3Before, beforeStallsCdna4 := s4Before,
                    afterStallsCdna3 := s3After, afterStallsCdna4 := s4After }
@@ -1002,11 +981,7 @@ def optimizeAmdTile2D (target : AmdOptTarget) (rows cols elemBytes : Nat)
               let padAddrs : Fin 64 → Nat := fun l => amdPaddedByteOffset rowBytes padBytes (l.val % rMod) 0
               let (ok3, _, s3After) := fastMaskedAmdLdsStats .cdna3 .load width fullWaveMask64 padAddrs
               let (ok4, _, s4After) := fastMaskedAmdLdsStats .cdna4 .load width fullWaveMask64 padAddrs
-              let clean := match target with
-                | .cdna3 => ok3
-                | .cdna4 => ok4
-                | .cdna3And4 => ok3 && ok4
-              if clean then
+              if amdTargetOk target ok3 ok4 then
                 some { rewrite := .pad padBytes, target := target,
                        beforeStallsCdna3 := s3Before, beforeStallsCdna4 := s4Before,
                        afterStallsCdna3 := s3After, afterStallsCdna4 := s4After }
@@ -1180,39 +1155,25 @@ def emitAmdOptimizedLeanCert (thmName : String) (target : AmdOptTarget) (width :
             s!"def {thmName}_optAddr (l : Fin 64) : Nat := {thmName}_origTable[l.val]?.getD 0",
             ""
           ]
+  let mkArchThm (archName : String) : List String := [
+    "set_option maxRecDepth 4096 in",
+    s!"theorem {thmName}_{archName}_bcf :",
+    s!"    MaskedAmdLdsConflictFree .{archName} .load .{wStr} fullWaveMask64 {thmName}_optAddr :=",
+    s!"  (fastMaskedAmdLdsStats_bcf_iff .{archName} .load .{wStr} fullWaveMask64 {thmName}_optAddr).mp (by decide)",
+    ""
+  ]
   let thmLines :=
     match target with
-    | .cdna3 => [
-        "set_option maxRecDepth 4096 in",
-        s!"theorem {thmName}_cdna3_bcf :",
-        s!"    MaskedAmdLdsConflictFree .cdna3 .load .{wStr} fullWaveMask64 {thmName}_optAddr :=",
-        s!"  (fastMaskedAmdLdsStats_bcf_iff .cdna3 .load .{wStr} fullWaveMask64 {thmName}_optAddr).mp (by decide)",
-        ""
-      ]
-    | .cdna4 => [
-        "set_option maxRecDepth 4096 in",
-        s!"theorem {thmName}_cdna4_bcf :",
-        s!"    MaskedAmdLdsConflictFree .cdna4 .load .{wStr} fullWaveMask64 {thmName}_optAddr :=",
-        s!"  (fastMaskedAmdLdsStats_bcf_iff .cdna4 .load .{wStr} fullWaveMask64 {thmName}_optAddr).mp (by decide)",
-        ""
-      ]
-    | .cdna3And4 => [
-        "set_option maxRecDepth 4096 in",
-        s!"theorem {thmName}_cdna3_bcf :",
-        s!"    MaskedAmdLdsConflictFree .cdna3 .load .{wStr} fullWaveMask64 {thmName}_optAddr :=",
-        s!"  (fastMaskedAmdLdsStats_bcf_iff .cdna3 .load .{wStr} fullWaveMask64 {thmName}_optAddr).mp (by decide)",
-        "",
-        "set_option maxRecDepth 4096 in",
-        s!"theorem {thmName}_cdna4_bcf :",
-        s!"    MaskedAmdLdsConflictFree .cdna4 .load .{wStr} fullWaveMask64 {thmName}_optAddr :=",
-        s!"  (fastMaskedAmdLdsStats_bcf_iff .cdna4 .load .{wStr} fullWaveMask64 {thmName}_optAddr).mp (by decide)",
-        "",
-        "set_option maxRecDepth 4096 in",
-        s!"theorem {thmName}_cdna3And4_bcf :",
-        s!"    AmdOptTargetClean .cdna3And4 .load .{wStr} {thmName}_optAddr :=",
-        s!"  amdOptTargetClean_sound .cdna3And4 .load .{wStr} {thmName}_optAddr (by decide)",
-        ""
-      ]
+    | .cdna3 => mkArchThm "cdna3"
+    | .cdna4 => mkArchThm "cdna4"
+    | .cdna3And4 =>
+        mkArchThm "cdna3" ++ mkArchThm "cdna4" ++ [
+          "set_option maxRecDepth 4096 in",
+          s!"theorem {thmName}_cdna3And4_bcf :",
+          s!"    AmdOptTargetClean .cdna3And4 .load .{wStr} {thmName}_optAddr :=",
+          s!"  amdOptTargetClean_sound .cdna3And4 .load .{wStr} {thmName}_optAddr (by decide)",
+          ""
+        ]
   String.intercalate "\n" (preamble ++ defLines ++ thmLines)
 
 /-! #### Kernel-Checked Regression Theorems for AMD CDNA3/CDNA4 Synthesis -/

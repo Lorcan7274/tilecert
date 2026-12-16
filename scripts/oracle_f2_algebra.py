@@ -17,7 +17,12 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "third_party" / "cute-ref"))
+CUTE_REF = ROOT / "third_party" / "cute-ref"
+if not CUTE_REF.is_dir():
+    raise SystemExit(
+        f"Missing {CUTE_REF}. Clone https://github.com/NVlabs/CuTe into third_party/cute-ref first."
+    )
+sys.path.insert(0, str(CUTE_REF))
 
 from pycute import F2, Layout, coalesce, composition, right_inverse, size  # noqa: E402
 

@@ -1,8 +1,8 @@
 import Std.Data.HashSet
 
 /-!
-  Shared string, JSON, DWARF-quote, and certificate-identifier helpers across
-  `PtxIsa`, `AmdIsa`, `Ttgir`, and `TileCertCLI`.
+  Shared string, parsing, bitwise, JSON, DWARF-quote, and certificate-identifier helpers across
+  `PtxIsa`, `SassIsa`, `AmdIsa`, `Ttgir`, and `TileCertCLI`.
 -/
 
 namespace TileCert.Isa
@@ -103,6 +103,117 @@ def fastBeforeDot (s : String) : String := Id.run do
   (48 ≤ b && b ≤ 57) || (65 ≤ b && b ≤ 90) || (97 ≤ b && b ≤ 122) ||
   b == 95 || b == 46 || b == 36 || b == 37
 
+@[inline] def hexDigitVal? (b : UInt8) : Option Nat :=
+  if 48 ≤ b && b ≤ 57 then some (b - 48).toNat
+  else if 97 ≤ b && b ≤ 102 then some (b - 87).toNat
+  else if 65 ≤ b && b ≤ 70 then some (b - 55).toNat
+  else none
+
+/-- Parse an unsigned decimal or `0x`/`0X`-prefixed hexadecimal `Nat` (trimming ASCII whitespace). -/
+def parseNatHexDec? (s : String) : Option Nat := Id.run do
+  let n := s.utf8ByteSize
+  let mut b := 0
+  let mut e := n
+  while b < e && isAsciiWs (fastByteAt s b) do b := b + 1
+  while e > b && isAsciiWs (fastByteAt s (e - 1)) do e := e - 1
+  if b ≥ e then return none
+  if b + 2 ≤ e && fastByteAt s b == 48 &&
+     (fastByteAt s (b + 1) == 120 || fastByteAt s (b + 1) == 88) then
+    let mut i := b + 2
+    if i ≥ e then return none
+    let mut acc : Nat := 0
+    while i < e do
+      let some d := hexDigitVal? (fastByteAt s i) | return none
+      acc := acc * 16 + d
+      i := i + 1
+    return some acc
+  else
+    let mut i := b
+    let mut acc : Nat := 0
+    while i < e do
+      let ch := fastByteAt s i
+      if 48 ≤ ch && ch ≤ 57 then
+        acc := acc * 10 + (ch - 48).toNat
+        i := i + 1
+      else return none
+    return some acc
+
+/-- Parse a signed decimal or `0x`/`0X`-prefixed hexadecimal `Int` (optional leading `+`/`-`). -/
+def parseIntHexDec? (s : String) : Option Int :=
+  let t := trimStr s
+  if t.isEmpty then none
+  else if fastByteAt t 0 == 45 then
+    (parseNatHexDec? (fastSlice t 1 t.utf8ByteSize)).map (fun n => -(Int.ofNat n))
+  else if fastByteAt t 0 == 43 then
+    (parseNatHexDec? (fastSlice t 1 t.utf8ByteSize)).map Int.ofNat
+  else
+    (parseNatHexDec? t).map Int.ofNat
+
+/-- Split comma-separated operands while tracking up to two balanced bracket pairs `(open, close)`. -/
+def splitDelimitedOps (s : String) (open1 close1 : UInt8)
+    (open2 close2 : UInt8 := 0) : Array String := Id.run do
+  let n := s.utf8ByteSize
+  let mut out : Array String := #[]
+  let mut start := 0
+  let mut depth : Nat := 0
+  let mut i := 0
+  while i < n do
+    let b := fastByteAt s i
+    if b == open1 || (open2 != 0 && b == open2) then depth := depth + 1
+    else if (b == close1 || (close2 != 0 && b == close2)) && depth > 0 then depth := depth - 1
+    else if b == 44 && depth == 0 then
+      let tok := fastTrimSlice s start i
+      if !tok.isEmpty then out := out.push tok
+      start := i + 1
+    i := i + 1
+  let tail := fastTrimSlice s start n
+  if !tail.isEmpty then out := out.push tail
+  return out
+
+@[inline] def popcountBits (bits n : Nat) : Nat := Id.run do
+  let mut c := 0
+  for i in [0:bits] do
+    if n.testBit i then c := c + 1
+  return c
+
+@[inline] def popcount32 (n : Nat) : Nat := popcountBits 32 n
+@[inline] def popcount64 (n : Nat) : Nat := popcountBits 64 n
+
+def trailingZeros32 (n : Nat) : Nat :=
+  if n == 0 then 32
+  else Id.run do
+    let mut k := 0
+    let mut v := n
+    while k < 32 && (v &&& 1) == 0 do
+      k := k + 1
+      v := v >>> 1
+    return k
+
+def bitWidth32 (n : Nat) : Nat :=
+  if n == 0 then 0
+  else Id.run do
+    let mut k := 0
+    let mut v := n
+    while v > 0 && k < 32 do
+      k := k + 1
+      v := v >>> 1
+    return k
+
+def pow2Factor256 (n : Nat) : Nat := Id.run do
+  if n == 0 then return 256
+  let mut g := 1
+  let mut v := n
+  while g < 256 && v % 2 == 0 do
+    g := g * 2
+    v := v / 2
+  return g
+
+@[inline] def toSigned32 (x : UInt32) : Int :=
+  if x.toNat ≥ 0x80000000 then Int.ofNat x.toNat - 0x100000000 else Int.ofNat x.toNat
+
+@[inline] def toHexStr (n : Nat) : String :=
+  String.ofList (Nat.toDigits 16 n)
+
 private def hexDigitChar (n : Nat) : Char :=
   if n < 10 then Char.ofNat ('0'.toNat + n)
   else Char.ofNat ('a'.toNat + (n - 10))
@@ -149,6 +260,35 @@ def jsonStrList (xs : List String) : String :=
 def jsonVerificationBoundary (proved staticGuardrails : List String) : String :=
   "{\"proved\":" ++ jsonStrList proved ++
   ",\"static_guardrails\":" ++ jsonStrList staticGuardrails ++ "}"
+
+/-- Shared JSON serializer for parametric SMEM/LDS site reports across PTX, SASS, and AMDGPU. -/
+def jsonParamSite (pc : Nat) (opcode kindStr : String) (extraFields : List String)
+    (activeMask activeLanes : Nat) (inLoop : Bool) (paramName : String)
+    (param2Name : Option String) (modulus alignStep : Nat) (periodicityProved : Bool)
+    (proofMethod verdictStr precondition : String) (goodResidues badResidues : List Nat)
+    (worstWay : Nat) (worstWitness : Option Nat)
+    (sourceFile : Option String) (sourceLine : Option Nat) : String :=
+  "{" ++ String.intercalate "," (
+    [ s!"\"pc\":{pc}", s!"\"opcode\":{jsonStr opcode}", s!"\"kind\":{jsonStr kindStr}" ] ++
+    extraFields ++
+    [ s!"\"active_mask\":{activeMask}",
+      s!"\"active_lanes\":{activeLanes}",
+      s!"\"in_loop\":{inLoop}",
+      s!"\"param_name\":{jsonStr paramName}",
+      s!"\"param2_name\":{jsonOptStr param2Name}",
+      s!"\"modulus\":{modulus}",
+      s!"\"align_step\":{alignStep}",
+      s!"\"periodicity_proved\":{periodicityProved}",
+      s!"\"proof_method\":{jsonStr proofMethod}",
+      s!"\"verdict\":{jsonStr verdictStr}",
+      s!"\"precondition\":{jsonStr precondition}",
+      s!"\"good_residues\":{jsonNatList goodResidues}",
+      s!"\"bad_residues\":{jsonNatList badResidues}",
+      s!"\"worst_way\":{worstWay}",
+      s!"\"worst_witness\":{jsonOptNat worstWitness}",
+      s!"\"source_file\":{jsonOptStr sourceFile}",
+      s!"\"source_line\":{jsonOptNat sourceLine}" ]
+  ) ++ "}"
 
 /-- Detect maximal contiguous same-base narrow memory-access runs from `(offset, inLoop)` entries
     for an element stride `elemBytes` (`1`, `2`, or `4`). Returns `(runLen, startOff, endOff, anyInLoop)`

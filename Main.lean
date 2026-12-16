@@ -26,17 +26,19 @@ private def formatNatTuple : HTuple Nat → String
   | .atom n => toString n
   | .tuple xs => "(" ++ String.intercalate "," (xs.map formatNatTuple) ++ ")"
 
-private partial def parseNatTupleAux (chars : List Char) : Option (HTuple Nat × List Char) :=
+private partial def parseHTupleAux {α : Type}
+    (parseAtom : List Char → Option (α × List Char))
+    (chars : List Char) : Option (HTuple α × List Char) :=
   let chars := chars.dropWhile (·.isWhitespace)
   match chars with
   | '(' :: rest =>
-      let rec parseElems (cs : List Char) (acc : List (HTuple Nat)) :
-          Option (List (HTuple Nat) × List Char) :=
+      let rec parseElems (cs : List Char) (acc : List (HTuple α)) :
+          Option (List (HTuple α) × List Char) :=
         let cs := cs.dropWhile (·.isWhitespace)
         match cs with
         | ')' :: tail => some (acc.reverse, tail)
         | _ =>
-          match parseNatTupleAux cs with
+          match parseHTupleAux parseAtom cs with
           | none => none
           | some (elem, cs') =>
             let cs' := cs'.dropWhile (·.isWhitespace)
@@ -47,59 +49,26 @@ private partial def parseNatTupleAux (chars : List Char) : Option (HTuple Nat ×
       match parseElems rest [] with
       | some (elems, tail) => some (.tuple elems, tail)
       | none => none
-  | _ =>
-      let digits := chars.takeWhile (·.isDigit)
-      if digits.isEmpty then none
-      else
-        match (String.ofList digits).toNat? with
-        | some n => some (.atom n, chars.drop digits.length)
-        | none => none
+  | _ => (parseAtom chars).map fun (a, tail) => (.atom a, tail)
 
-private partial def parseIntTupleAux (chars : List Char) : Option (HTuple Int × List Char) :=
-  let chars := chars.dropWhile (·.isWhitespace)
+private def parseNatAtom (chars : List Char) : Option (Nat × List Char) :=
+  let digits := chars.takeWhile (·.isDigit)
+  if digits.isEmpty then none
+  else (String.ofList digits).toNat?.map fun n => (n, chars.drop digits.length)
+
+private def parseIntAtom (chars : List Char) : Option (Int × List Char) :=
   match chars with
-  | '(' :: rest =>
-      let rec parseElems (cs : List Char) (acc : List (HTuple Int)) :
-          Option (List (HTuple Int) × List Char) :=
-        let cs := cs.dropWhile (·.isWhitespace)
-        match cs with
-        | ')' :: tail => some (acc.reverse, tail)
-        | _ =>
-          match parseIntTupleAux cs with
-          | none => none
-          | some (elem, cs') =>
-            let cs' := cs'.dropWhile (·.isWhitespace)
-            match cs' with
-            | ',' :: tail => parseElems tail (elem :: acc)
-            | ')' :: tail => some ((elem :: acc).reverse, tail)
-            | _ => none
-      match parseElems rest [] with
-      | some (elems, tail) => some (.tuple elems, tail)
-      | none => none
-  | '-' :: rest =>
-      let digits := rest.takeWhile (·.isDigit)
-      if digits.isEmpty then none
-      else
-        match (String.ofList digits).toNat? with
-        | some n => some (.atom (-(Int.ofNat n)), rest.drop digits.length)
-        | none => none
-  | _ =>
-      let digits := chars.takeWhile (·.isDigit)
-      if digits.isEmpty then none
-      else
-        match (String.ofList digits).toNat? with
-        | some n => some (.atom (Int.ofNat n), chars.drop digits.length)
-        | none => none
+  | '-' :: rest => (parseNatAtom rest).map fun (n, tail) => (-(Int.ofNat n), tail)
+  | _ => (parseNatAtom chars).map fun (n, tail) => (Int.ofNat n, tail)
 
-private def parseNatTuple (s : String) : Option (HTuple Nat) :=
-  match parseNatTupleAux s.toList with
+private def parseHTuple {α : Type} (parseAtom : List Char → Option (α × List Char)) (s : String) :
+    Option (HTuple α) :=
+  match parseHTupleAux parseAtom s.toList with
   | some (t, rest) => if (rest.dropWhile (·.isWhitespace)).isEmpty then some t else none
   | none => none
 
-private def parseIntTuple (s : String) : Option (HTuple Int) :=
-  match parseIntTupleAux s.toList with
-  | some (t, rest) => if (rest.dropWhile (·.isWhitespace)).isEmpty then some t else none
-  | none => none
+private def parseNatTuple (s : String) : Option (HTuple Nat) := parseHTuple parseNatAtom s
+private def parseIntTuple (s : String) : Option (HTuple Int) := parseHTuple parseIntAtom s
 
 private def parseIntStr (s : String) : Option Int :=
   match s.toList with
@@ -118,14 +87,37 @@ private def parseAccessWidth : String → Option AccessWidth
   | "ldmatrix_x4" => some .ldmatrix_x4
   | _ => none
 
-private def parseAddrList (s : String) : Option (Array Nat) := do
+private def parseAddrListN (n : Nat) (s : String) : Option (Array Nat) := do
   let parts := s.splitOn ","
-  if parts.length != 32 then none
+  if parts.length != n then none
   let mut arr : Array Nat := #[]
   for p in parts do
-    let n ← p.trimAscii.toString.toNat?
-    arr := arr.push n
+    let v ← p.trimAscii.toString.toNat?
+    arr := arr.push v
   return arr
+
+private def parseNatList (s : String) : Option (List Nat) :=
+  if s.isEmpty then some []
+  else (s.splitOn ",").mapM fun t => t.trimAscii.toString.toNat?
+
+private def parseAccessKind : String → Option AccessKind
+  | "load"  => some .load
+  | "store" => some .store
+  | _       => none
+
+private def parseAmdArch : String → Option AmdGpuArch
+  | "cdna3" => some .cdna3
+  | "cdna4" => some .cdna4
+  | _       => none
+
+private def parseAmdLdsWidth : String → Option AmdLdsWidth
+  | "b8"   => some .b8
+  | "b16"  => some .b16
+  | "b32"  => some .b32
+  | "b64"  => some .b64
+  | "b96"  => some .b96
+  | "b128" => some .b128
+  | _      => none
 
 private def parseGpuArch : String → Option GpuArch
   | "sm80"  => some .sm80
@@ -149,10 +141,6 @@ private def parseTmaMode : String → Option TmaSwizzleMode
 private def formatF2Tuple : HTuple F2 → String
   | .atom x => toString x.val
   | .tuple xs => "(" ++ String.intercalate "," (xs.map formatF2Tuple) ++ ")"
-
-private def natTupleToF2 : HTuple Nat → HTuple F2
-  | .atom n => .atom ⟨n⟩
-  | .tuple xs => .tuple (xs.map natTupleToF2)
 
 private def parseFlatF2 (s : String) : Option FlatF2Layout := do
   if s.isEmpty then return []
@@ -209,19 +197,19 @@ private def evalCommand (parts : List String) : Except String String :=
   | ["f2eval", idxStr, shapeStr, strideStr] =>
       match idxStr.toNat?, parseNatTuple shapeStr, parseNatTuple strideStr with
       | some idx, some sh, some st =>
-          let L : F2Layout := ⟨sh, natTupleToF2 st⟩
+          let L : F2Layout := ⟨sh, htupleNatToF2 st⟩
           .ok (toString (L.evalNat idx))
       | _, _, _ => .error s!"parse error: f2eval {idxStr} {shapeStr} {strideStr}"
   | ["f2evalf2", idxStr, shapeStr, strideStr] =>
       match idxStr.toNat?, parseNatTuple shapeStr, parseNatTuple strideStr with
       | some idx, some sh, some st =>
-          let L : F2Layout := ⟨sh, natTupleToF2 st⟩
+          let L : F2Layout := ⟨sh, htupleNatToF2 st⟩
           match L.evalF2 ⟨idx⟩ with
           | none => .ok "NONE"
           | some v => .ok (toString v.val)
       | _, _, _ => .error s!"parse error: f2evalf2 {idxStr} {shapeStr} {strideStr}"
   | ["coalescecheck", wStr, addrsStr] =>
-      match wStr.toNat?, parseAddrList addrsStr with
+      match wStr.toNat?, parseAddrListN 32 addrsStr with
       | some w, some arr =>
           if hsz : arr.size = 32 then
             let addr : Fin 32 → Nat := fun l => arr[l.val]'(by omega)
@@ -244,19 +232,17 @@ private def evalCommand (parts : List String) : Except String String :=
           .ok (if ok then "1" else "0")
       | _, _, _, _, _, _, _, _, _, _ => .error s!"parse error: desccheck {parts}"
   | ["bankcheck", widthStr, addrsStr] =>
-      match parseAccessWidth widthStr, parseAddrList addrsStr with
+      match parseAccessWidth widthStr, parseAddrListN 32 addrsStr with
       | some w, some arr =>
           if hsz : arr.size = 32 then
             let addr : Fin 32 → Nat := fun l => arr[l.val]'(by omega)
-            let (bcf, maxWay, excess) := fastBankStats w addr
+            let (bcf, maxWay, excess) := fastMaskedBankStats .load w fullWarpMask32 addr
             .ok s!"{if bcf then 1 else 0},{maxWay},{excess}"
           else
             .error "internal size error"
       | _, _ => .error s!"parse error: bankcheck {widthStr}"
   | ["bankcheck_masked", widthStr, kindStr, maskStr, addrsStr] =>
-      let kindOpt : Option AccessKind :=
-        match kindStr with | "load" => some .load | "store" => some .store | _ => none
-      match parseAccessWidth widthStr, kindOpt, maskStr.toNat?, parseAddrList addrsStr with
+      match parseAccessWidth widthStr, parseAccessKind kindStr, maskStr.toNat?, parseAddrListN 32 addrsStr with
       | some w, some kind, some mask, some arr =>
           if hsz : arr.size = 32 then
             let addr : Fin 32 → Nat := fun l => arr[l.val]'(by omega)
@@ -312,22 +298,7 @@ private def evalCommand (parts : List String) : Except String String :=
           .ok s!"{off},{tot},{pmn},{psk}"
       | _, _, _, _, _, _, _ => .error s!"parse error: sf_offset {parts}"
   | ["amd_lds", archStr, widthStr, addrsStr] =>
-      let archOpt : Option AmdGpuArch :=
-        match archStr with | "cdna3" => some .cdna3 | "cdna4" => some .cdna4 | _ => none
-      let wOpt : Option AmdLdsWidth :=
-        match widthStr with
-        | "b8" => some .b8 | "b16" => some .b16 | "b32" => some .b32
-        | "b64" => some .b64 | "b96" => some .b96 | "b128" => some .b128
-        | _ => none
-      let parseArr64 (s : String) : Option (Array Nat) := do
-        let ps := s.splitOn ","
-        if ps.length != 64 then none
-        let mut arr : Array Nat := #[]
-        for p in ps do
-          let n ← p.trimAscii.toString.toNat?
-          arr := arr.push n
-        return arr
-      match archOpt, wOpt, parseArr64 addrsStr with
+      match parseAmdArch archStr, parseAmdLdsWidth widthStr, parseAddrListN 64 addrsStr with
       | some arch, some w, some arr =>
           if hsz : arr.size = 64 then
             let addr : Fin 64 → Nat := fun l => arr[l.val]'(by omega)
@@ -336,24 +307,8 @@ private def evalCommand (parts : List String) : Except String String :=
           else .error "internal size error"
       | _, _, _ => .error s!"parse error: amd_lds {archStr} {widthStr}"
   | ["amd_lds_masked", archStr, widthStr, kindStr, maskStr, addrsStr] =>
-      let archOpt : Option AmdGpuArch :=
-        match archStr with | "cdna3" => some .cdna3 | "cdna4" => some .cdna4 | _ => none
-      let wOpt : Option AmdLdsWidth :=
-        match widthStr with
-        | "b8" => some .b8 | "b16" => some .b16 | "b32" => some .b32
-        | "b64" => some .b64 | "b96" => some .b96 | "b128" => some .b128
-        | _ => none
-      let kindOpt : Option AccessKind :=
-        match kindStr with | "load" => some .load | "store" => some .store | _ => none
-      let parseArr64 (s : String) : Option (Array Nat) := do
-        let ps := s.splitOn ","
-        if ps.length != 64 then none
-        let mut arr : Array Nat := #[]
-        for p in ps do
-          let n ← p.trimAscii.toString.toNat?
-          arr := arr.push n
-        return arr
-      match archOpt, wOpt, kindOpt, maskStr.toNat?, parseArr64 addrsStr with
+      match parseAmdArch archStr, parseAmdLdsWidth widthStr, parseAccessKind kindStr,
+            maskStr.toNat?, parseAddrListN 64 addrsStr with
       | some arch, some w, some kind, some mask, some arr =>
           if hsz : arr.size = 64 then
             let addr : Fin 64 → Nat := fun l => arr[l.val]'(by omega)
@@ -362,20 +317,7 @@ private def evalCommand (parts : List String) : Except String String :=
           else .error "internal size error"
       | _, _, _, _, _ => .error s!"parse error: amd_lds_masked {archStr} {widthStr} {kindStr}"
   | ["amd_lds_write_collision", widthStr, maskStr, addrsStr] =>
-      let wOpt : Option AmdLdsWidth :=
-        match widthStr with
-        | "b8" => some .b8 | "b16" => some .b16 | "b32" => some .b32
-        | "b64" => some .b64 | "b96" => some .b96 | "b128" => some .b128
-        | _ => none
-      let parseArr64 (s : String) : Option (Array Nat) := do
-        let ps := s.splitOn ","
-        if ps.length != 64 then none
-        let mut arr : Array Nat := #[]
-        for p in ps do
-          let n ← p.trimAscii.toString.toNat?
-          arr := arr.push n
-        return arr
-      match wOpt, maskStr.toNat?, parseArr64 addrsStr with
+      match parseAmdLdsWidth widthStr, maskStr.toNat?, parseAddrListN 64 addrsStr with
       | some w, some mask, some arr =>
           if hsz : arr.size = 64 then
             let addr : Fin 64 → Nat := fun l => arr[l.val]'(by omega)
@@ -384,24 +326,8 @@ private def evalCommand (parts : List String) : Except String String :=
           else .error "internal size error"
       | _, _, _ => .error s!"parse error: amd_lds_write_collision {widthStr}"
   | ["amd_lds_dual_masked", archStr, widthStr, kindStr, maskStr, addrs0Str, addrs1Str] =>
-      let archOpt : Option AmdGpuArch :=
-        match archStr with | "cdna3" => some .cdna3 | "cdna4" => some .cdna4 | _ => none
-      let wOpt : Option AmdLdsWidth :=
-        match widthStr with
-        | "b8" => some .b8 | "b16" => some .b16 | "b32" => some .b32
-        | "b64" => some .b64 | "b96" => some .b96 | "b128" => some .b128
-        | _ => none
-      let kindOpt : Option AccessKind :=
-        match kindStr with | "load" => some .load | "store" => some .store | _ => none
-      let parseArr64 (s : String) : Option (Array Nat) := do
-        let ps := s.splitOn ","
-        if ps.length != 64 then none
-        let mut arr : Array Nat := #[]
-        for p in ps do
-          let n ← p.trimAscii.toString.toNat?
-          arr := arr.push n
-        return arr
-      match archOpt, wOpt, kindOpt, maskStr.toNat?, parseArr64 addrs0Str, parseArr64 addrs1Str with
+      match parseAmdArch archStr, parseAmdLdsWidth widthStr, parseAccessKind kindStr,
+            maskStr.toNat?, parseAddrListN 64 addrs0Str, parseAddrListN 64 addrs1Str with
       | some arch, some w, some kind, some mask, some arr0, some arr1 =>
           if hsz : arr0.size = 64 ∧ arr1.size = 64 then
             let addr0 : Fin 64 → Nat := fun l => arr0[l.val]'(by omega)
@@ -411,15 +337,7 @@ private def evalCommand (parts : List String) : Except String String :=
           else .error "internal size error"
       | _, _, _, _, _, _ => .error s!"parse error: amd_lds_dual_masked {archStr} {widthStr} {kindStr}"
   | ["amd_coalesce", bplStr, addrsStr] =>
-      let parseArr64 (s : String) : Option (Array Nat) := do
-        let ps := s.splitOn ","
-        if ps.length != 64 then none
-        let mut arr : Array Nat := #[]
-        for p in ps do
-          let n ← p.trimAscii.toString.toNat?
-          arr := arr.push n
-        return arr
-      match bplStr.toNat?, parseArr64 addrsStr with
+      match bplStr.toNat?, parseAddrListN 64 addrsStr with
       | some bpl, some arr =>
           if hsz : arr.size = 64 then
             let addr : Fin 64 → Nat := fun l => arr[l.val]'(by omega)
@@ -427,17 +345,7 @@ private def evalCommand (parts : List String) : Except String String :=
           else .error "internal size error"
       | _, _ => .error s!"parse error: amd_coalesce {bplStr}"
   | ["amd_coalesce_arch", archStr, bplStr, addrsStr] =>
-      let archOpt : Option AmdGpuArch :=
-        match archStr with | "cdna3" => some .cdna3 | "cdna4" => some .cdna4 | _ => none
-      let parseArr64 (s : String) : Option (Array Nat) := do
-        let ps := s.splitOn ","
-        if ps.length != 64 then none
-        let mut arr : Array Nat := #[]
-        for p in ps do
-          let n ← p.trimAscii.toString.toNat?
-          arr := arr.push n
-        return arr
-      match archOpt, bplStr.toNat?, parseArr64 addrsStr with
+      match parseAmdArch archStr, bplStr.toNat?, parseAddrListN 64 addrsStr with
       | some arch, some bpl, some arr =>
           if hsz : arr.size = 64 then
             let addr : Fin 64 → Nat := fun l => arr[l.val]'(by omega)
@@ -445,10 +353,7 @@ private def evalCommand (parts : List String) : Except String String :=
           else .error "internal size error"
       | _, _, _ => .error s!"parse error: amd_coalesce_arch {archStr} {bplStr}"
   | ["gf2_ll", inStr, outStr, basesStr, xStr] =>
-      let parseBases (s : String) : Option (List Nat) :=
-        if s.isEmpty then some []
-        else (s.splitOn ",").mapM (fun t => t.trimAscii.toString.toNat?)
-      match inStr.toNat?, outStr.toNat?, parseBases basesStr, xStr.toNat? with
+      match inStr.toNat?, outStr.toNat?, parseNatList basesStr, xStr.toNat? with
       | some nbIn, some nbOut, some bs, some x =>
           let L : GF2LinearLayout := { inBits := nbIn, outBits := nbOut, bases := bs }
           let y := L.apply x
@@ -496,10 +401,7 @@ private def evalCommand (parts : List String) : Except String String :=
           .ok s!"{byteAddr},{allocBytes}"
       | _, _, _, _, _, _, _ => .error s!"parse error: ttgir_padded {parts}"
   | ["ttgir_padded_bytes", shpStr, ivStr, padStr, ebStr] =>
-      let parseShape (s : String) : Option (List Nat) :=
-        if s.isEmpty then some []
-        else (s.splitOn ",").mapM (fun t => t.trimAscii.toString.toNat?)
-      match parseShape shpStr, ivStr.toNat?, padStr.toNat?, ebStr.toNat? with
+      match parseNatList shpStr, ivStr.toNat?, padStr.toNat?, ebStr.toNat? with
       | some shp, some iv, some pad, some eb =>
           let enc := TileCert.Isa.Ttgir.TtgirSharedEnc.paddedShared iv pad [1, 0] []
           .ok (toString (TileCert.Isa.Ttgir.ttgirSharedAllocBytes enc shp eb))

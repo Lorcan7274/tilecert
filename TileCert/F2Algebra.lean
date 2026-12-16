@@ -84,6 +84,10 @@ def IsPow2 (n : Nat) : Prop := ∃ k : Nat, n = 2 ^ k
 /-- Executable power-of-two test: `n > 0 ∧ (n &&& (n - 1)) == 0`. -/
 def isPow2Bool (n : Nat) : Bool := n != 0 && (n &&& (n - 1)) == 0
 
+private theorem nat_and_div_two (x y : Nat) : (x &&& y) / 2 = (x / 2) &&& (y / 2) := by
+  apply Nat.eq_of_testBit_eq; intro i
+  rw [Nat.testBit_and, ← Nat.testBit_succ, ← Nat.testBit_succ, ← Nat.testBit_succ, Nat.testBit_and]
+
 private theorem nat_xor_eq_add_implies_and_zero (a b : Nat) (h : a ^^^ b = a + b) :
     a &&& b = 0 := by
   have hadd : ∀ x y : Nat, x + y = (x ^^^ y) + 2 * (x &&& y) := by
@@ -95,12 +99,8 @@ private theorem nat_xor_eq_add_implies_and_zero (a b : Nat) (h : a ^^^ b = a + b
     · rcases hxy with ⟨rfl, rfl⟩; rfl
     · have hsub : x / 2 + y / 2 < s := by omega
       have hih := ih (x / 2 + y / 2) hsub (x / 2) (y / 2) rfl
-      have hxor_div : (x ^^^ y) / 2 = (x / 2) ^^^ (y / 2) := by
-        apply Nat.eq_of_testBit_eq; intro i
-        rw [Nat.testBit_xor, ← Nat.testBit_succ, ← Nat.testBit_succ, ← Nat.testBit_succ, Nat.testBit_xor]
-      have hand_div : (x &&& y) / 2 = (x / 2) &&& (y / 2) := by
-        apply Nat.eq_of_testBit_eq; intro i
-        rw [Nat.testBit_and, ← Nat.testBit_succ, ← Nat.testBit_succ, ← Nat.testBit_succ, Nat.testBit_and]
+      have hxor_div : (x ^^^ y) / 2 = (x / 2) ^^^ (y / 2) := xor_div_two x y
+      have hand_div : (x &&& y) / 2 = (x / 2) &&& (y / 2) := nat_and_div_two x y
       have hxor_mod : (x ^^^ y) % 2 = (x % 2 + y % 2) % 2 := by
         have htb := Nat.testBit_xor x y 0
         simp only [Nat.testBit_zero] at htb
@@ -133,18 +133,14 @@ theorem isPow2_of_and_sub_one_eq_zero {n : Nat} (hn : 0 < n) (hand : n &&& (n - 
   · have hmod : n % 2 = 0 := by
       by_cases ho : n % 2 = 1
       · exfalso
-        have hdiv_and : (n &&& (n - 1)) / 2 = (n / 2) &&& ((n - 1) / 2) := by
-          apply Nat.eq_of_testBit_eq; intro i
-          rw [Nat.testBit_and, ← Nat.testBit_succ, ← Nat.testBit_succ, ← Nat.testBit_succ, Nat.testBit_and]
+        have hdiv_and : (n &&& (n - 1)) / 2 = (n / 2) &&& ((n - 1) / 2) := nat_and_div_two n (n - 1)
         have hq_eq : (n - 1) / 2 = n / 2 := by omega
         rw [hand, hq_eq, Nat.and_self] at hdiv_and
         omega
       · omega
     have hq_pos : 0 < n / 2 := by omega
     have hq_lt : n / 2 < n := by omega
-    have hdiv_and : (n &&& (n - 1)) / 2 = (n / 2) &&& ((n - 1) / 2) := by
-      apply Nat.eq_of_testBit_eq; intro i
-      rw [Nat.testBit_and, ← Nat.testBit_succ, ← Nat.testBit_succ, ← Nat.testBit_succ, Nat.testBit_and]
+    have hdiv_and : (n &&& (n - 1)) / 2 = (n / 2) &&& ((n - 1) / 2) := nat_and_div_two n (n - 1)
     have hqm1 : (n - 1) / 2 = n / 2 - 1 := by omega
     rw [hand, hqm1] at hdiv_and
     have ⟨k, hk⟩ := ih (n / 2) hq_lt hq_pos hdiv_and.symm
@@ -308,12 +304,6 @@ theorem evalFlatF2_mod_size (ms : FlatF2Layout) (hms : FlatValid ms) (idx : Nat)
 /-- Convert a hierarchical `F2Layout` into a `FlatF2Layout` by zipping flattened shape and stride. -/
 def F2Layout.toFlat (L : F2Layout) : FlatF2Layout :=
   L.shape.flatten.zip L.stride.flatten
-
-/-- Convert a `FlatF2Layout` back into a rank-1 or flat-tuple `F2Layout`. -/
-def F2Layout.ofFlat : FlatF2Layout → F2Layout
-  | [] => ⟨.atom 1, .atom 0⟩
-  | [(s, d)] => ⟨.atom s, .atom d⟩
-  | ms => ⟨.tuple (ms.map (fun p => .atom p.1)), .tuple (ms.map (fun p => .atom p.2))⟩
 
 private theorem xor_mod_pow2 (x y k : Nat) : (x ^^^ y) % 2 ^ k = (x % 2 ^ k) ^^^ (y % 2 ^ k) := by
   apply Nat.eq_of_testBit_eq; intro i

@@ -327,26 +327,23 @@ def checkBlkScaledSpec (spec : BlkScaledSpec) : Except String String :=
   if spec.mn == 0 || spec.k == 0 || spec.batches == 0 then
     .error "M/N, K, and batches must all be positive"
   else
+    let checkBuf : Except String String :=
+      match spec.bufBytes with
+      | some bb =>
+          if bb < reqBytes then
+            .error s!"SF buffer OOB: bufBytes={bb} < required paddedSfTotalBytes={reqBytes} (paddedMN={reqMN}, paddedSFK={reqSFK}, batches={spec.batches})"
+          else
+            .ok s!"valid {repr spec.fmt} SF layout (paddedMN={reqMN}, paddedSFK={reqSFK}, totalBytes={reqBytes})"
+      | none =>
+          .ok s!"valid {repr spec.fmt} SF layout (paddedMN={reqMN}, paddedSFK={reqSFK}, totalBytes={reqBytes})"
     match spec.strideSfK with
     | some userSfK =>
         if userSfK != reqSFK then
           .error s!"SF-K stride mismatch: user strideSfK={userSfK} != required paddedSfKCols={reqSFK} (for K={spec.k}, sfVec={sfVec}, 4-SF tile={4 * sfVec})"
-        else
-          match spec.bufBytes with
-          | some bb =>
-              if bb < reqBytes then
-                .error s!"SF buffer OOB: bufBytes={bb} < required paddedSfTotalBytes={reqBytes} (paddedMN={reqMN}, paddedSFK={reqSFK}, batches={spec.batches})"
-              else
-                .ok s!"valid {repr spec.fmt} SF layout (paddedMN={reqMN}, paddedSFK={reqSFK}, totalBytes={reqBytes})"
-          | none =>
-              .ok s!"valid {repr spec.fmt} SF layout (paddedMN={reqMN}, paddedSFK={reqSFK}, totalBytes={reqBytes})"
+        else checkBuf
     | none =>
         match spec.bufBytes with
-        | some bb =>
-            if bb < reqBytes then
-              .error s!"SF buffer OOB: bufBytes={bb} < required paddedSfTotalBytes={reqBytes} (paddedMN={reqMN}, paddedSFK={reqSFK}, batches={spec.batches})"
-            else
-              .ok s!"valid {repr spec.fmt} SF layout (paddedMN={reqMN}, paddedSFK={reqSFK}, totalBytes={reqBytes})"
+        | some _ => checkBuf
         | none =>
             if spec.k % (sfBlkK * sfVec) != 0 then
               .error s!"unaligned K={spec.k} for {repr spec.fmt} (sfVec={sfVec}): K % {sfBlkK * sfVec} = {spec.k % (sfBlkK * sfVec)} != 0 (requires paddedSFK={reqSFK}, totalBytes={reqBytes})"

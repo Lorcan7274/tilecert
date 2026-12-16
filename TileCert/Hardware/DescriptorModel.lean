@@ -278,7 +278,7 @@ theorem sm80_no_tma (mode : TmaSwizzleMode) : ¬ ValidTmaModeForArch .sm80 mode 
 theorem sm89_no_tma (mode : TmaSwizzleMode) : ¬ ValidTmaModeForArch .sm89 mode := by
   cases mode <;> decide
 
-/-- SM120 (GeForce Blackwell) supports 16B-base TMA swizzles, has 100 KiB SMEM, and has no `tcgen05`. -/
+/-- SM86 (Ampere A10/A10G) has 100 KiB SMEM, no TMA, and no 256-bit shared-memory ops. -/
 theorem sm86_arch_invariants :
     GpuArch.sm86.maxSmemBytes = 100 * 1024 ∧
     GpuArch.sm86.supportsTma = false ∧

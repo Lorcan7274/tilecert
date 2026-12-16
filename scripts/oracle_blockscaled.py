@@ -104,8 +104,7 @@ def main() -> int:
         src.write_text(CPP_HARNESS)
         cmd = ["g++", "-std=c++20", "-O2", "-I", str(CUTLASS_INC)]
         for sub in ("nvidia/cuda_cccl/include", "nvidia/cuda_runtime/include", "nvidia/cuda_nvcc/include"):
-            for pyv in ("python3.13", "python3.12", "python3.11"):
-                inc = ROOT / ".venv" / "lib" / pyv / "site-packages" / sub
+            for inc in sorted((ROOT / ".venv" / "lib").glob(f"python*/site-packages/{sub}")):
                 if inc.is_dir():
                     cmd.extend(["-isystem", str(inc)])
         cmd.extend([str(src), "-o", str(exe)])

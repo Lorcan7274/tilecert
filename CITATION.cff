@@ -18,6 +18,8 @@ keywords:
   - cuda
   - rocm
   - ptx
+  - sass
   - amdgcn
+  - triton
   - cute
   - bank-conflicts

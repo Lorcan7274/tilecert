@@ -17,7 +17,7 @@ import sys
 from collections import defaultdict
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "third_party" / "cutlass" / "python"))
+sys.path.insert(0, str(ROOT / "third_party" / "cute-ref"))
 
 try:
     import pycute  # noqa: E402
@@ -92,7 +92,7 @@ def sim_hardware_banks_masked(width: str, kind: str, mask: int, addrs: list[int]
     return (conflict_free, max_way, excess_wavefronts)
 def run_bank_oracle(num_random: int = 2000, seed: int = 20261205) -> None:
     if not ORACLE_BIN.exists():
-        raise SystemExit(f"Missing Lean oracle binary: {ORACLE_BIN}. Run `LEAN_NUM_THREADS=4 lake build` first.")
+        raise SystemExit(f"Missing Lean oracle binary: {ORACLE_BIN}. Run `LEAN_NUM_THREADS=2 lake build` first.")
 
     rng = random.Random(seed)
     queries: list[str] = []
@@ -133,7 +133,7 @@ def run_bank_oracle(num_random: int = 2000, seed: int = 20261205) -> None:
             [sw100_32b(((l % 8) // 2) * 128 + col * 32 + (l % 2) * 16) for l in range(32)],
         )
 
-    # 2. Randomized fuzzing across all 8 AccessWidth modes (strided, broadcast, swizzled, adversarial)
+    # 2. Randomized fuzzing across all 9 AccessWidth modes (strided, broadcast, swizzled, adversarial)
     widths = list(WIDTH_SPEC.keys())
     for i in range(num_random):
         w = rng.choice(widths)
@@ -202,7 +202,7 @@ def run_bank_oracle(num_random: int = 2000, seed: int = 20261205) -> None:
 
     cf_total = sum(1 for e in expected if e.startswith("1,"))
     print(
-        f"PASS: {len(expected)} bank-model differential checks across all 8 access widths matched 100% "
+        f"PASS: {len(expected)} bank-model differential checks across all {len(WIDTH_SPEC)} access widths matched 100% "
         f"(conflict_free={cf_total}, conflicting={len(expected) - cf_total})."
     )
 

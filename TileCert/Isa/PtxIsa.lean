@@ -1,7 +1,7 @@
 /-
   TileCert.Isa.PtxIsa
   ===================
-  Verified Lean 4 NVPTX (`sm_80` / `sm_89` / `sm_90a` / `sm_100a` / `sm_103a` / `sm_120`)
+  Verified Lean 4 NVPTX (`sm_80` / `sm_86` / `sm_89` / `sm_90a` / `sm_100a` / `sm_103a` / `sm_120` / `sm_121a`)
   ISA operational semantics, module parser, CFG-aware symbolic address slicer, predicate-mask
   analyzer, Blackwell `tcgen05` TMEM auditor, and shared-memory bank-conflict verifier.
 
@@ -113,9 +113,6 @@ def PtxWarpState.init : PtxWarpState := {
   | .laneId  => some laneVec32Id
   | .zero    => some (laneVec32Const 0)
   | .unknown => none
-
-@[inline] def toSigned32 (x : UInt32) : Int :=
-  if x.toNat ≥ 0x80000000 then Int.ofNat x.toNat - 0x100000000 else Int.ofNat x.toNat
 
 @[inline] def toSigned16 (x : UInt32) : Int :=
   let lo := x.toNat &&& 0xFFFF
@@ -463,76 +460,11 @@ theorem checkAllPtxSitesBcf_eq_true_iff (st : PtxWarpState) (prog : List PtxInst
 
 /-! ### 3. Native Compiled NVPTX Parser, CFG-Aware Symbolic Slicer & Auditor -/
 
-private def trimS (s : String) : String := s.trimAscii.toString
-
+@[inline] private def trimS (s : String) : String := trimStr s
 @[inline] private def hasSub (s sub : String) : Bool := fastHasSub s sub
-
-private def isIdentChar (c : Char) : Bool :=
-  c.isAlphanum || c == '_' || c == '.' || c == '$' || c == '%'
-
-private def parseNatHexDec? (s : String) : Option Nat := Id.run do
-  let n := s.utf8ByteSize
-  let mut b := 0
-  let mut e := n
-  while b < e && isAsciiWs (fastByteAt s b) do b := b + 1
-  while e > b && isAsciiWs (fastByteAt s (e - 1)) do e := e - 1
-  if b ≥ e then return none
-  if b + 2 ≤ e && fastByteAt s b == 48 && (fastByteAt s (b + 1) == 120 || fastByteAt s (b + 1) == 88) then
-    let mut i := b + 2
-    if i ≥ e then return none
-    let mut acc : Nat := 0
-    while i < e do
-      let ch := fastByteAt s i
-      let d : Nat :=
-        if 48 ≤ ch && ch ≤ 57 then (ch - 48).toNat
-        else if 97 ≤ ch && ch ≤ 102 then (ch - 97).toNat + 10
-        else if 65 ≤ ch && ch ≤ 70 then (ch - 65).toNat + 10
-        else 99
-      if d ≥ 16 then return none
-      acc := acc * 16 + d
-      i := i + 1
-    return some acc
-  else
-    let mut i := b
-    let mut acc : Nat := 0
-    while i < e do
-      let ch := fastByteAt s i
-      if 48 ≤ ch && ch ≤ 57 then
-        acc := acc * 10 + (ch - 48).toNat
-        i := i + 1
-      else return none
-    return some acc
-
-private def parseIntConst? (s : String) : Option Int :=
-  let t := trimS s
-  if t.isEmpty then none
-  else if fastByteAt t 0 == 45 then
-    (parseNatHexDec? (fastSlice t 1 t.utf8ByteSize)).map (fun n => -(Int.ofNat n))
-  else if fastByteAt t 0 == 43 then
-    (parseNatHexDec? (fastSlice t 1 t.utf8ByteSize)).map Int.ofNat
-  else
-    (parseNatHexDec? t).map Int.ofNat
-
+@[inline] private def parseIntConst? (s : String) : Option Int := parseIntHexDec? s
 @[inline] private def splitFirstWsPtx (s : String) : (String × String) := fastSplitFirstWs s
-
-private def splitPtxOperands (s : String) : List String := Id.run do
-  let n := s.utf8ByteSize
-  let mut out : Array String := #[]
-  let mut start := 0
-  let mut depth : Nat := 0
-  let mut i := 0
-  while i < n do
-    let b := fastByteAt s i
-    if b == 123 || b == 91 then depth := depth + 1
-    else if b == 125 || b == 93 then depth := depth - 1
-    else if b == 44 && depth == 0 then
-      let tok := fastTrimSlice s start i
-      if !tok.isEmpty then out := out.push tok
-      start := i + 1
-    i := i + 1
-  let tok := fastTrimSlice s start n
-  if !tok.isEmpty then out := out.push tok
-  return out.toList
+@[inline] private def splitPtxOperands (s : String) : List String := (splitDelimitedOps s 123 125 91 93).toList
 
 private def splitPtxStmts (line : String) : List String := Id.run do
   let n := line.utf8ByteSize
@@ -829,9 +761,6 @@ private def parseEntryName? (ln : String) : Option String :=
     let (_, rest) := splitFirstWsPtx s
     let nmPart := match rest.splitOn "(" with | h :: _ => trimS h | [] => ""
     if nmPart.isEmpty || !(rest.contains '(') then none else some nmPart
-
-@[inline] private def countChar (s : String) (ch : Char) : Nat :=
-  fastCountByte s ch.toNat.toUInt8
 
 private def isNoDstOpcode (op : String) : Bool :=
   op.startsWith "st." || op.startsWith "red." || op.startsWith "cp.async" || op.startsWith "bra" ||
@@ -1512,20 +1441,8 @@ private def ptxPow2Log? (c : Nat) : Option Nat := Id.run do
     x := x >>> 1
   return some 32
 
-private def ptxTrailingZeros32 (c : Nat) : Nat := Id.run do
-  if c == 0 then return 32
-  let mut x := c
-  for k in [0:32] do
-    if (x &&& 1) == 1 then return k
-    x := x >>> 1
-  return 32
-
-private def ptxBitWidth32 (m : Nat) : Nat := Id.run do
-  let mut x := m &&& 0xFFFFFFFF
-  for k in [0:32] do
-    if x == 0 then return k
-    x := x >>> 1
-  return 32
+@[inline] private def ptxTrailingZeros32 (c : Nat) : Nat := trailingZeros32 c
+@[inline] private def ptxBitWidth32 (m : Nat) : Nat := bitWidth32 (m &&& 0xFFFFFFFF)
 
 /-- Exact bottom-up bit-window periodicity: returns `some B` when bits `0..(needBits-1)` of `e`
     depend ONLY on bits `0..(B-1)` of any `param_*` variables (so `e` is strictly periodic in
@@ -1748,17 +1665,7 @@ private def SymPtxExpr.toBv32Lean? (pMap : List (String × String)) : SymPtxExpr
       some s!"(({sa} &&& (~~~{sm}#32)) ||| ((({sf} &&& {m}#32) <<< {p}#32)))"
   | _ => none
 
-private def natPow2Factor256 (c : Nat) : Nat :=
-  if c == 0 then 256
-  else if c % 256 == 0 then 256
-  else if c % 128 == 0 then 128
-  else if c % 64 == 0 then 64
-  else if c % 32 == 0 then 32
-  else if c % 16 == 0 then 16
-  else if c % 8 == 0 then 8
-  else if c % 4 == 0 then 4
-  else if c % 2 == 0 then 2
-  else 1
+@[inline] private def natPow2Factor256 (c : Nat) : Nat := pow2Factor256 c
 
 /-- Syntactically compute a guaranteed power-of-2 multiplier `g ∈ {1, 2, 4, 8, 16, 32, 64, 128, 256}`
     such that shifting `pv` by `256 / g` leaves `e` invariant modulo `256` (when periodic mod 256).
@@ -3099,16 +3006,6 @@ private def extractPtxSymPathsCached (k : ParsedPtxKernel) (cfg : PtxCfg)
         combinePaths op bp #[.const off.natAbs] maxPaths
     (out, stOut.defMemo)
 
-private def extractPtxSymPaths (k : ParsedPtxKernel) (cfg : PtxCfg)
-    (allDefs : Std.HashMap String (Array Nat))
-    (loopIvs : Std.HashMap String PtxLoopIvInfo)
-    (alignedArgs : List (String × Nat))
-    (constArgs : List (String × Nat))
-    (instIdx : Nat) (maxPaths : Nat := 4) (budget : Nat := 2048)
-    (warpIdx : Nat := 0) : Array SymPtxExpr :=
-  let siteLoopOrder := enclosingLoopHeaders cfg instIdx
-  (extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder {} instIdx maxPaths budget warpIdx).1
-
 /-- Trace the backward address slice of `instIdx` to identify a unique static `.shared` symbol
     (for per-symbol SMEM bounds checking) and detect multi-warp thread/CTA coordinate usage. -/
 private def findSmemSymAndMultiWarp (k : ParsedPtxKernel) (cfg : PtxCfg)
@@ -3320,12 +3217,6 @@ private def loopTripBoundForSlot? (cfg : PtxCfg) (loopIvs : Std.HashMap String P
   return best?
 
 /-! ### 5. Active-Lane Predicate Mask Analyzer (`@%p`, `elect.sync`, `setp`, skip `bra`) -/
-
-private def popcount32 (m : Nat) : Nat := Id.run do
-  let mut c := 0
-  for i in [0:32] do
-    if m.testBit i then c := c + 1
-  return c
 
 private partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
     (allDefs : Std.HashMap String (Array Nat)) (defPc : Nat) (tok0 : String)
@@ -3540,10 +3431,11 @@ private def bbDominates (bbIdom : Array Int) (a b : Nat) : Bool := Id.run do
     cur := next
   return a == 0
 
-private def computePtxBbMask (k : ParsedPtxKernel) (cfg : PtxCfg)
-    (allDefs : Std.HashMap String (Array Nat)) (bbStart : Nat)
-    (constArgs : List (String × Nat) := []) (warpIdx : Nat := 0) : Nat := Id.run do
-  let mut mask := fullWarpMask32
+/-- Collect dominating conditional branch guards `(brPc, predStr, isTakenEdge)` along the
+    immediate-dominator chain above basic block `bbStart`. -/
+private def dominatingCondBranches (k : ParsedPtxKernel) (cfg : PtxCfg) (bbStart : Nat) :
+    Array (Nat × String × Bool) := Id.run do
+  let mut out : Array (Nat × String × Bool) := #[]
   if bbStart < cfg.blocks.size && cfg.bbIdom.size == cfg.blocks.size then
     let mut c := bbStart
     let mut steps := 0
@@ -3568,15 +3460,22 @@ private def computePtxBbMask (k : ParsedPtxKernel) (cfg : PtxCfg)
                 let tgtBb := cfg.pcToBb[tgtPc]!
                 let fallBb := p + 1
                 if tgtBb != fallBb && (c == fallBb || c == tgtBb) then
-                  let pr := trimS bi.pred.get!
-                  let neg := pr.startsWith "@!"
-                  let preg := if neg then fastSlice pr 2 pr.utf8ByteSize else fastSlice pr 1 pr.utf8ByteSize
-                  if let some pm := evalPtxPredMask k cfg allDefs preg brPc 0 constArgs warpIdx then
-                    let taken := if neg then fullWarpMask32 ^^^ (pm &&& fullWarpMask32) else pm
-                    let edgeMask := if c == tgtBb then taken else fullWarpMask32 ^^^ (taken &&& fullWarpMask32)
-                    mask := mask &&& edgeMask
-                    if mask == 0 then return 0
+                  out := out.push (brPc, trimS bi.pred.get!, c == tgtBb)
       c := p
+  return out
+
+private def computePtxBbMask (k : ParsedPtxKernel) (cfg : PtxCfg)
+    (allDefs : Std.HashMap String (Array Nat)) (bbStart : Nat)
+    (constArgs : List (String × Nat) := []) (warpIdx : Nat := 0) : Nat := Id.run do
+  let mut mask := fullWarpMask32
+  for (brPc, pr, isTaken) in dominatingCondBranches k cfg bbStart do
+    let neg := pr.startsWith "@!"
+    let preg := if neg then fastSlice pr 2 pr.utf8ByteSize else fastSlice pr 1 pr.utf8ByteSize
+    if let some pm := evalPtxPredMask k cfg allDefs preg brPc 0 constArgs warpIdx then
+      let taken := if neg then fullWarpMask32 ^^^ (pm &&& fullWarpMask32) else pm
+      let edgeMask := if isTaken then taken else fullWarpMask32 ^^^ (taken &&& fullWarpMask32)
+      mask := mask &&& edgeMask
+      if mask == 0 then return 0
   return mask
 
 private def computePtxActiveMaskCached (k : ParsedPtxKernel) (cfg : PtxCfg)
@@ -3603,45 +3502,14 @@ private def computePtxActiveMaskCached (k : ParsedPtxKernel) (cfg : PtxCfg)
         mask := mask &&& (if neg then fullWarpMask32 ^^^ (pm &&& fullWarpMask32) else pm)
   return (mask, cache)
 
-private def computePtxActiveMask (k : ParsedPtxKernel) (cfg : PtxCfg)
-    (allDefs : Std.HashMap String (Array Nat)) (pcI : Nat)
-    (constArgs : List (String × Nat) := []) (warpIdx : Nat := 0) : Nat :=
-  (computePtxActiveMaskCached k cfg allDefs {} pcI constArgs warpIdx).1
-
 /-- True when `pcI` is guarded by an `@p` instruction predicate or a dominating conditional
     branch `@p bra` whose lane mask could not be statically narrowed below `fullWarpMask32`. -/
 private def hasUnresolvedPtxGuard (k : ParsedPtxKernel) (cfg : PtxCfg)
-    (pcI : Nat) (activeMask : Nat) : Bool := Id.run do
-  if activeMask != fullWarpMask32 then return false
-  let ins := k.insts[pcI]!
-  if ins.pred.isSome then return true
-  if pcI < cfg.pcToBb.size && cfg.bbIdom.size == cfg.blocks.size then
-    let mut c := cfg.pcToBb[pcI]!
-    let mut steps := 0
-    while c != 0 && c < cfg.blocks.size && steps < 256 do
-      steps := steps + 1
-      let id := cfg.bbIdom[c]!
-      if id < 0 then break
-      let p := id.toNat
-      if p == c || p ≥ cfg.blocks.size then break
-      let cBb := cfg.blocks[c]!
-      let uniqueExternalFromP :=
-        !cBb.preds.isEmpty &&
-        cBb.preds.all (fun q => q == p || bbDominates cfg.bbIdom c q)
-      if uniqueExternalFromP then
-        let pBb := cfg.blocks[p]!
-        if pBb.startPc < pBb.endPc then
-          let brPc := pBb.endPc - 1
-          let bi := k.insts[brPc]!
-          if bi.opcode.startsWith "bra" && bi.pred.isSome && bi.srcs.size > 0 then
-            if let some tgtPc := resolvePtxLabel? k brPc (trimS bi.srcs[0]!) then
-              if tgtPc < cfg.pcToBb.size then
-                let tgtBb := cfg.pcToBb[tgtPc]!
-                let fallBb := p + 1
-                if tgtBb != fallBb && (c == fallBb || c == tgtBb) then
-                  return true
-      c := p
-  return false
+    (pcI : Nat) (activeMask : Nat) : Bool :=
+  if activeMask != fullWarpMask32 then false
+  else if k.insts[pcI]!.pred.isSome then true
+  else if pcI < cfg.pcToBb.size then !(dominatingCondBranches k cfg cfg.pcToBb[pcI]!).isEmpty
+  else false
 
 /-! ### 6. Blackwell SM100 `tcgen05` TMEM Auditor & Whole-Module PTX Auditor -/
 
@@ -3676,7 +3544,6 @@ structure PtxSiteResult where
   activeLanes           : Nat
   inLoop                : Bool
   hasLoopIv             : Bool
-  universalLoopIv       : Bool := false
   affineKStride?        : Option Nat := none
   sampleAddrs           : Array Nat := #[]
   accessWidth           : AccessWidth := .b32
@@ -5452,7 +5319,6 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
           | some m => if m > 0 then min m 16 else 1
           | none   => 1
 
-      let mut univK := false
       let mut ivStrides : List Nat := []
       let mut worstWay := 1
       let mut worstExcess := 0
@@ -5470,17 +5336,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
           else match affK2? with
             | some st => ptxPeriod128 st
             | none    => 16
-        let mut sweepCapped := false
         if p1 * p2 * nStage > 512 then
-          sweepCapped := true
           if p2 > 8 then p2 := 8
           if p1 * p2 * nStage > 512 then
             p1 := max 1 (512 / max 1 (p2 * nStage))
-
-        univK :=
-          ((!hasK) || affK?.isSome) &&
-          ((!hasK2) || affK2?.isSome) &&
-          (!sweepCapped)
 
         ivStrides :=
           (match affK? with | some s => [s] | none => []) ++
@@ -5511,16 +5370,13 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         ivStrides := slotInfos.toList.filterMap (fun (_, a?, _) => a?)
         let prodOf (ps : Array Nat) : Nat := ps.foldl (· * ·) nStage
         let mut periods : Array Nat := slotInfos.map (fun (_, _, per) => max 1 per)
-        let mut sweepCapped := false
         if prodOf periods > 512 then
-          sweepCapped := true
           for cap in ([8, 4, 2, 1] : List Nat) do
             let mut idx := periods.size
             while idx > 0 && prodOf periods > 512 do
               idx := idx - 1
               if periods[idx]! > cap then
                 periods := periods.set! idx cap
-        univK := (!sweepCapped) && slots.all (fun sl => (expr.affineIvStride? sl).isSome)
         let tupleCount := periods.foldl (· * ·) 1
         let slotArr := slotInfos.map (fun (sl, _, _) => sl)
         let arrLen := (slotArr.foldl max 0) + 1
@@ -5680,7 +5536,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         maxWay := worstWay, bankConflictFree := bcf,
         activeMask := activeMask, activeLanes := activeLanes,
         inLoop := inLp, hasLoopIv := hasAnyIv,
-        universalLoopIv := univK, affineKStride? := affK?,
+        affineKStride? := affK?,
         sampleAddrs := addrs0,
         accessWidth := w,
         affineK2Stride? := affK2?,
@@ -6229,56 +6085,34 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
           | some j1 => some #[i, j1]
           | none => none
         else none
-      match try4?, try2? with
-      | some idxs, _ =>
-          let fusedW : AccessWidth := .b128
-          let (fBcf, fMw, fEx) := fastMaskedBankStats si.kind fusedW si.activeMask (fun l => si.sampleAddrs[l.val]!)
-          ptxasFusedGroups := ptxasFusedGroups + 1
-          smemOpsB128 := smemOpsB128 + 1
-          totalSmemWavefronts := totalSmemWavefronts + (fusedW.numPhases + fEx)
-          let mut anyConfScalar := false
-          for idx in idxs do
-            fusedMember := fusedMember.set! idx true
-            let sm := sites[idx]!
-            if !sm.bankConflictFree then anyConfScalar := true
-            let (newTier, newScore) :=
-              if !sm.bankConflictFree && fBcf then ("likely-ptxas-fused", 5)
-              else (sm.impactTier, sm.priorityScore)
-            sites := sites.set! idx {
-              sm with
-              ptxasFusedWidth? := some fusedW,
-              ptxasFusedMaxWay? := some fMw,
-              impactTier := newTier,
-              priorityScore := newScore
-            }
-          if anyConfScalar && fBcf then
-            warnings := warnings.push s!"4 contiguous `{si.opcode}` sites starting at pc={si.pc} are 1-way conflict-free if ptxas fuses to 128-bit (STS.128/LDS.128); verify in SASS/ncu"
-          continue
-      | none, some idxs =>
-          let fusedW : AccessWidth := .b64
-          let (fBcf, fMw, fEx) := fastMaskedBankStats si.kind fusedW si.activeMask (fun l => si.sampleAddrs[l.val]!)
-          ptxasFusedGroups := ptxasFusedGroups + 1
-          smemOpsB64 := smemOpsB64 + 1
-          totalSmemWavefronts := totalSmemWavefronts + (fusedW.numPhases + fEx)
-          let mut anyConfScalar := false
-          for idx in idxs do
-            fusedMember := fusedMember.set! idx true
-            let sm := sites[idx]!
-            if !sm.bankConflictFree then anyConfScalar := true
-            let (newTier, newScore) :=
-              if !sm.bankConflictFree && fBcf then ("likely-ptxas-fused", 5)
-              else (sm.impactTier, sm.priorityScore)
-            sites := sites.set! idx {
-              sm with
-              ptxasFusedWidth? := some fusedW,
-              ptxasFusedMaxWay? := some fMw,
-              impactTier := newTier,
-              priorityScore := newScore
-            }
-          if anyConfScalar && fBcf then
-            warnings := warnings.push s!"2 contiguous `{si.opcode}` sites starting at pc={si.pc} are 1-way conflict-free if ptxas fuses to 64-bit (STS.64/LDS.64); verify in SASS/ncu"
-          continue
-      | none, none => pure ()
+      let fusedSpec? : Option (AccessWidth × Array Nat × Nat × String) :=
+        match try4?, try2? with
+        | some idxs, _ => some (.b128, idxs, 4, "128-bit (STS.128/LDS.128)")
+        | none, some idxs => some (.b64, idxs, 2, "64-bit (STS.64/LDS.64)")
+        | none, none => none
+      if let some (fusedW, idxs, grpCount, label) := fusedSpec? then
+        let (fBcf, fMw, fEx) := fastMaskedBankStats si.kind fusedW si.activeMask (fun l => si.sampleAddrs[l.val]!)
+        ptxasFusedGroups := ptxasFusedGroups + 1
+        if fusedW == .b128 then smemOpsB128 := smemOpsB128 + 1 else smemOpsB64 := smemOpsB64 + 1
+        totalSmemWavefronts := totalSmemWavefronts + (fusedW.numPhases + fEx)
+        let mut anyConfScalar := false
+        for idx in idxs do
+          fusedMember := fusedMember.set! idx true
+          let sm := sites[idx]!
+          if !sm.bankConflictFree then anyConfScalar := true
+          let (newTier, newScore) :=
+            if !sm.bankConflictFree && fBcf then ("likely-ptxas-fused", 5)
+            else (sm.impactTier, sm.priorityScore)
+          sites := sites.set! idx {
+            sm with
+            ptxasFusedWidth? := some fusedW,
+            ptxasFusedMaxWay? := some fMw,
+            impactTier := newTier,
+            priorityScore := newScore
+          }
+        if anyConfScalar && fBcf then
+          warnings := warnings.push s!"{grpCount} contiguous `{si.opcode}` sites starting at pc={si.pc} are 1-way conflict-free if ptxas fuses to {label}; verify in SASS/ncu"
+        continue
     -- Unfused site: count directly by native width
     totalSmemWavefronts := totalSmemWavefronts + si.totalWavefronts
     match si.accessWidth with
@@ -6448,31 +6282,11 @@ private def ptxUmmaDescToJson (u : PtxUmmaDescResult) : String :=
   ] ++ "}"
 
 private def ptxParamSiteToJson (p : PtxParamSiteResult) : String :=
-  let kindStr := match p.kind with | .load => "load" | .store => "store" | .atomic => "atomic"
-  "{" ++ String.intercalate "," [
-    s!"\"pc\":{p.pc}",
-    s!"\"opcode\":{ptxJsonStr p.opcode}",
-    s!"\"kind\":{ptxJsonStr kindStr}",
-    s!"\"access_bytes\":{p.accessBytes}",
-    s!"\"is_store\":{p.isStore}",
-    s!"\"active_mask\":{p.activeMask}",
-    s!"\"active_lanes\":{p.activeLanes}",
-    s!"\"in_loop\":{p.inLoop}",
-    s!"\"param_name\":{ptxJsonStr p.paramName}",
-    s!"\"param2_name\":{jsonOptStr p.param2Name}",
-    s!"\"modulus\":{p.modulus}",
-    s!"\"align_step\":{p.alignStep}",
-    s!"\"periodicity_proved\":{p.periodicityProved}",
-    s!"\"proof_method\":{ptxJsonStr p.proofMethod}",
-    s!"\"verdict\":{ptxJsonStr p.verdict.toStr}",
-    s!"\"precondition\":{ptxJsonStr p.precondition}",
-    s!"\"good_residues\":{jsonNatList p.goodResidues}",
-    s!"\"bad_residues\":{jsonNatList p.badResidues}",
-    s!"\"worst_way\":{p.worstWay}",
-    s!"\"worst_witness\":{jsonOptNat p.worstWitness}",
-    s!"\"source_file\":{jsonOptStr p.sourceFile}",
-    s!"\"source_line\":{jsonOptNat p.sourceLine}"
-  ] ++ "}"
+  jsonParamSite p.pc p.opcode (accessKindStr p.kind)
+    [ s!"\"access_bytes\":{p.accessBytes}", s!"\"is_store\":{p.isStore}" ]
+    p.activeMask p.activeLanes p.inLoop p.paramName p.param2Name
+    p.modulus p.alignStep p.periodicityProved p.proofMethod p.verdict.toStr p.precondition
+    p.goodResidues p.badResidues p.worstWay p.worstWitness p.sourceFile p.sourceLine
 
 def ptxKernelResultToJson (k : PtxKernelResult) : String :=
   let sitesJson := "[" ++ String.intercalate "," (k.sites.toList.map ptxSiteToJson) ++ "]"
@@ -6767,43 +6581,39 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
       | .sm90 => "GpuArch.sm90" | .sm100 => "GpuArch.sm100"
       | .sm103 => "GpuArch.sm103" | .sm120 => "GpuArch.sm120"
     let mut descEmitted := 0
+    let emitDescThm (ls : Array String) (thmName docDetail goalStr soundFn : String)
+        (kbMask kbVal : UInt64) (needsHiRes : Bool) : Array String :=
+      let kbStr := s!"(KnownBits64.mk ({kbMask.toNat} : UInt64) ({kbVal.toNat} : UInt64))"
+      let hiHyp := if needsHiRes then " (raw &&& descLowResMask64) = 0 →" else ""
+      let note := if needsHiRes then ", explicit low-word reserved-bit hypothesis" else " over all dynamic SMEM bases"
+      ls.push s!"/-- Universally verified {docDetail}{note}. -/"
+        |>.push s!"theorem {thmName} :"
+        |>.push s!"    ∀ raw : UInt64, {kbStr}.Matches raw →{hiHyp} {goalStr} :="
+        |>.push s!"  {soundFn} {archCtor} {kbStr} (by decide)"
+        |>.push ""
     for w in k.wgmmaDescReports do
       if descEmitted ≥ maxCertSites then break
       let kb : KnownBits64 := ⟨w.kbMask, w.kbVal⟩
+      let thmName := s!"k{kIdx}_{kTag}_pc{w.pc}_wgmma_{w.operand}_valid"
+      let doc := s!"Hopper `wgmma` {w.operand} descriptor at pc={w.pc} ({w.swizzleMode}, SBO={w.sboBytes.getD 0}B)"
+      let goal := s!"ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw)"
       if w.ok && checkWgmmaDescKbBool gArch kb then
-        let thmName := s!"k{kIdx}_{kTag}_pc{w.pc}_wgmma_{w.operand}_valid"
-        lines := lines.push s!"/-- Universally verified Hopper `wgmma` {w.operand} descriptor at pc={w.pc} ({w.swizzleMode}, SBO={w.sboBytes.getD 0}B) over all dynamic SMEM bases. -/"
-        lines := lines.push s!"theorem {thmName} :"
-        lines := lines.push s!"    ∀ raw : UInt64, (KnownBits64.mk ({w.kbMask.toNat} : UInt64) ({w.kbVal.toNat} : UInt64)).Matches raw → ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw) :="
-        lines := lines.push s!"  checkWgmmaDescKbBool_sound {archCtor} (KnownBits64.mk ({w.kbMask.toNat} : UInt64) ({w.kbVal.toNat} : UInt64)) (by decide)"
-        lines := lines.push ""
+        lines := emitDescThm lines thmName doc goal "checkWgmmaDescKbBool_sound" w.kbMask w.kbVal false
         descEmitted := descEmitted + 1
       else if w.ok && checkWgmmaDescHiKbBool gArch kb then
-        let thmName := s!"k{kIdx}_{kTag}_pc{w.pc}_wgmma_{w.operand}_valid"
-        lines := lines.push s!"/-- Universally verified Hopper `wgmma` {w.operand} descriptor at pc={w.pc} ({w.swizzleMode}, SBO={w.sboBytes.getD 0}B, explicit low-word reserved-bit hypothesis). -/"
-        lines := lines.push s!"theorem {thmName} :"
-        lines := lines.push s!"    ∀ raw : UInt64, (KnownBits64.mk ({w.kbMask.toNat} : UInt64) ({w.kbVal.toNat} : UInt64)).Matches raw → (raw &&& descLowResMask64) = 0 → ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw) :="
-        lines := lines.push s!"  checkWgmmaDescHiKbBool_sound {archCtor} (KnownBits64.mk ({w.kbMask.toNat} : UInt64) ({w.kbVal.toNat} : UInt64)) (by decide)"
-        lines := lines.push ""
+        lines := emitDescThm lines thmName doc goal "checkWgmmaDescHiKbBool_sound" w.kbMask w.kbVal true
         descEmitted := descEmitted + 1
     for u in k.ummaDescReports do
       if descEmitted ≥ maxCertSites then break
       let kb : KnownBits64 := ⟨u.kbMask, u.kbVal⟩
+      let thmName := s!"k{kIdx}_{kTag}_pc{u.pc}_umma_{u.operand}_valid"
+      let doc := s!"Blackwell `tcgen05` UMMA {u.operand} descriptor at pc={u.pc} ({u.swizzleMode}, v={u.version.getD 1}, SBO={u.sboBytes.getD 0}B)"
+      let goal := s!"∃ m, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) m"
       if u.ok && checkUmmaDescKbBool gArch kb then
-        let thmName := s!"k{kIdx}_{kTag}_pc{u.pc}_umma_{u.operand}_valid"
-        lines := lines.push s!"/-- Universally verified Blackwell `tcgen05` UMMA {u.operand} descriptor at pc={u.pc} ({u.swizzleMode}, v={u.version.getD 1}, SBO={u.sboBytes.getD 0}B) over all dynamic SMEM bases. -/"
-        lines := lines.push s!"theorem {thmName} :"
-        lines := lines.push s!"    ∀ raw : UInt64, (KnownBits64.mk ({u.kbMask.toNat} : UInt64) ({u.kbVal.toNat} : UInt64)).Matches raw → ∃ m, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) m :="
-        lines := lines.push s!"  checkUmmaDescKbBool_sound {archCtor} (KnownBits64.mk ({u.kbMask.toNat} : UInt64) ({u.kbVal.toNat} : UInt64)) (by decide)"
-        lines := lines.push ""
+        lines := emitDescThm lines thmName doc goal "checkUmmaDescKbBool_sound" u.kbMask u.kbVal false
         descEmitted := descEmitted + 1
       else if u.ok && checkUmmaDescHiKbBool gArch kb then
-        let thmName := s!"k{kIdx}_{kTag}_pc{u.pc}_umma_{u.operand}_valid"
-        lines := lines.push s!"/-- Universally verified Blackwell `tcgen05` UMMA {u.operand} descriptor at pc={u.pc} ({u.swizzleMode}, v={u.version.getD 1}, SBO={u.sboBytes.getD 0}B, explicit low-word reserved-bit hypothesis). -/"
-        lines := lines.push s!"theorem {thmName} :"
-        lines := lines.push s!"    ∀ raw : UInt64, (KnownBits64.mk ({u.kbMask.toNat} : UInt64) ({u.kbVal.toNat} : UInt64)).Matches raw → (raw &&& descLowResMask64) = 0 → ∃ m, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) m :="
-        lines := lines.push s!"  checkUmmaDescHiKbBool_sound {archCtor} (KnownBits64.mk ({u.kbMask.toNat} : UInt64) ({u.kbVal.toNat} : UInt64)) (by decide)"
-        lines := lines.push ""
+        lines := emitDescThm lines thmName doc goal "checkUmmaDescHiKbBool_sound" u.kbMask u.kbVal true
         descEmitted := descEmitted + 1
     -- Emit universal parametric theorems for runtime `ld.param` SMEM sites
     let mut paramEmitted := 0

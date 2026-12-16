@@ -482,8 +482,7 @@ theorem ttgir_padded_shared_alloc_bytes_triton39 :
 
 /-! ### 3. Native Lean 4 `.ttgir` MLIR Text Parser -/
 
-private def hasSubStr (s sub : String) : Bool :=
-  (s.splitOn sub).length > 1
+@[inline] private def hasSubStr (s sub : String) : Bool := fastHasSub s sub
 
 /-- Parse a target architecture string (`sm_90a`, `sm_100a`, `sm_120`, `gfx942`, `gfx950`,
     `cuda:100`, `hip:gfx950`, `cdna3`, `cdna4`, etc.). -/
@@ -848,7 +847,7 @@ def auditTtgirText (ttgir : String) (archOpt : String := "auto") : TtgirModuleRe
     else
       (parseTtgirTarget? archOpt).getD .nvidiaSm100
 
-  let lines := (ttgir.splitOn "\n").toArray
+  let lines := fastSplitLines ttgir
   let mut aliasMap : Std.HashMap String ParsedTtgirAttr := {}
   let mut kernels : Array String := #[]
   let mut curKernel := "<module>"
@@ -1091,11 +1090,6 @@ def suggestTtgirGluonFix (target : TtgirTarget) (s : TtgirSharedAllocSite) : Opt
 
 /-! ### 4. JSON Serializer & Standalone Lean 4 Certificate Emitter -/
 
-private abbrev ttgJsonStr := TileCert.Isa.jsonStr
-
-private def natListJson (xs : List Nat) : String :=
-  "[" ++ String.intercalate "," (xs.map toString) ++ "]"
-
 private def sharedAllocToJson (s : TtgirSharedAllocSite) : String :=
   let kindStr := match s.enc with
     | .swizzledShared _ _ _ _ _    => "swizzled_shared"
@@ -1103,14 +1097,13 @@ private def sharedAllocToJson (s : TtgirSharedAllocSite) : String :=
     | .nvmmaShared _ _ _ _ _       => "nvmma_shared"
     | .paddedShared _ _ _ _        => "padded_shared"
     | .sharedLinear _ _ _          => "shared_linear"
-  let errsJson := "[" ++ String.intercalate "," (s.errors.toList.map ttgJsonStr) ++ "]"
   "{" ++ String.intercalate "," [
     s!"\"line\":{s.lineNo}",
-    s!"\"kernel\":{ttgJsonStr s.kernelName}",
-    s!"\"encoding_name\":{ttgJsonStr s.encName}",
-    s!"\"encoding_kind\":{ttgJsonStr kindStr}",
-    s!"\"shape\":{natListJson s.shape}",
-    s!"\"shape_per_cta\":{natListJson s.shapePerCTA}",
+    s!"\"kernel\":{jsonStr s.kernelName}",
+    s!"\"encoding_name\":{jsonStr s.encName}",
+    s!"\"encoding_kind\":{jsonStr kindStr}",
+    s!"\"shape\":{jsonNatList s.shape}",
+    s!"\"shape_per_cta\":{jsonNatList s.shapePerCTA}",
     s!"\"num_rows\":{s.numRows}",
     s!"\"num_cols\":{s.numCols}",
     s!"\"elem_bits\":{s.elemBits}",
@@ -1118,16 +1111,15 @@ private def sharedAllocToJson (s : TtgirSharedAllocSite) : String :=
     s!"\"valid\":{s.valid}",
     s!"\"bank_conflict_free\":{s.bcf}",
     s!"\"stall_metric\":{s.stallMetric}",
-    s!"\"errors\":{errsJson}"
+    s!"\"errors\":{jsonStrList s.errors.toList}"
   ] ++ "}"
 
 private def tmemAllocToJson (t : TtgirTmemAllocSite) : String :=
-  let errsJson := "[" ++ String.intercalate "," (t.errors.toList.map ttgJsonStr) ++ "]"
   "{" ++ String.intercalate "," [
     s!"\"line\":{t.lineNo}",
-    s!"\"kernel\":{ttgJsonStr t.kernelName}",
-    s!"\"encoding_name\":{ttgJsonStr t.encName}",
-    s!"\"shape\":{natListJson t.shape}",
+    s!"\"kernel\":{jsonStr t.kernelName}",
+    s!"\"encoding_name\":{jsonStr t.encName}",
+    s!"\"shape\":{jsonNatList t.shape}",
     s!"\"elem_bits\":{t.elemBits}",
     s!"\"block_m\":{t.enc.blockM}",
     s!"\"block_n\":{t.enc.blockN}",
@@ -1135,7 +1127,7 @@ private def tmemAllocToJson (t : TtgirTmemAllocSite) : String :=
     s!"\"two_ctas\":{t.enc.twoCTAs}",
     s!"\"required_cols\":{t.requiredCols}",
     s!"\"valid\":{t.valid}",
-    s!"\"errors\":{errsJson}"
+    s!"\"errors\":{jsonStrList t.errors.toList}"
   ] ++ "}"
 
 def ttgirModuleResultToJson (r : TtgirModuleResult) (sourceName : String := "") : String :=
@@ -1151,8 +1143,8 @@ def ttgirModuleResultToJson (r : TtgirModuleResult) (sourceName : String := "") 
   "{" ++ String.intercalate "," [
     "\"verifier\":\"tilecert-lean\"",
     "\"isa\":\"ttgir\"",
-    s!"\"source\":{ttgJsonStr sourceName}",
-    s!"\"arch\":{ttgJsonStr r.arch}",
+    s!"\"source\":{jsonStr sourceName}",
+    s!"\"arch\":{jsonStr r.arch}",
     s!"\"ok\":{r.errors.isEmpty}",
     s!"\"smem_sites_total\":{r.sharedAllocs.size}",
     s!"\"resolved_sites\":{r.sharedAllocs.size}",

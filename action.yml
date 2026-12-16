@@ -168,7 +168,6 @@ runs:
         INPUT_SARIF_OUTPUT: ${{ inputs.sarif-output }}
         INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
         INPUT_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
-        INPUT_VERSION: ${{ inputs.version }}
         INPUT_COMPILER_FLAGS: ${{ inputs.compiler-flags }}
         INPUT_SUGGEST_FIX: ${{ inputs.suggest-fix }}
         INPUT_FIRST_PARTY_ONLY: ${{ inputs.first-party-only }}
@@ -191,7 +190,6 @@ runs:
         import subprocess
         import sys
         import tempfile
-        import uuid
         from pathlib import Path
 
         from tilecert.baseline import (
@@ -574,7 +572,7 @@ runs:
             for k in rep.get("kernels", []):
                 if isinstance(k, dict):
                     if "smem_sites_total" in k:
-                        sliced_sites += int(k.get("smem_sites_sliced", 0))
+                        sliced_sites += int(k.get("smem_sites_sliced", k.get("lds_sites_sliced", 0)))
                         total_sites += int(k.get("smem_sites_total", 0))
                     elif "lds_sites_total" in k:
                         sliced_sites += int(k.get("lds_sites_sliced", 0))
@@ -657,11 +655,7 @@ runs:
         gh_out = os.environ.get("GITHUB_OUTPUT")
         if gh_out:
             with open(gh_out, "a", encoding="utf-8") as out_fh:
-                if "\n" in sarif_output or "\r" in sarif_output:
-                    delim = f"TILECERT_EOF_{uuid.uuid4().hex}"
-                    out_fh.write(f"sarif_file<<{delim}\n{sarif_output}\n{delim}\n")
-                else:
-                    out_fh.write(f"sarif_file={sarif_output}\n")
+                out_fh.write(f"sarif_file={sarif_output}\n")
                 out_fh.write(f"new_findings={len(new_findings)}\n")
                 out_fh.write(f"resolved_findings={len(resolved_findings)}\n")
                 out_fh.write(f"unchanged_findings={unchanged_count}\n")

@@ -20,7 +20,7 @@ import TileCert.Isa.Ttgir
   `tilecert-lean` — Verified GPU Memory-Layout Auditor, Optimizer & C++20 Exporter CLI
   ====================================================================================
   Supports CuTe/CUTLASS layout checking & export, TMA/TMEM/block-scaled checks,
-  PTX/AMDGPU/Triton TTGIR kernel auditing, parametric grid verification & synthesis,
+  PTX/SASS/AMDGPU/Triton TTGIR kernel auditing, parametric grid verification & synthesis,
   and proof-carrying Lean 4 certificate emission.
 -/
 
@@ -221,7 +221,7 @@ private def printUsage : IO Unit := do
   IO.println "  tilecert-lean optimize-parametric --kind <pad|swizzle|gf2> [--arch sm90|sm100|cdna3|cdna4|cdna3And4] [--width <w>] [--access-pattern col|ldmatrix|transpose] [--elem-bytes E] [--min-log-row L0] [--max-log-row L1] [--name N] [--emit-cert F] [--out-hpp F] [--json]"
   IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
-  IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_89|sm_90a|sm_100a|sm_120|sm_120a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--suggest-fix] [--emit-cert Out.lean]"
 
 private def readTextFileSafe (path : String) : IO (Except String String) := do
@@ -310,14 +310,6 @@ private def parseAmdOptTarget? (s : String) : Option AmdOptTarget :=
   | "cdna34" | "cdna3and4" | "cdna3_and_4" | "cdna3+4" | "cdna" => some .cdna3And4
   | _ => none
 
-private def toAmdLdsWidth (w : AccessWidth) : AmdLdsWidth :=
-  match w with
-  | .b8 => .b8
-  | .b16 => .b16
-  | .b32 => .b32
-  | .b64 => .b64
-  | _ => .b128
-
 private partial def parseFlags (args : List String) (opts : CliOpts := {}) :
     Except String CliOpts :=
   match args with
@@ -332,7 +324,7 @@ private partial def parseFlags (args : List String) (opts : CliOpts := {}) :
       | none =>
           match parseAmdOptTarget? v with
           | some t => parseFlags rest { opts with amdTarget := some t }
-          | none => .error s!"unknown --arch '{v}' (expected sm80..sm120 or cdna3|cdna4|cdna34|gfx942|gfx950)"
+          | none => .error s!"unknown --arch '{v}' (expected sm80..sm121a or cdna3|cdna4|cdna34|gfx942|gfx950)"
   | "--width" :: v :: rest =>
       match parseWidthOpt v with
       | some w => parseFlags rest { opts with width := some w }
@@ -495,13 +487,17 @@ private def emitSarifJson (findings : List SarifFinding) : String :=
   "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"TileCert\",\"version\":\"" ++ tilecertVersion ++ "\",\"informationUri\":\"https://github.com/djsaunde/tilecert\",\"rules\":[" ++
   "{\"id\":\"tilecert/bank-conflict\",\"shortDescription\":{\"text\":\"Shared-memory / LDS bank conflict\"}}," ++
   "{\"id\":\"tilecert/parametric-bank-conflict\",\"shortDescription\":{\"text\":\"Parametric shared-memory / LDS bank conflict across runtime parameter values\"}}," ++
+  "{\"id\":\"tilecert/parametric-precondition\",\"shortDescription\":{\"text\":\"Conditional parametric shared-memory bank-conflict precondition\"}}," ++
   "{\"id\":\"tilecert/bounds-violation\",\"shortDescription\":{\"text\":\"Shared-memory / LDS out-of-bounds access\"}}," ++
   "{\"id\":\"tilecert/uninit-read\",\"shortDescription\":{\"text\":\"Read of uninitialized shared memory / LDS\"}}," ++
   "{\"id\":\"tilecert/alignment-trap\",\"shortDescription\":{\"text\":\"Misaligned shared-memory / LDS access\"}}," ++
   "{\"id\":\"tilecert/write-race\",\"shortDescription\":{\"text\":\"Concurrent write collision in shared memory / LDS\"}}," ++
   "{\"id\":\"tilecert/tmem-error\",\"shortDescription\":{\"text\":\"Blackwell TMEM allocation, packing, or sync error\"}}," ++
   "{\"id\":\"tilecert/descriptor-error\",\"shortDescription\":{\"text\":\"Invalid 64-bit Hopper WGMMA or Blackwell UMMA matrix descriptor\"}}," ++
-  "{\"id\":\"tilecert/invalid-swizzle\",\"shortDescription\":{\"text\":\"Invalid CuTe Swizzle parameter invariant\"}}" ++
+  "{\"id\":\"tilecert/invalid-swizzle\",\"shortDescription\":{\"text\":\"Invalid CuTe Swizzle parameter invariant\"}}," ++
+  "{\"id\":\"tilecert/hot-loop-spills\",\"shortDescription\":{\"text\":\"Hot-loop local/scratch register spills (static ISA guardrail)\"}}," ++
+  "{\"id\":\"tilecert/global-devectorization\",\"shortDescription\":{\"text\":\"Contiguous narrow global load/store burst (static ISA guardrail)\"}}," ++
+  "{\"id\":\"tilecert/sass-pattern\",\"shortDescription\":{\"text\":\"SASS lowering or performance guardrail warning\"}}" ++
   "]}},\"results\":[" ++ String.intercalate "," resultsJson ++ "]}]}"
 
 private def formatGf2XorExpr (g : AmdGf2Xor) : String :=
@@ -594,39 +590,46 @@ private def injectJsonFixes (baseJson : String) (fixes : List (String × Nat × 
     (baseJson.dropEnd 1).toString ++ s!",\"suggested_fixes\":{arr}}"
   else baseJson
 
-private def appendPtxSuggestedFixCerts (certTxt : String) (kernels : Array PtxKernelResult) (hotOnly : Bool) : String := Id.run do
+private def appendNvidiaSuggestedFixCerts (certTxt : String) (endMarker label : String)
+    (items : Array (Nat × String × String × Nat × String × AccessWidth × Array Nat)) : String := Id.run do
   let mut thms : Array String := #[]
+  for (kIdx, kName, arch, pc, opcode, effW, sampleAddrs) in items do
+    if let some fx := suggestPtxFix? arch effW sampleAddrs then
+      let wStr := widthName effW
+      let kDoc := sanitizeCommentStr kName
+      let opDoc := sanitizeCommentStr opcode
+      match fx with
+      | .swizzle sw _ _ _ _ =>
+          let addrList := (List.finRange 32).map (fun l => toString (sampleAddrs[l.val]?.getD 0))
+          let arrStr := "#[" ++ String.intercalate ", " addrList ++ "]"
+          let nm := s!"k{kIdx}_pc{pc}_suggested_swizzle"
+          thms := thms.push s!"/-- Verified suggested {label}fix for `{kDoc}` pc={pc} (`{opDoc}`): `Swizzle<{sw.B},{sw.M},{sw.S}>`. -/"
+          thms := thms.push s!"theorem {nm}_valid : (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).Valid := by decide"
+          thms := thms.push s!"theorem {nm}_bcf :"
+          thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) := by"
+          thms := thms.push "  decide"
+          thms := thms.push ""
+      | .padRowStride base stride pad _ =>
+          let nm := s!"k{kIdx}_pc{pc}_suggested_pad"
+          thms := thms.push s!"/-- Verified suggested {label}row-stride padding fix for `{kDoc}` pc={pc} (`{opDoc}`): +{pad}B. -/"
+          thms := thms.push s!"theorem {nm}_bcf :"
+          thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => {base} + l.val * {stride + pad}) := by"
+          thms := thms.push "  decide"
+          thms := thms.push ""
+  if thms.isEmpty then return certTxt
+  let withImport := certTxt.replace "import TileCert.Hardware.BankModel\n" "import TileCert.Hardware.BankModel\nimport TileCert.Hardware.OptimizerModel\n"
+  let body := String.intercalate "\n" thms.toList
+  withImport.replace endMarker (body ++ endMarker)
+
+private def appendPtxSuggestedFixCerts (certTxt : String) (kernels : Array PtxKernelResult) (hotOnly : Bool) : String := Id.run do
+  let mut items : Array (Nat × String × String × Nat × String × AccessWidth × Array Nat) := #[]
   let mut kIdx := 0
   for k in kernels do
     for s in k.sites do
       if !s.bankConflictFree && s.kind != .atomic && s.impactTier != "likely-ptxas-fused" && (!hotOnly || s.inLoop) then
-        let effW := s.effectiveWidth
-        if let some fx := suggestPtxFix? k.arch effW s.sampleAddrs then
-          let wStr := widthName effW
-          let kDoc := sanitizeCommentStr k.name
-          match fx with
-          | .swizzle sw _ _ _ _ =>
-              let addrList := (List.finRange 32).map (fun l => toString (s.sampleAddrs[l.val]?.getD 0))
-              let arrStr := "#[" ++ String.intercalate ", " addrList ++ "]"
-              let nm := s!"k{kIdx}_pc{s.pc}_suggested_swizzle"
-              thms := thms.push s!"/-- Verified suggested fix for `{kDoc}` pc={s.pc} (`{s.opcode}`): `Swizzle<{sw.B},{sw.M},{sw.S}>`. -/"
-              thms := thms.push s!"theorem {nm}_valid : (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).Valid := by decide"
-              thms := thms.push s!"theorem {nm}_bcf :"
-              thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) := by"
-              thms := thms.push "  decide"
-              thms := thms.push ""
-          | .padRowStride base stride pad _ =>
-              let nm := s!"k{kIdx}_pc{s.pc}_suggested_pad"
-              thms := thms.push s!"/-- Verified suggested row-stride padding fix for `{kDoc}` pc={s.pc} (`{s.opcode}`): +{pad}B. -/"
-              thms := thms.push s!"theorem {nm}_bcf :"
-              thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => {base} + l.val * {stride + pad}) := by"
-              thms := thms.push "  decide"
-              thms := thms.push ""
+        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.effectiveWidth, s.sampleAddrs)
     kIdx := kIdx + 1
-  if thms.isEmpty then return certTxt
-  let withImport := certTxt.replace "import TileCert.Hardware.BankModel\n" "import TileCert.Hardware.BankModel\nimport TileCert.Hardware.OptimizerModel\n"
-  let body := String.intercalate "\n" thms.toList
-  withImport.replace "end TileCert.Cert.Ptx" (body ++ "end TileCert.Cert.Ptx")
+  appendNvidiaSuggestedFixCerts certTxt "end TileCert.Cert.Ptx" "" items
 
 private def appendAmdSuggestedFixCerts (certTxt : String) (kernels : Array AmdKernelResult) (hotOnly : Bool) : String := Id.run do
   let mut thms : Array String := #[]
@@ -1076,29 +1079,31 @@ private def cmdOptimize (args : List String) : IO UInt32 := do
       let w := opts.width.getD .ldmatrix_x4
       let certName := sanitizeIdent (opts.name.getD "OptimizedLayout") "OptimizedLayout"
       if let some amdTarget := opts.amdTarget then
-        let wAmd := toAmdLdsWidth w
+        let wAmd := accessWidthToAmd w
+        let finishAmdOpt (res? : Option AmdOptResult) (origAddrs : Fin 64 → Nat) (rowBytes : Nat)
+            (hppDims? : Option (Nat × Nat × Nat)) : IO UInt32 := do
+          match res? with
+          | some res =>
+              emitAmdOptimizeSummary res wAmd
+              if let (some hppPath, some (r, c, eb)) := (opts.outHpp, hppDims?) then
+                match ← writeFileSafe hppPath (emitAmdOptimizedHipHeader certName r c eb res) with
+                | .ok () => IO.println s!"EXPORTED_HPP={hppPath}"
+                | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+              if let some leanPath := opts.outLean then
+                match ← writeFileSafe leanPath (emitAmdOptimizedLeanCert certName amdTarget wAmd origAddrs res rowBytes) with
+                | .ok () => IO.println s!"EXPORTED_LEAN={leanPath}"
+                | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+              return 0
+          | none =>
+              IO.println "VERIFIED_BCF=false"
+              IO.println "STRATEGY=UNSOLVED"
+              return 1
         match opts.rows, opts.cols, opts.layout, opts.ptxExpr with
         | some rows, some cols, _, _ =>
             let eb := opts.elemBytes.getD 2
             let rowBytes := cols * eb
-            let rMod := max 1 rows
-            let origAddrs : Fin 64 → Nat := fun l => (l.val % rMod) * rowBytes
-            match optimizeAmdTile2D amdTarget rows cols eb wAmd with
-            | some res =>
-                emitAmdOptimizeSummary res wAmd
-                if let some hppPath := opts.outHpp then
-                  match ← writeFileSafe hppPath (emitAmdOptimizedHipHeader certName rows cols eb res) with
-                  | .ok () => IO.println s!"EXPORTED_HPP={hppPath}"
-                  | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-                if let some leanPath := opts.outLean then
-                  match ← writeFileSafe leanPath (emitAmdOptimizedLeanCert certName amdTarget wAmd origAddrs res rowBytes) with
-                  | .ok () => IO.println s!"EXPORTED_LEAN={leanPath}"
-                  | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-                return 0
-            | none =>
-                IO.println "VERIFIED_BCF=false"
-                IO.println "STRATEGY=UNSOLVED"
-                return 1
+            let origAddrs : Fin 64 → Nat := fun l => (l.val % max 1 rows) * rowBytes
+            return ← finishAmdOpt (optimizeAmdTile2D amdTarget rows cols eb wAmd) origAddrs rowBytes (some (rows, cols, eb))
         | none, none, some rawLayout, _ =>
             match parseLayoutExpr rawLayout with
             | .error e => IO.eprintln s!"PARSE_ERROR: {e}"; return 1
@@ -1113,27 +1118,11 @@ private def cmdOptimize (args : List String) : IO UInt32 := do
                   match L.inner.shape with
                   | .tuple [.atom r, .atom c] => (r, c)
                   | _ => (64, max 1 (totalElems / 64))
-                let rowBytes := cols * eb
                 let origAddrs : Fin 64 → Nat := fun l =>
                   let idx := if opts.accessMode == "linear" then l.val else (l.val % max 1 rows) * cols
                   let off := L.inner.evalIdx (idx % totalElems)
                   (if off < 0 then 0 else off.toNat) * eb
-                match optimizeAmdWave amdTarget wAmd origAddrs bufB with
-                | some res =>
-                    emitAmdOptimizeSummary res wAmd
-                    if let some hppPath := opts.outHpp then
-                      match ← writeFileSafe hppPath (emitAmdOptimizedHipHeader certName rows cols eb res) with
-                      | .ok () => IO.println s!"EXPORTED_HPP={hppPath}"
-                      | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-                    if let some leanPath := opts.outLean then
-                      match ← writeFileSafe leanPath (emitAmdOptimizedLeanCert certName amdTarget wAmd origAddrs res rowBytes) with
-                      | .ok () => IO.println s!"EXPORTED_LEAN={leanPath}"
-                      | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-                    return 0
-                | none =>
-                    IO.println "VERIFIED_BCF=false"
-                    IO.println "STRATEGY=UNSOLVED"
-                    return 1
+                return ← finishAmdOpt (optimizeAmdWave amdTarget wAmd origAddrs bufB) origAddrs (cols * eb) (some (rows, cols, eb))
         | none, none, none, some ptxStr =>
             match parsePtxSexpr ptxStr with
             | .error e => IO.eprintln s!"PARSE_ERROR: {e}"; return 1
@@ -1142,18 +1131,7 @@ private def cmdOptimize (args : List String) : IO UInt32 := do
                   e.eval (fun v => if v == "l" || v == "tid" then l.val else 0)
                 let maxA := (List.finRange 64).foldl (fun acc l => max acc (origAddrs l)) 0 + wAmd.bytesPerAccess
                 let bufB := max 4096 (((maxA + 4095) / 4096) * 4096)
-                match optimizeAmdWave amdTarget wAmd origAddrs bufB with
-                | some res =>
-                    emitAmdOptimizeSummary res wAmd
-                    if let some leanPath := opts.outLean then
-                      match ← writeFileSafe leanPath (emitAmdOptimizedLeanCert certName amdTarget wAmd origAddrs res 0) with
-                      | .ok () => IO.println s!"EXPORTED_LEAN={leanPath}"
-                      | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-                    return 0
-                | none =>
-                    IO.println "VERIFIED_BCF=false"
-                    IO.println "STRATEGY=UNSOLVED"
-                    return 1
+                return ← finishAmdOpt (optimizeAmdWave amdTarget wAmd origAddrs bufB) origAddrs 0 none
         | _, _, _, _ =>
             IO.eprintln "ERROR: optimize requires --rows R --cols C, --layout, or --expr/--ptx-expr"
             return 2
@@ -1249,8 +1227,8 @@ private def parseJsonNatAfter (chunk key : String) : Option Nat :=
 
 private def hasJsonBoolAfter (chunk key : String) (expected : Bool) : Bool :=
   let vStr := if expected then "true" else "false"
-  (chunk.splitOn ("\"" ++ key ++ "\": " ++ vStr)).length > 1 ||
-  (chunk.splitOn ("\"" ++ key ++ "\":" ++ vStr)).length > 1
+  fastHasSub chunk ("\"" ++ key ++ "\": " ++ vStr) ||
+  fastHasSub chunk ("\"" ++ key ++ "\":" ++ vStr)
 
 private def extractBaselineKeysFromJson (txt : String) : Std.HashSet String := Id.run do
   let mut keys : Std.HashSet String := {}
@@ -1540,6 +1518,21 @@ private def printDedupSiteSummary
       let extra := if n > 1 then s!" (+{n - 1} other instantiation(s))" else ""
       IO.println s!"  [{tag}] {loc}{op} {mw}-way ({firstK}){extra}"
 
+private def applyStrictAuditErrors (spaceLabel : String) (sitesTotal sitesSliced : Nat)
+    (provedBcfParam condOrConfParam unprovedParam : Nat) (extraMsg? : Option String)
+    (errs : Array String) : Array String := Id.run do
+  let mut out := errs
+  let covered := min sitesTotal (sitesSliced + provedBcfParam + condOrConfParam + unprovedParam)
+  if sitesTotal > covered then
+    out := out.push s!"strict mode: {sitesTotal - covered} of {sitesTotal} {spaceLabel} site(s) could not be sliced/modeled"
+  if condOrConfParam > 0 then
+    out := out.push s!"strict mode: {condOrConfParam} parametric {spaceLabel} site(s) have unconstrained parameter preconditions (supply --assume or fix layout)"
+  if unprovedParam > 0 then
+    out := out.push s!"strict mode: {unprovedParam} parametric {spaceLabel} site(s) used bounded sampling (non-periodic op on param — use --emit-cert for BitVec 32 bv_decide proof)"
+  if let some msg := extraMsg? then
+    out := out.push msg
+  return out
+
 private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
   let o ← match parseAuditOpts args false with
     | .ok o => pure o
@@ -1560,28 +1553,11 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
   let kernels :=
     if !o.strictMode then rawKernels
     else rawKernels.map fun (k : AmdKernelResult) =>
-      let provedBcfParam : Nat := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict == .alwaysBcf).size
-      let condOrConfParam : Nat := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict != .alwaysBcf).size
-      let unprovedParam : Nat := (k.parametricSites.filter fun ps => !ps.periodicityProved).size
-      let covered : Nat := min k.ldsSitesTotal (k.ldsSitesSliced + provedBcfParam + condOrConfParam + unprovedParam)
-      let errs1 : Array String :=
-        if k.ldsSitesTotal > covered then
-          let unsliced := k.ldsSitesTotal - covered
-          k.errors.push s!"strict mode: {unsliced} of {k.ldsSitesTotal} LDS site(s) could not be sliced/modeled"
-        else k.errors
-      let errs1a : Array String :=
-        if condOrConfParam > 0 then
-          errs1.push s!"strict mode: {condOrConfParam} parametric LDS site(s) have unconstrained parameter preconditions (supply --assume or fix layout)"
-        else errs1
-      let errs1b : Array String :=
-        if unprovedParam > 0 then
-          errs1a.push s!"strict mode: {unprovedParam} parametric LDS site(s) used bounded sampling (non-periodic op on param — use --emit-cert for BitVec 32 bv_decide proof)"
-        else errs1a
-      let errs2 : Array String :=
-        if k.unmodeledLdsOps > 0 then
-          errs1b.push s!"strict mode: {k.unmodeledLdsOps} unmodeled ds_*/flat_* op(s) could touch LDS"
-        else errs1b
-      { k with errors := errs2 }
+      let provedBcfParam := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict == .alwaysBcf).size
+      let condOrConfParam := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict != .alwaysBcf).size
+      let unprovedParam := (k.parametricSites.filter fun ps => !ps.periodicityProved).size
+      let extra? := if k.unmodeledLdsOps > 0 then some s!"strict mode: {k.unmodeledLdsOps} unmodeled ds_*/flat_* op(s) could touch LDS" else none
+      { k with errors := applyStrictAuditErrors "LDS" k.ldsSitesTotal k.ldsSitesSliced provedBcfParam condOrConfParam unprovedParam extra? k.errors }
   if let some cp := o.certOut then
     let baseCert := emitAmdLeanCert kernels o.maxCertSites
     let finalCert := if o.suggestFix then appendAmdSuggestedFixCerts baseCert kernels o.hotOnly else baseCert
@@ -1745,28 +1721,11 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
   let kernels :=
     if !o.strictMode then rawKernels
     else rawKernels.map fun (k : PtxKernelResult) =>
-      let provedBcfParam : Nat := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict == .alwaysBcf).size
-      let condOrConfParam : Nat := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict != .alwaysBcf).size
-      let unprovedParam : Nat := (k.parametricSites.filter fun ps => !ps.periodicityProved).size
-      let covered : Nat := min k.smemSitesTotal (k.smemSitesSliced + provedBcfParam + condOrConfParam + unprovedParam)
-      let errs1 : Array String :=
-        if k.smemSitesTotal > covered then
-          let unsliced := k.smemSitesTotal - covered
-          k.errors.push s!"strict mode: {unsliced} of {k.smemSitesTotal} SMEM site(s) could not be sliced/modeled"
-        else k.errors
-      let errs1a : Array String :=
-        if condOrConfParam > 0 then
-          errs1.push s!"strict mode: {condOrConfParam} parametric SMEM site(s) have unconstrained parameter preconditions (supply --assume or fix layout)"
-        else errs1
-      let errs1b : Array String :=
-        if unprovedParam > 0 then
-          errs1a.push s!"strict mode: {unprovedParam} parametric SMEM site(s) used bounded sampling (non-periodic op on param — use --emit-cert for BitVec 32 bv_decide proof)"
-        else errs1a
-      let errs2 : Array String :=
-        if k.unresolvedGenericMemOps > 0 then
-          errs1b.push s!"strict mode: {k.unresolvedGenericMemOps} unresolved generic ld/st/atom/red op(s) could alias SMEM"
-        else errs1b
-      { k with errors := errs2 }
+      let provedBcfParam := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict == .alwaysBcf).size
+      let condOrConfParam := (k.parametricSites.filter fun ps => ps.periodicityProved && ps.verdict != .alwaysBcf).size
+      let unprovedParam := (k.parametricSites.filter fun ps => !ps.periodicityProved).size
+      let extra? := if k.unresolvedGenericMemOps > 0 then some s!"strict mode: {k.unresolvedGenericMemOps} unresolved generic ld/st/atom/red op(s) could alias SMEM" else none
+      { k with errors := applyStrictAuditErrors "SMEM" k.smemSitesTotal k.smemSitesSliced provedBcfParam condOrConfParam unprovedParam extra? k.errors }
   if let some cp := o.certOut then
     let baseCert := emitPtxLeanCert kernels o.maxCertSites
     let finalCert := if o.suggestFix then appendPtxSuggestedFixCerts baseCert kernels o.hotOnly else baseCert
@@ -1891,37 +1850,14 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
   finishAuditExit o baseKeys? (ptxCurrentFindingKeys kernels) (kernels.any (fun k => !k.errors.isEmpty))
 
 private def appendSassSuggestedFixCerts (certTxt : String) (kernels : Array SassKernelResult) : String := Id.run do
-  let mut thms : Array String := #[]
+  let mut items : Array (Nat × String × String × Nat × String × AccessWidth × Array Nat) := #[]
   let mut kIdx := 0
   for k in kernels do
     for s in k.sites do
       if s.resolved && !s.bankConflictFree && s.kind != .atomic && s.sampleAddrs.size == 32 then
-        if let some fx := suggestPtxFix? k.arch s.accessWidth s.sampleAddrs then
-          let wStr := widthName s.accessWidth
-          let kDoc := sanitizeCommentStr k.name
-          match fx with
-          | .swizzle sw _ _ _ _ =>
-              let addrList := (List.finRange 32).map (fun l => toString (s.sampleAddrs[l.val]?.getD 0))
-              let arrStr := "#[" ++ String.intercalate ", " addrList ++ "]"
-              let nm := s!"k{kIdx}_pc{s.pc}_suggested_swizzle"
-              thms := thms.push s!"/-- Verified suggested SASS fix for `{kDoc}` pc={s.pc} (`{sanitizeCommentStr s.opcode}`): `Swizzle<{sw.B},{sw.M},{sw.S}>`. -/"
-              thms := thms.push s!"theorem {nm}_valid : (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).Valid := by decide"
-              thms := thms.push s!"theorem {nm}_bcf :"
-              thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) := by"
-              thms := thms.push "  decide"
-              thms := thms.push ""
-          | .padRowStride base stride pad _ =>
-              let nm := s!"k{kIdx}_pc{s.pc}_suggested_pad"
-              thms := thms.push s!"/-- Verified suggested SASS row-stride padding fix for `{kDoc}` pc={s.pc} (`{sanitizeCommentStr s.opcode}`): +{pad}B. -/"
-              thms := thms.push s!"theorem {nm}_bcf :"
-              thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => {base} + l.val * {stride + pad}) := by"
-              thms := thms.push "  decide"
-              thms := thms.push ""
+        items := items.push (kIdx, k.name, k.arch, s.pc, s.opcode, s.accessWidth, s.sampleAddrs)
     kIdx := kIdx + 1
-  if thms.isEmpty then return certTxt
-  let withImport := certTxt.replace "import TileCert.Hardware.BankModel\n" "import TileCert.Hardware.BankModel\nimport TileCert.Hardware.OptimizerModel\n"
-  let body := String.intercalate "\n" thms.toList
-  withImport.replace "end TileCert.Cert.Sass" (body ++ "end TileCert.Cert.Sass")
+  appendNvidiaSuggestedFixCerts certTxt "end TileCert.Cert.Sass" "SASS " items
 
 private def sassCurrentFindingKeys (kernels : Array SassKernelResult) (hotOnly : Bool := false) : List String := Id.run do
   let mut keys : List String := []
@@ -2357,7 +2293,6 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
           let aw := accessWidthToAmd width
           analyzeAmdSymbolicParam pName .cdna4 .load aw fullWaveMask64
             (fun pVal l => l.val * (pVal * elemBytes)) step
-    let witJson := match analysis.worstWitness with | some wv => toString wv | none => "null"
     if jsonMode then
       IO.println ("{" ++ String.intercalate "," [
         "\"mode\":\"stride_param\"",
@@ -2372,7 +2307,7 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
         s!"\"good_residues\":{jsonNatList analysis.goodResidues}",
         s!"\"bad_residues\":{jsonNatList analysis.badResidues}",
         s!"\"worst_way\":{analysis.worstWay}",
-        s!"\"worst_witness\":{witJson}"
+        s!"\"worst_witness\":{jsonOptNat analysis.worstWitness}"
       ] ++ "}")
     else
       IO.println s!"MODE=stride_param ARCH={arch.toName} WIDTH={widthName width} PARAM={analysis.paramName}"
@@ -2433,15 +2368,10 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
           | some r => pure (emitParametricSwizzleLeanCert thmName { r with verifiedPts := n })
           | none =>
               if gridFile?.isSome then
-                let archCtor := match gridArch with
-                  | .sm90 => ".sm90" | .sm100 => ".sm100" | .cdna3 => ".cdna3"
-                  | .cdna4 => ".cdna4" | .cdna3And4 => ".cdna3And4"
-                let wCtor := match gridW with
-                  | .b8 => ".b8" | .b16 => ".b16" | .b32 => ".b32" | .b64 => ".b64"
-                  | .b128 => ".b128" | .b256 => ".b256"
-                  | .ldmatrix_x1 => ".ldmatrix_x1" | .ldmatrix_x2 => ".ldmatrix_x2" | .ldmatrix_x4 => ".ldmatrix_x4"
+                let archCtor := "." ++ gridArch.toName
+                let wCtor := "." ++ widthName gridW
                 let ptStrs := gridPts.map fun pt =>
-                  let pc := match pt.accessPattern with | .col => ".col" | .ldmatrix => ".ldmatrix" | .transpose => ".transpose"
+                  let pc := "." ++ pt.accessPattern.toStr
                   "  { paramN := " ++ toString pt.paramN ++ ", paramSub := " ++ toString pt.paramSub ++
                   ", swizzle := { B := " ++ toString pt.swizzle.B ++ ", M := " ++ toString pt.swizzle.M ++
                   ", S := " ++ toString pt.swizzle.S ++ " }, vecBytes := " ++ toString pt.vecBytes ++

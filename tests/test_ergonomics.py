@@ -246,7 +246,7 @@ def _run_action_audit_step(tmp_path: Path, env_overrides: dict) -> tuple[subproc
     gh_out.write_text("")
     env = os.environ.copy()
     env.update({
-        "PYTHONPATH": str(REPO_ROOT),
+        "PYTHONPATH": str(REPO_ROOT / "python"),
         "TILECERT_BIN": str(LEAN_CLI),
         "TILECERT_ACTION_PATH": str(REPO_ROOT),
         "INPUT_ARCH": "auto",

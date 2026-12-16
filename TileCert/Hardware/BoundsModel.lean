@@ -94,48 +94,16 @@ private theorem maxAlignment_eq_pow (sw : Swizzle) : sw.maxAlignment = 2 ^ sw.M 
   unfold Swizzle.maxAlignment
   simp [Nat.shiftLeft_eq]
 
-private theorem testBit_false_of_lt_pow {n i : Nat} (h : n < 2 ^ i) : n.testBit i = false := by
-  rw [Nat.testBit_eq_decide_div_mod_eq, Nat.div_eq_of_lt h]
-  decide
-
-private theorem testBit_yyyMskNat' (sw : Swizzle) (i : Nat) :
-    sw.yyyMskNat.testBit i = (decide (sw.yShift ≤ i) && decide (i < sw.yShift + sw.B)) := by
-  unfold Swizzle.yyyMskNat
-  rw [Nat.testBit_shiftLeft]
-  by_cases hge : sw.yShift ≤ i
-  · have hpow : 1 <<< sw.B = 2 ^ sw.B := by simp [Nat.shiftLeft_eq]
-    rw [hpow, Nat.testBit_two_pow_sub_one]
-    have hiff : (i - sw.yShift < sw.B) ↔ (i < sw.yShift + sw.B) := by omega
-    simp [hge, hiff]
-  · simp [hge]
-
-private theorem shiftrNat_and_yyyMsk_testBit_high (sw : Swizzle) (x i : Nat)
-    (hi : sw.windowBits ≤ i) :
-    (Swizzle.shiftrNat (x &&& sw.yyyMskNat) sw.S).testBit i = false := by
-  unfold Swizzle.shiftrNat Swizzle.windowBits at *
-  by_cases hs : 0 ≤ sw.S
-  · have hto : sw.S.toNat = sw.S.natAbs := by omega
-    simp only [hs, ↓reduceIte, Nat.testBit_shiftRight, Nat.testBit_and, testBit_yyyMskNat',
-               Swizzle.yShift]
-    have hnot : ¬ (sw.S.toNat + i < sw.M + sw.S.toNat + sw.B) := by omega
-    simp [hnot]
-  · simp only [hs, ↓reduceIte, Nat.testBit_shiftLeft, Nat.testBit_and, testBit_yyyMskNat',
-               Swizzle.yShift]
-    by_cases hge : sw.S.natAbs ≤ i
-    · have hnot : ¬ (i - sw.S.natAbs < sw.M + sw.B) := by omega
-      simp [hge, hnot]
-    · simp [hge]
-
 private theorem shiftrNat_and_yyyMsk_testBit_low (sw : Swizzle) (x i : Nat)
     (hi : i < sw.M) :
     (Swizzle.shiftrNat (x &&& sw.yyyMskNat) sw.S).testBit i = false := by
   unfold Swizzle.shiftrNat
   by_cases hs : 0 ≤ sw.S
-  · simp only [hs, ↓reduceIte, Nat.testBit_shiftRight, Nat.testBit_and, testBit_yyyMskNat',
+  · simp only [hs, ↓reduceIte, Nat.testBit_shiftRight, Nat.testBit_and, testBit_yyyMskNat,
                Swizzle.yShift]
     have hnot : ¬ (sw.M + sw.S.toNat ≤ sw.S.toNat + i) := by omega
     simp [hnot]
-  · simp only [hs, ↓reduceIte, Nat.testBit_shiftLeft, Nat.testBit_and, testBit_yyyMskNat',
+  · simp only [hs, ↓reduceIte, Nat.testBit_shiftLeft, Nat.testBit_and, testBit_yyyMskNat,
                Swizzle.yShift]
     by_cases hge : sw.S.natAbs ≤ i
     · have hnot : ¬ (sw.M ≤ i - sw.S.natAbs) := by omega
@@ -146,21 +114,7 @@ private theorem shiftrNat_and_yyyMsk_testBit_low (sw : Swizzle) (x i : Nat)
 theorem swizzle_applyNat_lt_span (sw : Swizzle) (a : Nat) (ha : a < sw.spanSize) :
     sw.applyNat a < sw.spanSize := by
   rw [spanSize_eq_pow] at ha ⊢
-  unfold Swizzle.applyNat
-  have heq : (a ^^^ Swizzle.shiftrNat (a &&& sw.yyyMskNat) sw.S) =
-      (a ^^^ Swizzle.shiftrNat (a &&& sw.yyyMskNat) sw.S) % 2 ^ sw.windowBits := by
-    apply Nat.eq_of_testBit_eq
-    intro i
-    rw [Nat.testBit_mod_two_pow]
-    by_cases hi : i < sw.windowBits
-    · simp [hi]
-    · have hge : sw.windowBits ≤ i := by omega
-      have hle : 2 ^ sw.windowBits ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) hge
-      have h1 : a.testBit i = false := testBit_false_of_lt_pow (Nat.lt_of_lt_of_le ha hle)
-      have h2 := shiftrNat_and_yyyMsk_testBit_high sw a i hge
-      simp [hi, Nat.testBit_xor, h1, h2]
-  rw [heq]
-  exact Nat.mod_lt _ (Nat.two_pow_pos sw.windowBits)
+  exact applyNat_lt_span sw a ha
 
 /-- Applying any `Swizzle` preserves all low `M` bits (`x % sw.maxAlignment`). -/
 theorem swizzle_applyNat_mod_maxAlignment (sw : Swizzle) (x : Nat) :
@@ -380,16 +334,8 @@ theorem SwizzlePreservesAlignment (sw : Swizzle) (alignBytes x : Nat)
     (halign : AlignedAccess alignBytes x) :
     AlignedAccess alignBytes (sw.applyNat x) := by
   unfold AlignedAccess at *
-  have hmod : sw.applyNat x % sw.maxAlignment = x % sw.maxAlignment := by
-    rw [maxAlignment_eq_pow]
-    apply Nat.eq_of_testBit_eq
-    intro i
-    rw [Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow]
-    by_cases hi : i < sw.M
-    · simp only [hi, decide_true, Bool.true_and]
-      unfold Swizzle.applyNat
-      rw [Nat.testBit_xor, shiftrNat_and_yyyMsk_testBit_low sw x i hi, Bool.xor_false]
-    · simp [hi]
+  have hmod : sw.applyNat x % sw.maxAlignment = x % sw.maxAlignment :=
+    swizzle_applyNat_mod_maxAlignment sw x
   have h1 : (sw.applyNat x % sw.maxAlignment) % alignBytes = sw.applyNat x % alignBytes :=
     Nat.mod_mod_of_dvd (sw.applyNat x) hdvd
   have h2 : (x % sw.maxAlignment) % alignBytes = x % alignBytes :=

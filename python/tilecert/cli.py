@@ -487,6 +487,18 @@ def merge_sarif_docs(docs: List[Tuple[Dict[str, Any], str]], base_dir: str) -> D
     }
 
 
+def _clang_candidates() -> Tuple[str, ...]:
+    return ("clang++", "clang++-18", "clang++-19", "clang++-17", "/opt/rocm/llvm/bin/clang++")
+
+
+def _is_parametric_always_conflict(ps: Dict[str, Any]) -> bool:
+    return (
+        ps.get("verdict") == "ALWAYS_CONFLICT"
+        and bool(ps.get("periodicity_proved", True))
+        and ps.get("kind") != "atomic"
+    )
+
+
 def compile_cu_to_ptx(
     cu_path: str,
     out_ptx: str,
@@ -505,7 +517,7 @@ def compile_cu_to_ptx(
         return False, eff_arch, "compiler 'hipcc' cannot compile CUDA .cu files; use nvcc, clang, or auto"
 
     nvcc_bin = _find_tool("TILECERT_REAL_NVCC", _nvcc_candidates())
-    clang_bin = _find_tool("TILECERT_CLANG", ("clang++", "clang++-18", "clang++-19", "clang++-17", "/opt/rocm/llvm/bin/clang++"))
+    clang_bin = _find_tool("TILECERT_CLANG", _clang_candidates())
 
     nvcc_err = ""
     if compiler == "nvcc" or (compiler == "auto" and nvcc_bin):
@@ -657,16 +669,12 @@ def compile_hip_to_asm(
     inc_flags = [f"-I{d}" for d in (includes or [])]
     def_flags = [f"-D{d}" for d in (defines or [])]
     x_flags = list(extra_flags or [])
-    eff_arch = "gfx942" if arch == "auto" else arch
-    if eff_arch.lower() in ("cdna3", "mi300", "mi300x"):
-        eff_arch = "gfx942"
-    elif eff_arch.lower() in ("cdna4", "mi350", "mi350x", "mi355", "mi355x"):
-        eff_arch = "gfx950"
+    eff_arch = "gfx942" if arch == "auto" else _normalize_rocm_arch(arch)
     if compiler == "nvcc":
         return False, eff_arch, "compiler 'nvcc' cannot compile HIP .hip files; use hipcc, clang, or auto"
 
     hipcc_bin = _find_tool("TILECERT_REAL_HIPCC", _hipcc_candidates())
-    clang_bin = _find_tool("TILECERT_CLANG", ("clang++", "clang++-18", "clang++-19", "clang++-17", "/opt/rocm/llvm/bin/clang++"))
+    clang_bin = _find_tool("TILECERT_CLANG", _clang_candidates())
 
     hipcc_err = ""
     if compiler == "hipcc" or (compiler == "auto" and hipcc_bin):
@@ -895,13 +903,7 @@ def _print_lean_summary(
             tot_all = int(k.get("lds_sites_total", tot_s))
             unmodeled = int(k.get("unmodeled_lds_ops", 0))
         psites = k.get("parametric_sites") or []
-        param_always_conf = sum(
-            1
-            for ps in psites
-            if ps.get("verdict") == "ALWAYS_CONFLICT"
-            and ps.get("periodicity_proved", True)
-            and ps.get("kind") != "atomic"
-        )
+        param_always_conf = sum(1 for ps in psites if _is_parametric_always_conflict(ps))
         kc += param_always_conf
         n_err += len(k_errs)
         n_conf += kc
@@ -975,12 +977,14 @@ def _print_lean_summary(
                 file=stream,
             )
         if check_global:
-            for g in k.get("global_site_reports") or []:
+            for g in k.get("global_site_reports") or k.get("global_sites") or []:
                 if not g.get("coalesced", True):
-                    if "distinct_sectors_32b" in g:
+                    if "distinct_sectors_32b" in g or "distinct_sectors" in g:
+                        ds = g.get("distinct_sectors_32b", g.get("distinct_sectors"))
+                        ids = g.get("ideal_sectors_32b", g.get("ideal_sectors"))
                         print(
                             f"  [GLOBAL] pc={g.get('pc')} {g.get('opcode')}: "
-                            f"{g.get('distinct_sectors_32b')} 32B sectors (ideal {g.get('ideal_sectors_32b')})",
+                            f"{ds} 32B sectors (ideal {ids})",
                             file=stream,
                         )
                     else:
@@ -1088,9 +1092,9 @@ def _llvm_objdump_candidates() -> Tuple[str, ...]:
 
 def _normalize_rocm_arch(arch: str) -> str:
     lo = arch.strip().lower()
-    if lo == "cdna3":
+    if lo in ("cdna3", "mi300", "mi300x"):
         return "gfx942"
-    if lo == "cdna4":
+    if lo in ("cdna4", "mi350", "mi350x", "mi355", "mi355x"):
         return "gfx950"
     return lo
 
@@ -1559,8 +1563,6 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                                     f"STS.32={sd['sts_32']} STS.64={sd['sts_64']} STS.128={sd['sts_128']}"
                                 )
                     continue
-            else:
-                continue
 
             for ji, (subcmd, artifact_path, eff_arch) in enumerate(jobs):
                 cert_out: Optional[str] = None
@@ -1606,14 +1608,8 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                         cc = sum(1 for s in ttg_sites if isinstance(s, dict) and not s.get("bank_conflict_free", s.get("bcf", True)))
                     else:
                         cc = sum(
-                            int(k.get("smem_sites_bank_conflicts", k.get("lds_sites_bank_conflicts", 0)))
-                            + sum(
-                                1
-                                for ps in (k.get("parametric_sites") or [])
-                                if ps.get("verdict") == "ALWAYS_CONFLICT"
-                                and ps.get("periodicity_proved", True)
-                                and ps.get("kind") != "atomic"
-                            )
+                            int(k.get("smem_sites_bank_conflicts", k.get("conflict_sites", k.get("lds_sites_bank_conflicts", 0))))
+                            + sum(1 for ps in (k.get("parametric_sites") or []) if _is_parametric_always_conflict(ps))
                             for k in (j_obj.get("kernels") or [])
                             if isinstance(k, dict)
                         )
@@ -1802,12 +1798,9 @@ def _resolve_triton_target_spec(arch: str, warp_size: Optional[int] = None) -> T
         return ("cuda", 80, warp_size or 32)
     if a in ("sm_89", "sm89", "ada"):
         return ("cuda", 89, warp_size or 32)
-    if a in ("gfx942", "cdna3", "mi300x"):
-        return ("hip", "gfx942", warp_size or 64)
-    if a in ("gfx950", "cdna4", "mi350x", "mi355x"):
-        return ("hip", "gfx950", warp_size or 64)
-    if a.startswith("gfx"):
-        return ("hip", a, warp_size or 64)
+    norm_amd = _normalize_rocm_arch(a)
+    if norm_amd.startswith("gfx"):
+        return ("hip", norm_amd, warp_size or 64)
     m = re.match(r"^sm_?(\d+)", a)
     if m:
         return ("cuda", int(m.group(1)), warp_size or 32)
@@ -2578,20 +2571,8 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
 
         b_psites = bk.get("parametric_sites") or []
         a_psites = ak.get("parametric_sites") or []
-        b_param_always_conf = sum(
-            1
-            for p in b_psites
-            if p.get("verdict") == "ALWAYS_CONFLICT"
-            and p.get("periodicity_proved", True)
-            and p.get("kind") != "atomic"
-        )
-        a_param_always_conf = sum(
-            1
-            for p in a_psites
-            if p.get("verdict") == "ALWAYS_CONFLICT"
-            and p.get("periodicity_proved", True)
-            and p.get("kind") != "atomic"
-        )
+        b_param_always_conf = sum(1 for p in b_psites if _is_parametric_always_conflict(p))
+        a_param_always_conf = sum(1 for p in a_psites if _is_parametric_always_conflict(p))
         b_param_worst_way = max((int(p.get("worst_way", 1)) for p in b_psites), default=1)
         a_param_worst_way = max((int(p.get("worst_way", 1)) for p in a_psites), default=1)
         param_reg = (a_param_always_conf > b_param_always_conf) or (
@@ -2863,6 +2844,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "check-parametric",
         "optimize-parametric",
         "audit-amdgpu",
+        "audit-sass",
         "audit-ttgir",
     }
 
@@ -2891,11 +2873,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if cmd == "audit":
         return cmd_audit(rest)
     if cmd == "audit-cuda":
-        if "--arch" not in rest and "-h" not in rest and "--help" not in rest:
+        if not _has_flag(rest, "--arch") and "-h" not in rest and "--help" not in rest:
             rest = ["--arch", "sm_90a"] + rest
         return cmd_audit(rest, prog="tilecert audit-cuda")
     if cmd == "audit-hip":
-        if "--arch" not in rest and "-h" not in rest and "--help" not in rest:
+        if not _has_flag(rest, "--arch") and "-h" not in rest and "--help" not in rest:
             rest = ["--arch", "gfx950"] + rest
         return cmd_audit(rest, prog="tilecert audit-hip")
     if cmd == "audit-triton":

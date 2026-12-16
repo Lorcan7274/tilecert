@@ -242,9 +242,6 @@ end GF2LinearLayout
 
 /-! ### Triton `AMDRotatingSharedEncodingAttr::toLinearLayout` (Issue #9 / `triton#13128`) -/
 
-/-- Exact integer log2 for powers of 2. -/
-private def log2Pow2 (n : Nat) : Nat := Nat.log2 n
-
 /-- Build Triton's `AMDRotatingSharedEncodingAttr` 2D GF(2) Linear Layout
     (`LinearLayoutConversions.cpp:130-145`):
     maps `offset ∈ [0, numRows * numCols)` to packed `(row * numCols + col)` bits:
@@ -256,8 +253,8 @@ private def log2Pow2 (n : Nat) : Nat := Nat.log2 n
           `basis(row) = row * numCols + ((vec * combinedPhase) % numCols)` -/
 def amdRotatingSharedLinearLayout (numRows numCols vec perPhase maxPhase : Nat) :
     GF2LinearLayout :=
-  let colBits := log2Pow2 numCols
-  let rowBits := log2Pow2 numRows
+  let colBits := Nat.log2 numCols
+  let rowBits := Nat.log2 numRows
   let colBases := (List.range colBits).map (fun i => 1 <<< i)
   let rowBases := (List.range rowBits).map fun j =>
     let row := 1 <<< j

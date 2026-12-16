@@ -426,7 +426,7 @@ private theorem xor_mod_two (b c : Nat) :
   have hc : c % 2 = 0 ∨ c % 2 = 1 := by omega
   rcases hb with hb | hb <;> rcases hc with hc | hc <;> simp [hb, hc] at htb ⊢ <;> omega
 
-private theorem xor_div_two (b c : Nat) : (b ^^^ c) / 2 = (b / 2) ^^^ (c / 2) := by
+theorem xor_div_two (b c : Nat) : (b ^^^ c) / 2 = (b / 2) ^^^ (c / 2) := by
   apply Nat.eq_of_testBit_eq
   intro i
   rw [Nat.testBit_xor, ← Nat.testBit_succ, ← Nat.testBit_succ, ← Nat.testBit_succ, Nat.testBit_xor]

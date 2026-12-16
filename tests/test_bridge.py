@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-CUTE_VERIFY = ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
+LEAN_CLI = ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
 CUTLASS_INC = ROOT / "third_party" / "cutlass" / "include"
 SM90_HEADER = CUTLASS_INC / "cute" / "atom" / "mma_traits_sm90_gmma.hpp"
 SM100_HEADER = CUTLASS_INC / "cute" / "atom" / "mma_traits_sm100.hpp"
@@ -37,9 +37,9 @@ def _cuda_include_dirs() -> list[Path]:
 
 
 def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
-    assert CUTE_VERIFY.exists(), f"Missing tilecert-lean binary at {CUTE_VERIFY}"
+    assert LEAN_CLI.exists(), f"Missing tilecert-lean binary at {LEAN_CLI}"
     return subprocess.run(
-        [str(CUTE_VERIFY), *args],
+        [str(LEAN_CLI), *args],
         text=True,
         capture_output=True,
         check=False,

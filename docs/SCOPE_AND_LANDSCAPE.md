@@ -1,6 +1,6 @@
 # Scope & Related Tools
 
-TileCert is a zero-spec static verifier for **GPU memory layouts, hardware descriptors (TMA/TMEM), parametric swizzle/stride rules, and silicon-calibrated bank conflicts and coalescing** across NVIDIA PTX & compiled SASS (`sm_80`–`sm_121a`), AMD CDNA3/CDNA4 machine assembly (`gfx942`/`gfx950`), and Triton `.ttgir`. It also synthesizes conflict-free swizzles, padding, and `∀`-quantified rules with kernel-checked Lean 4 proofs (no `sorry` or `native_decide`).
+TileCert is a zero-spec static verifier for **GPU memory layouts, hardware descriptors (TMA/TMEM), parametric swizzle/stride rules, and silicon-calibrated bank conflicts and coalescing** across NVIDIA PTX & compiled SASS (`sm_80`–`sm_121a`), AMD CDNA3/CDNA4 assembly & prebuilt ROCm HIP fatbins (`gfx942`/`gfx950`), and Triton `.ttgir`. It also synthesizes conflict-free swizzles, padding, and `∀`-quantified rules with kernel-checked Lean 4 proofs (no `sorry` or `native_decide`).
 
 It does not try to be a full functional-correctness prover or a CTA weak-memory concurrency checker.
 
@@ -11,7 +11,7 @@ Every JSON audit report (`audit-ptx`, `audit-sass`, `audit-amdgpu`, `audit-ttgir
 | Category | What TileCert checks | Basis |
 |---|---|---|
 | **Kernel-checked Lean 4 proofs** | CuTe layout algebra, swizzle bijectivity/involution (`\|S\| >= B`), bank-conflict freedom on resolved warp/wavefront traces (NVIDIA 32-bank & AMD CDNA3/CDNA4 32/64-bank), alignment, intra-warp write-race freedom & post-`SHFL.BFLY`/`LDS` idempotent broadcast safety, 3-valued `KnownBits32` predicate pruning, SM90/SM100 TMA & WGMMA/UMMA 64-bit descriptors, Blackwell TMEM `128x512` bounds, Triton `.ttgir` shared/TMEM encodings, and exact mod-128B/256B parametric periodicity. | Mechanized theorems in Lean 4 ([Soundness.lean](../TileCert/Isa/Soundness.lean), standard axioms only, zero `sorry` / `native_decide`) + standalone `--emit-cert` `.lean` certificates. |
-| **Static ISA lowering guardrails** | Hot-loop register spills (`LDL`/`STL` on NVIDIA SASS, `scratch_load`/`scratch_store` & folded MUBUF spills on AMDGPU, `PATTERN-09`), `ptxas` `LDS.64` → `2× LDS.32` split loads, `ptxas` fusion heuristics, unresolved generic-space warnings, and opcode histograms (`tilecert compare` vectorization regressions). | Static ISA / CFG checks in `tilecert-lean` — explicitly surfaced as warnings / guardrail metrics, never labeled as formal proofs. |
+| **Static ISA lowering guardrails** | Hot-loop register spills (`LDL`/`STL` on NVIDIA SASS, `scratch_load`/`scratch_store` & folded MUBUF spills on AMDGPU, `PATTERN-09`), contiguous narrow global load/store de-vectorization bursts (`GLOBAL-DEVEC`), `ptxas` `LDS.64` → `2× LDS.32` split loads, `ptxas` fusion heuristics, unresolved generic-space warnings, and opcode histograms (`tilecert compare` vectorization regressions). | Static ISA / CFG checks in `tilecert-lean` — explicitly surfaced as warnings / guardrail metrics, never labeled as formal proofs. |
 
 ## Related Tools & Overlap
 

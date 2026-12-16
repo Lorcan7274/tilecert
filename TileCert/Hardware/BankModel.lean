@@ -22,8 +22,7 @@
     `bankConflictFree_swizzled_add_aligned`) enabling symbolic outer offsets (`M, N, K`,
     pipeline stages) to be stripped via `omega` before checking the finite swizzle window.
 
-  Self-contained & zero-Mathlib (designed to also plug cleanly into PTX/KIR evaluators
-  such as Meta's `lean_kernel_verify`).
+  Self-contained & zero-Mathlib.
 -/
 
 import TileCert.Swizzle
@@ -144,7 +143,7 @@ def BankConflictFree (w : AccessWidth) (addr : Fin 32 → Nat) : Prop :=
 /-! ### Quantitative `k`-Way Conflict Degree (Nsight Compute Metric Model) -/
 
 /-- Insert `x` into a deduplicated `List Nat`. -/
-private def insertUnique (x : Nat) : List Nat → List Nat
+def insertUnique (x : Nat) : List Nat → List Nat
   | [] => [x]
   | y :: ys => if x == y then y :: ys else y :: insertUnique x ys
 
@@ -399,12 +398,7 @@ theorem bankConflictFree_add_word_aligned (w : AccessWidth) (shift : Nat) (addr 
 
 /-! #### Swizzle Window Modular Commutation (`Nat`) -/
 
-private theorem testBit_false_of_lt {n i : Nat} (h : n < 2 ^ i) : n.testBit i = false := by
-  rw [Nat.testBit_eq_decide_div_mod_eq]
-  rw [Nat.div_eq_of_lt h]
-  decide
-
-private theorem testBit_add_pow2_aligned (base a k i : Nat)
+theorem testBit_add_pow2_aligned (base a k i : Nat)
     (halign : base % (2 ^ k) = 0) (ha : a < 2 ^ k) :
     (base + a).testBit i = if i < k then a.testBit i else base.testBit i := by
   obtain ⟨q, rfl⟩ : ∃ q, base = q * 2 ^ k := ⟨base / 2 ^ k, by
@@ -436,7 +430,7 @@ private theorem testBit_add_pow2_aligned (base a k i : Nat)
     have hdiv2 : (q * 2 ^ k) / 2 ^ k = q := Nat.mul_div_cancel q (Nat.two_pow_pos k)
     rw [Nat.pow_add, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, hdiv1, hdiv2]
 
-private theorem testBit_yyyMskNat (sw : Swizzle) (i : Nat) :
+theorem testBit_yyyMskNat (sw : Swizzle) (i : Nat) :
     sw.yyyMskNat.testBit i = (decide (sw.yShift ≤ i) && decide (i < sw.yShift + sw.B)) := by
   unfold Swizzle.yyyMskNat
   rw [Nat.testBit_shiftLeft]
@@ -457,7 +451,7 @@ private theorem yShift_add_B_le_windowBits (sw : Swizzle) :
   · simp only [hs, ↓reduceIte]
     omega
 
-private theorem shiftrNat_and_yyyMsk_lt_span (sw : Swizzle) (x : Nat) :
+theorem shiftrNat_and_yyyMsk_lt_span (sw : Swizzle) (x : Nat) :
     Swizzle.shiftrNat (x &&& sw.yyyMskNat) sw.S < 2 ^ sw.windowBits := by
   have hbit : ∀ i, sw.windowBits ≤ i →
       (Swizzle.shiftrNat (x &&& sw.yyyMskNat) sw.S).testBit i = false := by
@@ -487,7 +481,7 @@ private theorem shiftrNat_and_yyyMsk_lt_span (sw : Swizzle) (x : Nat) :
   rw [heq]
   exact Nat.mod_lt _ (Nat.two_pow_pos sw.windowBits)
 
-private theorem applyNat_lt_span (sw : Swizzle) (a : Nat) (ha : a < 2 ^ sw.windowBits) :
+theorem applyNat_lt_span (sw : Swizzle) (a : Nat) (ha : a < 2 ^ sw.windowBits) :
     sw.applyNat a < 2 ^ sw.windowBits := by
   unfold Swizzle.applyNat
   have h2 := shiftrNat_and_yyyMsk_lt_span sw a
@@ -500,9 +494,9 @@ private theorem applyNat_lt_span (sw : Swizzle) (a : Nat) (ha : a < 2 ^ sw.windo
     · simp [hi]
     · have hge : sw.windowBits ≤ i := by omega
       have hle : 2 ^ sw.windowBits ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) hge
-      have h1 : a.testBit i = false := testBit_false_of_lt (Nat.lt_of_lt_of_le ha hle)
+      have h1 : a.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha hle)
       have h2' : (Swizzle.shiftrNat (a &&& sw.yyyMskNat) sw.S).testBit i = false :=
-        testBit_false_of_lt (Nat.lt_of_lt_of_le h2 hle)
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h2 hle)
       simp [hi, Nat.testBit_xor, h1, h2']
   rw [heq]
   exact Nat.mod_lt _ (Nat.two_pow_pos sw.windowBits)
@@ -540,7 +534,7 @@ theorem swizzle_applyNat_add_aligned (sw : Swizzle) (base a : Nat)
     have hle : 2 ^ sw.windowBits ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) hge
     have hsh := shiftrNat_and_yyyMsk_lt_span sw a
     have hzero : (Swizzle.shiftrNat (a &&& sw.yyyMskNat) sw.S).testBit i = false :=
-      testBit_false_of_lt (Nat.lt_of_lt_of_le hsh hle)
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hsh hle)
     simp [hi, hzero]
 
 /-- **Modular Lifting Theorem 2 (Swizzled Shared-Memory Layouts — Core of Fast Symbolic Verification):**
@@ -581,7 +575,7 @@ theorem bankConflictFree_swizzled_add_aligned (w : AccessWidth) (sw : Swizzle) (
     exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans hdvd hbaseDvd)
   exact bankConflictFree_add_aligned w base (fun l => sw.applyNat (addr l)) h128
 
-/-! ### Store-Specific Bank-Conflict Semantics (No Hardware Write Broadcast) -/
+/-! ### Unified Load/Store/Atomic Bank-Conflict Semantics -/
 
 /-- Strict bank-injection predicate (no two distinct `(lane, word)` accesses hit the same bank —
     neither distinct words nor same word). Kept separate from hardware `l1tex` bank-conflict stalls. -/
@@ -668,38 +662,6 @@ theorem b256_contiguous_load_and_store_bcf :
     BankConflictFreeKind .load .b256 (fun l => l.val * 32) ∧
     BankConflictFreeKind .store .b256 (fun l => l.val * 32) := by
   decide
-
-/-- Single-pass `O(lanesPerPhase * wordsPerLane)` runtime evaluator for NVIDIA 32-bank shared
-    memory, returning `(isConflictFree, maxWay, totalExcessWavefronts)` matching
-    `checkBankConflictFree`, `warpMaxWay`, and `totalExcessWavefronts`. -/
-def fastBankStats (w : AccessWidth) (addr : Fin 32 → Nat) : Bool × Nat × Nat := Id.run do
-  let nPhases := w.numPhases
-  let lpp := w.lanesPerPhase
-  let wpl := w.wordsPerLane
-  let mut maxWay : Nat := 1
-  let mut excess : Nat := 0
-  for p in [0:nPhases] do
-    if hp : p < nPhases then
-      let mut buckets : Array (List Nat) := Array.replicate 32 []
-      let mut phaseMax : Nat := 1
-      for k in [0:lpp] do
-        if hk : k < lpp then
-          let l := w.phaseLane ⟨p, hp⟩ ⟨k, hk⟩
-          let a := addr l
-          for j in [0:wpl] do
-            let wa := wordAddr a j
-            let bk := wa % 32
-            let cur := buckets[bk]!
-            if !cur.contains wa then
-              let cur' := wa :: cur
-              buckets := buckets.set! bk cur'
-              let len := cur'.length
-              if len > phaseMax then
-                phaseMax := len
-      if phaseMax > maxWay then
-        maxWay := phaseMax
-      excess := excess + (phaseMax - 1)
-  return (maxWay == 1, maxWay, excess)
 
 /-! ### Masked / Predicated Warp Execution Model (`@%p`, `elect.sync`, `setp`) -/
 

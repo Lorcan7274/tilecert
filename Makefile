@@ -22,13 +22,13 @@ lint:
 oracles:
 	$(PYTHON) scripts/oracle_bank_model.py
 	$(PYTHON) scripts/oracle_hardware_models.py
-	$(PYTHON) scripts/oracle_f2_algebra.py
 	$(PYTHON) scripts/oracle_amd_lds.py
 	$(PYTHON) scripts/oracle_linear_layout.py
 	@if [ -d third_party/cute-ref ]; then \
 		$(PYTHON) scripts/oracle_pycute.py; \
+		$(PYTHON) scripts/oracle_f2_algebra.py; \
 	else \
-		echo "Skipping oracle_pycute.py (third_party/cute-ref not present)"; \
+		echo "Skipping oracle_pycute.py & oracle_f2_algebra.py (third_party/cute-ref not present)"; \
 	fi
 	@if [ -d third_party/cutlass/include ]; then \
 		$(PYTHON) scripts/oracle_blockscaled.py; \

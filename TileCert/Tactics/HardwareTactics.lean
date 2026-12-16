@@ -22,6 +22,7 @@ import TileCert.Hardware.CoalesceModel
 import TileCert.Hardware.DescriptorModel
 import TileCert.Hardware.BoundsModel
 import TileCert.Hardware.ConsistencyModel
+import TileCert.Tactics.BankConflict
 
 namespace TileCert.Tactics
 
@@ -44,54 +45,6 @@ private unsafe def evalDescCheckUnsafe (e : Expr) : MetaM (Except String Unit) :
 @[implemented_by evalDescCheckUnsafe]
 private opaque evalDescCheck (e : Expr) : MetaM (Except String Unit)
 
-/-! ### Shared AST Helpers -/
-
-private partial def flattenNatAddHW (e : Expr) : List Expr :=
-  if e.isAppOfArity ``HAdd.hAdd 6 then
-    flattenNatAddHW e.appFn!.appArg! ++ flattenNatAddHW e.appArg!
-  else
-    [e]
-
-private def mkNatAddChainHW : List Expr → MetaM Expr
-  | [] => return mkNatLit 0
-  | [x] => return x
-  | x :: xs => do
-    let rest ← mkNatAddChainHW xs
-    mkAppM ``HAdd.hAdd #[x, rest]
-
-private def splitLeadingBaseHW (laneFVar : FVarId) (body : Expr) : MetaM (Option (Expr × Expr)) := do
-  match flattenNatAddHW body with
-  | t0 :: t1 :: rest =>
-    if !t0.containsFVar laneFVar then
-      return some (t0, ← mkNatAddChainHW (t1 :: rest))
-    else
-      return none
-  | _ => return none
-
-private def splitTrailingShiftHW (laneFVar : FVarId) (body : Expr) : MetaM (Option (Expr × Expr)) := do
-  let terms := flattenNatAddHW body
-  if terms.length < 2 then return none
-  let last := terms.getLast!
-  if !last.containsFVar laneFVar then
-    return some (← mkNatAddChainHW terms.dropLast, last)
-  else
-    return none
-
-private def reduceConstNatApps (consts : Array Name) : TacticM Unit := do
-  let mvarId ← getMainGoal
-  mvarId.withContext do
-    let tgt ← instantiateMVars (← mvarId.getType)
-    let tgt' ← Meta.transform tgt (pre := fun e => do
-      let fn := e.getAppFn
-      if let .const nm _ := fn then
-        if consts.contains nm && !e.hasFVar && !e.hasMVar then
-          let val ← Meta.whnf e
-          let num := match val.rawNatLit? with | some n => mkNatLit n | none => val
-          return .done num
-      return .continue)
-    let mvarId' ← mvarId.change tgt'
-    replaceMainGoal [mvarId']
-
 /-! ### 1. `prove_coalesced` Tactic -/
 
 private def tryLiftCoalesced : TacticM Unit := do
@@ -107,53 +60,32 @@ private def tryLiftCoalesced : TacticM Unit := do
       if xs.size != 1 then return none
       let lFVar := xs[0]!
       let lId := lFVar.fvarId!
-      if let some (base, innerBody) ← splitLeadingBaseHW lId body then
+      if let some (base, innerBody) ← splitLeadingBase lId body then
         let innerFn ← mkLambdaFVars #[lFVar] innerBody
         let rhsFn ← mkLambdaFVars #[lFVar] (← mkAppM ``HAdd.hAdd #[base, innerBody])
-        return some (Sum.inl (base, innerFn, rhsFn))
-      if let some (innerBody, shift) ← splitTrailingShiftHW lId body then
+        return some (base, innerFn, rhsFn, ``TileCert.Hardware.coalesced_add_aligned)
+      if let some (innerBody, shift) ← splitTrailingShift lId body then
         let innerFn ← mkLambdaFVars #[lFVar] innerBody
         let rhsFn ← mkLambdaFVars #[lFVar] (← mkAppM ``HAdd.hAdd #[innerBody, shift])
-        return some (Sum.inr (shift, innerFn, rhsFn))
+        return some (shift, innerFn, rhsFn, ``TileCert.Hardware.coalesced_add_aligned_right)
       return none
 
   match decomposed with
   | none => return ()
-  | some (Sum.inl (base, innerFn, rhsFn)) =>
+  | some (offset, innerFn, rhsFn, liftThm) =>
     let saved ← saveState
     try
       let mEq ← mvarId.withContext do mkFreshExprSyntheticOpaqueMVar (← mkEq addrFn rhsFn)
       setGoals [mEq.mvarId!]
       evalTactic (← `(tactic| funext _l; omega))
       let mAlign ← mvarId.withContext do
-        mkFreshExprSyntheticOpaqueMVar (← mkEq (← mkAppM ``HMod.hMod #[base, mkConst ``TileCert.Hardware.sectorSizeBytes]) (mkNatLit 0))
+        mkFreshExprSyntheticOpaqueMVar (← mkEq (← mkAppM ``HMod.hMod #[offset, mkConst ``TileCert.Hardware.sectorSizeBytes]) (mkNatLit 0))
       setGoals [mAlign.mvarId!]
       evalTactic (← `(tactic| first | omega | (simp only [TileCert.Hardware.sectorSizeBytes]; omega)))
       let mMain ← mvarId.withContext do
         mkFreshExprSyntheticOpaqueMVar (mkApp3 (mkConst ``Coalesced) bytesExpr maxSExpr innerFn)
-      let iffProof := mkAppN (mkConst ``TileCert.Hardware.coalesced_add_aligned)
-        #[bytesExpr, maxSExpr, base, innerFn, ← instantiateMVars mAlign]
-      let finalProof ← mvarId.withContext do
-        let rhsProof ← mkAppM ``Iff.mpr #[iffProof, mMain]
-        mkEqMPR (← mkCongrArg (mkApp2 (mkConst ``Coalesced) bytesExpr maxSExpr) (← instantiateMVars mEq)) rhsProof
-      mvarId.assign finalProof
-      setGoals [mMain.mvarId!]
-      return ()
-    catch _ => restoreState saved
-  | some (Sum.inr (shift, innerFn, rhsFn)) =>
-    let saved ← saveState
-    try
-      let mEq ← mvarId.withContext do mkFreshExprSyntheticOpaqueMVar (← mkEq addrFn rhsFn)
-      setGoals [mEq.mvarId!]
-      evalTactic (← `(tactic| funext _l; omega))
-      let mAlign ← mvarId.withContext do
-        mkFreshExprSyntheticOpaqueMVar (← mkEq (← mkAppM ``HMod.hMod #[shift, mkConst ``TileCert.Hardware.sectorSizeBytes]) (mkNatLit 0))
-      setGoals [mAlign.mvarId!]
-      evalTactic (← `(tactic| first | omega | (simp only [TileCert.Hardware.sectorSizeBytes]; omega)))
-      let mMain ← mvarId.withContext do
-        mkFreshExprSyntheticOpaqueMVar (mkApp3 (mkConst ``Coalesced) bytesExpr maxSExpr innerFn)
-      let iffProof := mkAppN (mkConst ``TileCert.Hardware.coalesced_add_aligned_right)
-        #[bytesExpr, maxSExpr, shift, innerFn, ← instantiateMVars mAlign]
+      let iffProof := mkAppN (mkConst liftThm)
+        #[bytesExpr, maxSExpr, offset, innerFn, ← instantiateMVars mAlign]
       let finalProof ← mvarId.withContext do
         let rhsProof ← mkAppM ``Iff.mpr #[iffProof, mMain]
         mkEqMPR (← mkCongrArg (mkApp2 (mkConst ``Coalesced) bytesExpr maxSExpr) (← instantiateMVars mEq)) rhsProof

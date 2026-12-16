@@ -101,30 +101,34 @@ private def checkCounterexample (goalType : Expr) : MetaM Unit := do
                 throwError "prove_bank_conflict_free failed at ({xName} = {i}, {yName} = {j}): bank conflict detected!\n  {wit}"
               return ()
 
-/-- Reduce any closed `Swizzle.spanSize sw` subexpression in the main goal to its concrete
-    `OfNat.ofNat` `Nat` numeral via definitional equality (`rfl`), so `omega` recognizes it. -/
-private def reduceSwizzleSpans : TacticM Unit := do
+/-- Reduce any closed applications of `consts` in the main goal to their `Nat` numeral. -/
+def reduceConstNatApps (consts : Array Name) : TacticM Unit := do
   let mvarId ← getMainGoal
   mvarId.withContext do
     let tgt ← instantiateMVars (← mvarId.getType)
     let tgt' ← Meta.transform tgt (pre := fun e => do
-      if e.isAppOfArity ``TileCert.Swizzle.spanSize 1 && !e.hasFVar && !e.hasMVar then
-        let val ← Meta.whnf e
-        let num := match val.rawNatLit? with | some n => mkNatLit n | none => val
-        return .done num
+      let fn := e.getAppFn
+      if let .const nm _ := fn then
+        if consts.contains nm && !e.hasFVar && !e.hasMVar then
+          let val ← Meta.whnf e
+          let num := match val.rawNatLit? with | some n => mkNatLit n | none => val
+          return .done num
       return .continue)
     let mvarId' ← mvarId.change tgt'
     replaceMainGoal [mvarId']
 
+private def reduceSwizzleSpans : TacticM Unit :=
+  reduceConstNatApps #[``TileCert.Swizzle.spanSize]
+
 /-- Flatten a left/right-associated sum of `Nat`s into its summands. -/
-private partial def flattenNatAdd (e : Expr) : List Expr :=
+partial def flattenNatAdd (e : Expr) : List Expr :=
   if e.isAppOfArity ``HAdd.hAdd 6 then
     flattenNatAdd e.appFn!.appArg! ++ flattenNatAdd e.appArg!
   else
     [e]
 
 /-- Rebuild a right-associated sum of `Nat`s from a non-empty list. -/
-private def mkNatAddChain : List Expr → MetaM Expr
+def mkNatAddChain : List Expr → MetaM Expr
   | [] => return mkNatLit 0
   | [x] => return x
   | x :: xs => do
@@ -132,26 +136,22 @@ private def mkNatAddChain : List Expr → MetaM Expr
     mkAppM ``HAdd.hAdd #[x, rest]
 
 /-- Check whether `e` is a `Nat` sum whose leading summand does NOT reference `laneFVar`. -/
-private def splitLeadingBase (laneFVar : FVarId) (body : Expr) : MetaM (Option (Expr × Expr)) := do
-  let terms := flattenNatAdd body
-  match terms with
+def splitLeadingBase (laneFVar : FVarId) (body : Expr) : MetaM (Option (Expr × Expr)) := do
+  match flattenNatAdd body with
   | t0 :: t1 :: rest =>
     if !t0.containsFVar laneFVar then
-      let inner ← mkNatAddChain (t1 :: rest)
-      return some (t0, inner)
+      return some (t0, ← mkNatAddChain (t1 :: rest))
     else
       return none
   | _ => return none
 
 /-- Check whether `e` is a `Nat` sum whose trailing summand does NOT reference `laneFVar`. -/
-private def splitTrailingShift (laneFVar : FVarId) (body : Expr) : MetaM (Option (Expr × Expr)) := do
+def splitTrailingShift (laneFVar : FVarId) (body : Expr) : MetaM (Option (Expr × Expr)) := do
   let terms := flattenNatAdd body
   if terms.length < 2 then return none
   let last := terms.getLast!
-  let init := terms.dropLast
   if !last.containsFVar laneFVar then
-    let inner ← mkNatAddChain init
-    return some (inner, last)
+    return some (← mkNatAddChain terms.dropLast, last)
   else
     return none
 

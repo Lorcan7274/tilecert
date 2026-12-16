@@ -18,7 +18,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LEAN_BIN = ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
-STD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 
 def run_cli(*args: str, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:

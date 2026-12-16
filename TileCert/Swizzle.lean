@@ -95,9 +95,6 @@ def apply {w : Nat} (sw : Swizzle) (offset : BitVec w) : BitVec w :=
 def yyyMskNat (sw : Swizzle) : Nat :=
   ((1 <<< sw.B) - 1) <<< sw.yShift
 
-def zzzMskNat (sw : Swizzle) : Nat :=
-  ((1 <<< sw.B) - 1) <<< sw.zShift
-
 def applyNat (sw : Swizzle) (offset : Nat) : Nat :=
   offset ^^^ shiftrNat (offset &&& sw.yyyMskNat) sw.S
 
@@ -315,7 +312,7 @@ theorem apply_preserves_high_bits {w : Nat} (sw : Swizzle) (x : BitVec w) {i : N
     have hnot : ¬ (i < sw.M + sw.S.natAbs + sw.B) := by omega
     simp [hnot]
 
-/-- **Main Theorem 7 (Modular Window Reduction — Foundation for Fast `bv_decide` Lifting):**
+/-- **Main Theorem 7 (Modular Window Reduction — Foundation for Periodic Lifting):**
     Every output bit inside the swizzle window (`i < windowBits`) depends ONLY on input bits
     inside the swizzle window (`< windowBits`). Thus any aligned multiple of `2^(M + B + |S|)`
     passes through `sw.apply` unchanged and does not affect bank indices. -/
@@ -500,11 +497,9 @@ def sm100Sw128_32BBytes : Swizzle := ⟨2, 5, 2⟩
     `Swizzle<1, 6, 1>` (64B atom, 128B period; verified 0/256 mismatches on physical RTX 5090 TMA store). -/
 def sm100Sw128_64BBytes : Swizzle := ⟨1, 6, 1⟩
 
-/-! #### Element-Space Upcasted Swizzles (FP8 = 1B, FP16/BF16 = 2B, FP32 = 4B) -/
+/-! #### Element-Space Upcasted Swizzles (FP16/BF16 = 2B) -/
 
-def sm90Sw128_f8  : Swizzle := sm90Sw128Bytes.upcastLog2 0  -- Swizzle<3, 4, 3>
 def sm90Sw128_f16 : Swizzle := sm90Sw128Bytes.upcastLog2 1  -- Swizzle<3, 3, 3>
-def sm90Sw128_f32 : Swizzle := sm90Sw128Bytes.upcastLog2 2  -- Swizzle<3, 2, 3>
 def sm100Sw128_32B_f16 : Swizzle := sm100Sw128_32BBytes.upcastLog2 1 -- Swizzle<2, 4, 2>
 
 /-- Canonical SM90 Hopper FP16/BF16 K-major 128B swizzle atom (`Layout_K_SW128_Atom`):
@@ -514,39 +509,10 @@ def layout_K_SW128_f16 : SwizzledLayout :=
     offset  := 0
     inner   := ⟨.tuple [.atom 8, .atom 64], .tuple [.atom 64, .atom 1]⟩ }
 
-/-- Canonical SM90 Hopper FP16/BF16 MN-major 128B swizzle atom (`Layout_MN_SW128_Atom`):
-    `Swizzle<3, 3, 3> ∘ 0 ∘ (64, 8):(1, 64)`. -/
-def layout_MN_SW128_f16 : SwizzledLayout :=
-  { swizzle := sm90Sw128_f16
-    offset  := 0
-    inner   := ⟨.tuple [.atom 64, .atom 8], .tuple [.atom 1, .atom 64]⟩ }
+/-! #### Kernel-Checked Hardware Proofs -/
 
-/-- Canonical SM100 Blackwell FP16/BF16 MN-major 128B 32B-base atom (`Layout_MN_SW128_32B_Atom`):
-    `Swizzle<2, 4, 2> ∘ 0 ∘ (64, 4):(1, 64)` (4 × 128B = 512B). -/
-def layout_MN_SW128_32B_f16 : SwizzledLayout :=
-  { swizzle := sm100Sw128_32B_f16
-    offset  := 0
-    inner   := ⟨.tuple [.atom 64, .atom 4], .tuple [.atom 1, .atom 64]⟩ }
-
-/-! #### Machine-Checked Hardware Proofs (`bv_decide` LRAT-checked SAT proofs!) -/
-
-theorem sm90Sw32_valid : sm90Sw32Bytes.Valid := by decide
-theorem sm90Sw64_valid : sm90Sw64Bytes.Valid := by decide
 theorem sm90Sw128_valid : sm90Sw128Bytes.Valid := by decide
 theorem sm100Sw128_32B_valid : sm100Sw128_32BBytes.Valid := by decide
-theorem sm100Sw128_64B_valid : sm100Sw128_64BBytes.Valid := by decide
-
-/-- SM90 128B byte-space swizzle (`Swizzle<3, 4, 3>`) is an involution on `BitVec 32`
-    (instantiated from the universal theorem `Swizzle.apply_involution`, pure standard axioms). -/
-theorem sm90Sw128_involution_bv32 (x : BitVec 32) :
-    sm90Sw128Bytes.apply (sm90Sw128Bytes.apply x) = x :=
-  Swizzle.apply_involution sm90Sw128Bytes sm90Sw128_valid x
-
-/-- SM100 Blackwell `SW128_32B` (`Swizzle<2, 5, 2>`) is an involution on `BitVec 32`
-    (pure standard axioms). -/
-theorem sm100Sw128_32B_involution_bv32 (x : BitVec 32) :
-    sm100Sw128_32BBytes.apply (sm100Sw128_32BBytes.apply x) = x :=
-  Swizzle.apply_involution sm100Sw128_32BBytes sm100Sw128_32B_valid x
 
 /-- Pure kernel-checked verification of **zero shared-memory bank conflicts** on SM90 `SW128` (`Swizzle<3, 4, 3>`):
     Consider an 8-lane quarter-warp (`ld.shared.b128` / `ldmatrix` phase) reading a 16-byte chunk
