@@ -2187,8 +2187,8 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
         a_b128 = int(ak.get("smem_ops_b128", 0))
         b_vec = b_b64 + b_b128
         a_vec = a_b64 + a_b128
-        b_spills = int(bk.get("local_spill_ops", 0) or 0)
-        a_spills = int(ak.get("local_spill_ops", 0) or 0)
+        b_spills = int(bk.get("local_spill_ops") or bk.get("scratch_ops") or 0)
+        a_spills = int(ak.get("local_spill_ops") or ak.get("scratch_ops") or 0)
 
         # Also check SASS histograms when available on both reports
         b_sass = bk.get("sass_smem_ops") if isinstance(bk.get("sass_smem_ops"), dict) else None

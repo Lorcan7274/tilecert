@@ -1058,11 +1058,16 @@ def parseAmdLine (raw : String) : AmdInstr :=
       let toks := opsTail.splitOn " "
       if toks.any (fun t => let tt := stripTrailComma t; tt == "lds" || tt.endsWith ",lds") then
         .bufferLoadLds
+      else if fastHasSub raw "Folded Reload" then
+        let ops := splitOperands opsTail
+        .scratch true (ops.head?.bind parseRegRange?)
       else
         let ops := splitOperands opsTail
         match ops.head?.bind parseRegRange? with
         | some rng => .invalidate rng
         | none => .nop
+    else if op.startsWith "buffer_store_" && fastHasSub raw "Folded Spill" then
+      .scratch false none
     else if op.startsWith "global_load_lds_" then
       .bufferLoadLds
     else if op.startsWith "ds_read" || op.startsWith "ds_write" ||
@@ -1380,6 +1385,9 @@ structure AmdKernelResult where
   bufferLdsOps         : Nat
   mfmaOps              : Nat
   scratchOps           : Nat
+  scratchLoadOps       : Nat := 0
+  scratchStoreOps      : Nat := 0
+  scratchHotOps        : Nat := 0
   ldsSitesTotal        : Nat
   ldsSitesSliced       : Nat
   ldsSitesBcf          : Nat
@@ -2816,6 +2824,9 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
   let mut globalMemOps := 0
   let mut bufferLdsOps := 0
   let mut scratchOps := 0
+  let mut scratchLoadOps := 0
+  let mut scratchStoreOps := 0
+  let mut scratchHotOps := 0
   let mut sitesTotal := 0
   let mut sitesSliced := 0
   let mut sitesBcf := 0
@@ -3074,6 +3085,9 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
     | .mfma => mfmaOps := mfmaOps + 1
     | .scratch isLoad dstInv? =>
         scratchOps := scratchOps + 1
+        if isLoad then scratchLoadOps := scratchLoadOps + 1
+        else scratchStoreOps := scratchStoreOps + 1
+        if inLp then scratchHotOps := scratchHotOps + 1
         if isLoad then
           if let some rng := dstInv? then
             if certAstEligible && certAstOps.size < 40 then
@@ -4086,8 +4100,10 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
         ("hot-loop", 100 * s.loopDepth + 10 * s.excessWavefronts)
     { s with impactTier := tier, priorityScore := score }
 
-  if scratchOps > 0 || metaInfo.scratch > 0 then
-    warnings := warnings.push s!"Scratch/register spill activity: {scratchOps} scratch ops, {metaInfo.scratch}B private segment"
+  if scratchHotOps > 0 then
+    warnings := warnings.push s!"PATTERN-09: {scratchHotOps} hot-loop scratch/spill op(s) ({scratchLoadOps} loads, {scratchStoreOps} stores, {metaInfo.scratch}B private segment)"
+  else if scratchOps > 0 || metaInfo.scratch > 0 then
+    warnings := warnings.push s!"Scratch/register spill activity: {scratchOps} scratch ops ({scratchLoadOps} loads, {scratchStoreOps} stores), {metaInfo.scratch}B private segment"
 
   let assumptions : Array String :=
     (constArgs.map (fun p => s!"{p.1}={p.2}") ++
@@ -4100,6 +4116,8 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
     dsReadOps := dsReadOps, dsWriteOps := dsWriteOps, dsTransposeOps := dsTransposeOps,
     globalMemOps := globalMemOps, bufferLdsOps := bufferLdsOps,
     mfmaOps := mfmaOps, scratchOps := scratchOps,
+    scratchLoadOps := scratchLoadOps, scratchStoreOps := scratchStoreOps,
+    scratchHotOps := scratchHotOps,
     ldsSitesTotal := sitesTotal, ldsSitesSliced := sitesSliced,
     ldsSitesBcf := sitesBcf, ldsSitesConf := sitesConf,
     ldsSitesHotConf := sitesHotConf, ldsSitesMisaligned := sitesMis,
@@ -4574,6 +4592,9 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     s!"\"buffer_lds_ops\":{k.bufferLdsOps}",
     s!"\"mfma_ops\":{k.mfmaOps}",
     s!"\"scratch_ops\":{k.scratchOps}",
+    s!"\"scratch_load_ops\":{k.scratchLoadOps}",
+    s!"\"scratch_store_ops\":{k.scratchStoreOps}",
+    s!"\"scratch_hot_ops\":{k.scratchHotOps}",
     s!"\"lds_sites_total\":{k.ldsSitesTotal}",
     s!"\"lds_sites_sliced\":{k.ldsSitesSliced}",
     s!"\"lds_sites_verified_bcf\":{k.ldsSitesBcf}",

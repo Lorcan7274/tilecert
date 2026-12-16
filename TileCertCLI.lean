@@ -1626,6 +1626,8 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
           findings := findings ++ [{ ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }]
       for e in k.errors do
         findings := findings ++ [{ ruleId := "tilecert/bounds-violation", level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
+      if k.scratchHotOps > 0 then
+        findings := findings ++ [{ ruleId := "tilecert/hot-loop-spills", level := "warning", message := s!"{k.name}: {k.scratchHotOps} hot-loop scratch/spill op(s) ({k.scratchLoadOps} loads, {k.scratchStoreOps} stores, {k.scratchBytes}B private segment)", uri := defaultUri, line := 1 }]
     IO.println (emitSarifJson findings)
   else if o.jsonMode then
     let baseJson := auditAmdResultsToJson kernels
@@ -1644,6 +1646,7 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
     let mut totTotal := 0
     let mut totConf := 0
     let mut totHot := 0
+    let mut totHotSpills := 0
     let mut totErr := 0
     let mut totGlobalUncoal := 0
     let mut totParamBcf := 0
@@ -1660,10 +1663,15 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
         else if ps.verdict == .alwaysConflict then totParamConf := totParamConf + 1
       totConf := totConf + k.ldsSitesConf + paramAlwaysConf
       totHot := totHot + k.ldsSitesHotConf
+      totHotSpills := totHotSpills + k.scratchHotOps
       totErr := totErr + k.errors.size
       let shownConf := if o.hotOnly then k.ldsSitesHotConf else k.ldsSitesConf
       let tag := auditStatusTag (!k.errors.isEmpty) shownConf k.ldsSitesSliced k.ldsSitesTotal k.unmodeledLdsOps k.parametricSites.size paramAlwaysConf
-      IO.println s!"[{tag}] {k.name} ({amdArchStr k.arch}): lds={k.staticLdsBytes}B mfma={k.mfmaOps} sites={k.ldsSitesSliced}/{k.ldsSitesTotal} bcf={k.ldsSitesBcf} conf={k.ldsSitesConf} hot_conf={k.ldsSitesHotConf} bounds_err={k.ldsBoundsViolations} uninit={k.ldsUninitReads} direct_lds={k.directLdsSitesSliced}/{k.directLdsSitesTotal} masked={k.maskedSites}"
+      let spillNote :=
+        if k.scratchOps > 0 || k.scratchBytes > 0 then
+          s!" spills={k.scratchOps} hot_spills={k.scratchHotOps}"
+        else ""
+      IO.println s!"[{tag}] {k.name} ({amdArchStr k.arch}): lds={k.staticLdsBytes}B mfma={k.mfmaOps} sites={k.ldsSitesSliced}/{k.ldsSitesTotal} bcf={k.ldsSitesBcf} conf={k.ldsSitesConf} hot_conf={k.ldsSitesHotConf} bounds_err={k.ldsBoundsViolations} uninit={k.ldsUninitReads} direct_lds={k.directLdsSitesSliced}/{k.directLdsSitesTotal} masked={k.maskedSites}{spillNote}"
       for s in k.sites do
         if !s.bankConflictFree && (!o.hotOnly || s.inLoop) then
           dedupEntries := dedupEntries.push (k.name, s.sourceFile, s.sourceLine, s.opcode, s.maxWay, s.inLoop, s.kind == .atomic)
@@ -1700,7 +1708,8 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
       if totParamBcf + totParamCond + totParamConf > 0 then
         s!" param_bcf={totParamBcf} param_cond={totParamCond} param_conf={totParamConf}"
       else ""
-    IO.println s!"SUMMARY: kernels={kernels.size} sites={totSites}/{totTotal} conf={totConf} hot_conf={totHot} errors={totErr}{paramNote}{vendorNote}{globalNote}"
+    let spillSummary := if totHotSpills > 0 then s!" hot_spills={totHotSpills}" else ""
+    IO.println s!"SUMMARY: kernels={kernels.size} sites={totSites}/{totTotal} conf={totConf} hot_conf={totHot} errors={totErr}{spillSummary}{paramNote}{vendorNote}{globalNote}"
     if let some cp := o.certOut then
       IO.println s!"EMITTED_CERT={cp}"
   finishAuditExit o baseKeys? (amdCurrentFindingKeys kernels) (kernels.any (fun k => !k.errors.isEmpty))
