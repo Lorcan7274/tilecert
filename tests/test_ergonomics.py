@@ -427,3 +427,116 @@ def test_compiler_discovery_respects_sdk_env_vars(tmp_path: Path, monkeypatch) -
 
     assert tc_cli._find_tool("TILECERT_REAL_NVCC", tc_cli._nvcc_candidates()) == str(nvcc_bin)
     assert tc_cli._find_tool("TILECERT_REAL_HIPCC", tc_cli._hipcc_candidates()) == str(hipcc_bin)
+
+
+def test_directory_scan_skips_host_archives_and_rust_target(tmp_path: Path) -> None:
+    from tilecert import cli as tc_cli
+
+    # Host-only Rust archive inside target/ and top-level host static library
+    rust_dir = tmp_path / "target" / "release" / "deps"
+    rust_dir.mkdir(parents=True)
+    (rust_dir / "libcrc_fast.a").write_bytes(b"!<arch>\nhost-only-rust-archive")
+    (rust_dir / "ignored.cu").write_text("__global__ void ignored() {}\n")
+
+    host_a = tmp_path / "libhost_ffi.a"
+    host_a.write_bytes(b"!<arch>\nhost-only-c-ffi-library")
+
+    # Archive containing an embedded NVIDIA fatbinary marker SHOULD be picked up
+    gpu_a = tmp_path / "libgpu_kernels.a"
+    gpu_a.write_bytes(b"!<arch>\x00\x00.nv_fatbin\x00dummy")
+
+    # Plain .ptx SHOULD be picked up
+    ptx = tmp_path / "kern.ptx"
+    ptx.write_text(".version 8.0\n.target sm_90a\n")
+
+    expanded = tc_cli._expand_targets([str(tmp_path)])
+    names = {Path(p).name for p in expanded}
+    assert "kern.ptx" in names
+    assert "libgpu_kernels.a" in names
+    assert "libhost_ffi.a" not in names
+    assert "libcrc_fast.a" not in names
+    assert "ignored.cu" not in names
+
+    # Explicit file path on CLI still passes through even if host-only
+    explicit = tc_cli._expand_targets([str(host_a)])
+    assert explicit == [str(host_a)]
+
+
+def test_compile_error_formatting_and_darwin_llvm_priority(monkeypatch) -> None:
+    from tilecert import cli as tc_cli
+
+    hip_msg = tc_cli._format_compile_error(
+        "clang (LLVM option parsing): Unknown command line argument '-amdgpu-internalize-symbols'.",
+        "hip",
+    )
+    assert "AMDGPU backend" in hip_msg and "brew install llvm" in hip_msg
+
+    nv_msg = tc_cli._format_compile_error(
+        "error: unable to create target: 'No available targets are compatible with triple 'nvptx64-nvidia-cuda''",
+        "cuda",
+    )
+    assert "NVPTX backend" in nv_msg and "brew install llvm" in nv_msg
+
+    hdr_msg = tc_cli._format_compile_error(
+        "allreduce.cu:1:10: fatal error: 'kittens.cuh' file not found",
+        "cuda",
+    )
+    assert "Hint: external header 'kittens.cuh' not found" in hdr_msg
+    assert "--compile-commands" in hdr_msg
+
+    monkeypatch.setattr(tc_cli.sys, "platform", "darwin")
+    cands = tc_cli._clang_candidates()
+    assert cands[0] == "/opt/homebrew/opt/llvm/bin/clang++"
+    assert cands.index("/opt/homebrew/opt/llvm/bin/clang++") < cands.index("clang++")
+    obj_cands = tc_cli._llvm_objdump_candidates()
+    assert obj_cands[0] == "/opt/homebrew/opt/llvm/bin/llvm-objdump"
+
+
+def test_minimal_cuda_shim_covers_standalone_runtime_types(tmp_path: Path) -> None:
+    from tilecert import cli as tc_cli
+
+    shim = tc_cli._MINIMAL_CUDA_SHIM
+    for sym in (
+        "CUDART_VERSION",
+        "struct dim3",
+        "cudaStream_t",
+        "CUstream",
+        "uchar2",
+        "uchar3",
+        "ulonglong2",
+        "cudaMemcpyHostToDevice",
+        "cudaConfigureCall",
+        "cudaTextureObject_t",
+        "fmaxf",
+        "fminf",
+    ):
+        assert sym in shim, f"Missing {sym} in _MINIMAL_CUDA_SHIM"
+
+    # End-to-end compile test via clang++ shim when a CUDA-capable clang++ is available
+    cu = tmp_path / "standalone_video.cu"
+    cu.write_text(
+        "#include <cuda_runtime.h>\n"
+        "__constant__ float mat[4];\n"
+        "__global__ void conv_k(uint8_t* dst, const uint8_t* src, int n) {\n"
+        "  int x = blockIdx.x * blockDim.x + threadIdx.x;\n"
+        "  if (x < n) {\n"
+        "    uchar2 p{0, src[x]};\n"
+        "    float v = fminf(fmaxf((float)p.y, 0.0f), 255.0f);\n"
+        "    dst[x] = (uint8_t)v;\n"
+        "  }\n"
+        "}\n"
+        "int ver() { return CUDART_VERSION; }\n"
+        "void launch(uint8_t* d, const uint8_t* s, int n, cudaStream_t st) {\n"
+        "  size_t bytes = static_cast<size_t>(n);\n"
+        "  (void)bytes;\n"
+        "  cudaMemcpyToSymbolAsync(mat, s, sizeof(mat), 0, cudaMemcpyHostToDevice, st);\n"
+        "  dim3 blk(16, 16); dim3 grd((n + 15) / 16, 1);\n"
+        "  conv_k<<<grd, blk, 0, st>>>(d, s, n);\n"
+        "}\n"
+    )
+    out_ptx = tmp_path / "standalone_video.ptx"
+    ok, _arch, err = tc_cli.compile_cu_to_ptx(str(cu), str(out_ptx), arch="sm_90", compiler="clang")
+    if not ok and ("NVPTX backend" in err or "not found" in err):
+        pytest.skip(f"clang++ without NVPTX backend: {err}")
+    assert ok, err
+    assert ".entry" in out_ptx.read_text()

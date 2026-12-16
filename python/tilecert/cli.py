@@ -50,44 +50,102 @@ NVIDIA_BIN_EXTS = (".cubin", ".fatbin", ".o", ".so", ".a")
 AMD_BIN_EXTS = (".hsaco", ".co")
 
 _COMMON_VEC_SHIM = r"""
+struct alignas(2) char2 { signed char x, y; };
+struct char3 { signed char x, y, z; };
 struct alignas(4) char4 { signed char x, y, z, w; };
+struct alignas(2) uchar2 { unsigned char x, y; };
+struct uchar3 { unsigned char x, y, z; };
 struct alignas(4) uchar4 { unsigned char x, y, z, w; };
 struct alignas(4) short2 { short x, y; };
+struct short3 { short x, y, z; };
 struct alignas(8) short4 { short x, y, z, w; };
 struct alignas(4) ushort2 { unsigned short x, y; };
+struct ushort3 { unsigned short x, y, z; };
 struct alignas(8) ushort4 { unsigned short x, y, z, w; };
 struct alignas(8) int2 { int x, y; };
+struct int3 { int x, y, z; };
 struct alignas(16) int4 { int x, y, z, w; };
 struct alignas(8) uint2 { unsigned int x, y; };
+struct uint3 { unsigned int x, y, z; };
 struct alignas(16) uint4 { unsigned int x, y, z, w; };
+struct alignas(16) longlong2 { long long x, y; };
+struct alignas(16) ulonglong2 { unsigned long long x, y; };
 struct alignas(8) float2 { float x, y; };
+struct float3 { float x, y, z; };
 struct alignas(16) float4 { float x, y, z, w; };
 struct alignas(16) double2 { double x, y; };
+struct double3 { double x, y, z; };
+struct alignas(16) double4 { double x, y, z, w; };
 struct alignas(2) __half { unsigned short __x; __device__ __host__ __half() = default; __device__ __host__ __half(float f) : __x(static_cast<unsigned short>(f)) {} __device__ __host__ operator float() const { return static_cast<float>(__x); } };
 typedef __half half;
 struct alignas(4) __half2 { __half x, y; };
 typedef __half2 half2;
 struct alignas(2) __nv_bfloat16 { unsigned short __x; __device__ __host__ __nv_bfloat16() = default; __device__ __host__ __nv_bfloat16(float f) : __x(static_cast<unsigned short>(f)) {} __device__ __host__ operator float() const { return static_cast<float>(__x); } };
 struct alignas(4) __nv_bfloat162 { __nv_bfloat16 x, y; };
-__device__ __forceinline__ float2 make_float2(float x, float y) { return {x, y}; }
-__device__ __forceinline__ float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
-__device__ __forceinline__ int2 make_int2(int x, int y) { return {x, y}; }
-__device__ __forceinline__ int4 make_int4(int x, int y, int z, int w) { return {x, y, z, w}; }
-__device__ __forceinline__ uint2 make_uint2(unsigned int x, unsigned int y) { return {x, y}; }
-__device__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, unsigned int w) { return {x, y, z, w}; }
+__device__ __host__ __forceinline__ uchar2 make_uchar2(unsigned char x, unsigned char y) { return {x, y}; }
+__device__ __host__ __forceinline__ uchar3 make_uchar3(unsigned char x, unsigned char y, unsigned char z) { return {x, y, z}; }
+__device__ __host__ __forceinline__ uchar4 make_uchar4(unsigned char x, unsigned char y, unsigned char z, unsigned char w) { return {x, y, z, w}; }
+__device__ __host__ __forceinline__ float2 make_float2(float x, float y) { return {x, y}; }
+__device__ __host__ __forceinline__ float3 make_float3(float x, float y, float z) { return {x, y, z}; }
+__device__ __host__ __forceinline__ float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
+__device__ __host__ __forceinline__ int2 make_int2(int x, int y) { return {x, y}; }
+__device__ __host__ __forceinline__ int3 make_int3(int x, int y, int z) { return {x, y, z}; }
+__device__ __host__ __forceinline__ int4 make_int4(int x, int y, int z, int w) { return {x, y, z, w}; }
+__device__ __host__ __forceinline__ uint2 make_uint2(unsigned int x, unsigned int y) { return {x, y}; }
+__device__ __host__ __forceinline__ uint3 make_uint3(unsigned int x, unsigned int y, unsigned int z) { return {x, y, z}; }
+__device__ __host__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, unsigned int w) { return {x, y, z, w}; }
 template <typename T> __device__ __forceinline__ T __ldg(const T* p) { return *p; }
 """
 
 _MINIMAL_CUDA_SHIM = (
     r"""
 #pragma once
+#include <cstddef>
+#include <cstdint>
+#define CUDART_VERSION 12060
 #define __global__ __attribute__((global))
 #define __device__ __attribute__((device))
 #define __host__ __attribute__((host))
 #define __shared__ __attribute__((shared))
 #define __constant__ __attribute__((constant))
 #define __forceinline__ __attribute__((always_inline)) inline
+struct dim3 {
+  unsigned int x, y, z;
+  __host__ __device__ constexpr dim3(unsigned int vx = 1, unsigned int vy = 1, unsigned int vz = 1) : x(vx), y(vy), z(vz) {}
+};
 struct __tc_dim3 { unsigned int x, y, z; };
+typedef struct CUstream_st* CUstream;
+typedef CUstream cudaStream_t;
+typedef unsigned long long cudaTextureObject_t;
+typedef unsigned long long cudaSurfaceObject_t;
+enum cudaError_t { cudaSuccess = 0 };
+enum cudaMemcpyKind {
+  cudaMemcpyHostToHost = 0,
+  cudaMemcpyHostToDevice = 1,
+  cudaMemcpyDeviceToHost = 2,
+  cudaMemcpyDeviceToDevice = 3,
+  cudaMemcpyDefault = 4
+};
+struct cudaResourceDesc { int resType; };
+struct cudaTextureDesc { int addressMode[3]; int filterMode; int readMode; int normalizedCoords; };
+extern "C" {
+  int cudaConfigureCall(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = nullptr);
+  cudaError_t cudaMalloc(void**, size_t);
+  cudaError_t cudaFree(void*);
+  cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind);
+  cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t = nullptr);
+  cudaError_t cudaDeviceSynchronize(void);
+  cudaError_t cudaCreateTextureObject(cudaTextureObject_t*, const cudaResourceDesc*, const cudaTextureDesc*, const void* = nullptr);
+  cudaError_t cudaDestroyTextureObject(cudaTextureObject_t);
+}
+template <typename T>
+__host__ inline cudaError_t cudaMemcpyToSymbol(const T&, const void*, size_t, size_t = 0, cudaMemcpyKind = cudaMemcpyHostToDevice) { return cudaSuccess; }
+template <typename T>
+__host__ inline cudaError_t cudaMemcpyToSymbolAsync(const T&, const void*, size_t, size_t = 0, cudaMemcpyKind = cudaMemcpyHostToDevice, cudaStream_t = nullptr) { return cudaSuccess; }
+__device__ __host__ __forceinline__ float fminf(float a, float b) { return a < b ? a : b; }
+__device__ __host__ __forceinline__ float fmaxf(float a, float b) { return a > b ? a : b; }
+__device__ __host__ __forceinline__ float fabsf(float a) { return a < 0.0f ? -a : a; }
+__device__ __host__ __forceinline__ int abs(int a) { return a < 0 ? -a : a; }
 __device__ __forceinline__ unsigned int __tc_tidx() { unsigned int r; asm("mov.u32 %0, %%tid.x;" : "=r"(r)); return r; }
 __device__ __forceinline__ unsigned int __tc_tidy() { unsigned int r; asm("mov.u32 %0, %%tid.y;" : "=r"(r)); return r; }
 __device__ __forceinline__ unsigned int __tc_tidz() { unsigned int r; asm("mov.u32 %0, %%tid.z;" : "=r"(r)); return r; }
@@ -241,6 +299,7 @@ def _cuda_tool_candidates(tool: str, pip_pkg: str) -> Tuple[str, ...]:
         os.path.expanduser(f"~/.local/cuda/bin/{tool}"),
         f"/usr/local/cuda/bin/{tool}",
     ])
+    cands.extend(sorted(glob.glob(os.path.join(sys.prefix, f"lib/python*/site-packages/nvidia/{pip_pkg}/bin/{tool}"))))
     cands.extend(sorted(glob.glob(os.path.join(REPO_ROOT, f".venv/lib/python*/site-packages/nvidia/{pip_pkg}/bin/{tool}"))))
     return tuple(cands)
 
@@ -488,7 +547,70 @@ def merge_sarif_docs(docs: List[Tuple[Dict[str, Any], str]], base_dir: str) -> D
 
 
 def _clang_candidates() -> Tuple[str, ...]:
-    return ("clang++", "clang++-18", "clang++-19", "clang++-17", "/opt/rocm/llvm/bin/clang++")
+    if sys.platform == "darwin":
+        return (
+            "/opt/homebrew/opt/llvm/bin/clang++",
+            "/usr/local/opt/llvm/bin/clang++",
+            "clang++",
+            "clang++-19",
+            "clang++-18",
+            "clang++-17",
+        )
+    return ("clang++", "clang++-19", "clang++-18", "clang++-17", "/opt/rocm/llvm/bin/clang++")
+
+
+_AUTO_TORCH_INC_CACHE: Optional[List[str]] = None
+
+
+def _auto_torch_include_dirs() -> List[str]:
+    """Locate PyTorch C++ include dirs without importing heavy `torch`."""
+    global _AUTO_TORCH_INC_CACHE
+    if _AUTO_TORCH_INC_CACHE is not None:
+        return list(_AUTO_TORCH_INC_CACHE)
+    import importlib.util
+    found: List[str] = []
+    try:
+        spec = importlib.util.find_spec("torch")
+        locs = list(spec.submodule_search_locations or []) if spec else []
+        for root in locs:
+            for rel in ("include", os.path.join("include", "torch", "csrc", "api", "include")):
+                p = os.path.join(root, rel)
+                if os.path.isdir(p) and p not in found:
+                    found.append(p)
+    except Exception:
+        pass
+    _AUTO_TORCH_INC_CACHE = found
+    return list(found)
+
+
+def _format_compile_error(err: str, target_kind: str) -> str:
+    """Turn opaque Apple-Clang / missing-header diagnostics into concise actionable guidance."""
+    if target_kind == "hip" and (
+        "-amdgpu-internalize-symbols" in err
+        or "No available targets are compatible with triple 'amdgcn" in err
+        or "unknown target triple 'amdgcn" in err
+    ):
+        return (
+            "clang++ does not include the AMDGPU backend (Apple Clang omits GPU targets); "
+            "install Homebrew LLVM (`brew install llvm`) or ROCm `hipcc` to compile .hip files."
+        )
+    if target_kind == "cuda" and (
+        "No available targets are compatible with triple 'nvptx" in err
+        or "unknown target triple 'nvptx" in err
+    ):
+        return (
+            "clang++ does not include the NVPTX backend (Apple Clang omits GPU targets); "
+            "install Homebrew LLVM (`brew install llvm`) or NVIDIA `nvcc` to compile .cu files."
+        )
+    m = re.search(r"fatal error:\s*'([^']+)'\s*file not found", err)
+    if m:
+        hdr = m.group(1)
+        return (
+            f"{err}\n"
+            f"Hint: external header '{hdr}' not found; pass -I <dir>, "
+            "--compile-commands compile_commands.json, or audit the compiled .so/.cubin/.ptx directly."
+        )
+    return err
 
 
 def _is_parametric_always_conflict(ps: Dict[str, Any]) -> bool:
@@ -509,7 +631,8 @@ def compile_cu_to_ptx(
     defines: Optional[List[str]] = None,
     extra_flags: Optional[List[str]] = None,
 ) -> Tuple[bool, str, str]:
-    inc_flags = [f"-I{d}" for d in (includes or [])]
+    all_incs = list(includes or []) + [d for d in _auto_torch_include_dirs() if d not in (includes or [])]
+    inc_flags = [f"-I{d}" for d in all_incs]
     def_flags = [f"-D{d}" for d in (defines or [])]
     x_flags = list(extra_flags or [])
     eff_arch = "sm_90a" if arch == "auto" else arch
@@ -557,8 +680,8 @@ def compile_cu_to_ptx(
     finally:
         shutil.rmtree(shim_dir, ignore_errors=True)
     if nvcc_err:
-        return False, eff_arch, f"nvcc failed:\n{nvcc_err}\nclang++ fallback failed:\n{last_err}"
-    return False, eff_arch, last_err
+        return False, eff_arch, _format_compile_error(f"nvcc failed:\n{nvcc_err}\nclang++ fallback failed:\n{last_err}", "cuda")
+    return False, eff_arch, _format_compile_error(last_err, "cuda")
 
 
 def compile_ptx_to_sass(
@@ -613,7 +736,8 @@ def compile_cu_to_sass(
 ) -> Tuple[bool, str, str]:
     """Compile `.cu` to `.cubin` with `-lineinfo` (CPU-only) and disassemble to SASS.
     Uses `nvcc -cubin` when available, or falls back to `clang++ -> PTX -> ptxas -> SASS`."""
-    inc_flags = [f"-I{d}" for d in (includes or [])]
+    all_incs = list(includes or []) + [d for d in _auto_torch_include_dirs() if d not in (includes or [])]
+    inc_flags = [f"-I{d}" for d in all_incs]
     def_flags = [f"-D{d}" for d in (defines or [])]
     x_flags = list(extra_flags or [])
     eff_arch = "sm_90a" if arch == "auto" else arch
@@ -666,7 +790,8 @@ def compile_hip_to_asm(
     defines: Optional[List[str]] = None,
     extra_flags: Optional[List[str]] = None,
 ) -> Tuple[bool, str, str]:
-    inc_flags = [f"-I{d}" for d in (includes or [])]
+    all_incs = list(includes or []) + [d for d in _auto_torch_include_dirs() if d not in (includes or [])]
+    inc_flags = [f"-I{d}" for d in all_incs]
     def_flags = [f"-D{d}" for d in (defines or [])]
     x_flags = list(extra_flags or [])
     eff_arch = "gfx942" if arch == "auto" else _normalize_rocm_arch(arch)
@@ -711,8 +836,8 @@ def compile_hip_to_asm(
         if os.path.exists(shim_path):
             os.unlink(shim_path)
     if hipcc_err:
-        return False, eff_arch, f"hipcc failed:\n{hipcc_err}\nclang++ fallback failed:\n{last_err}"
-    return False, eff_arch, last_err
+        return False, eff_arch, _format_compile_error(f"hipcc failed:\n{hipcc_err}\nclang++ fallback failed:\n{last_err}", "hip")
+    return False, eff_arch, _format_compile_error(last_err, "hip")
 
 
 def _load_compile_commands_flags(
@@ -999,7 +1124,42 @@ def _print_lean_summary(
 
 
 GRID_FILENAMES = (".tilecert-grid.json", "tilecert-grid.json")
-_SKIP_GRID_DIRS = {".git", ".venv", "venv", "node_modules", ".lake", "__pycache__", "build", "dist", "third_party"}
+_SKIP_GRID_DIRS = {
+    ".git", ".venv", "venv", "node_modules", ".lake", "__pycache__",
+    "build", "dist", "third_party", "target", "cmake-build-debug", "cmake-build-release",
+}
+_HOST_CONTAINER_EXTS = (".a", ".so", ".o")
+_GPU_DEVICE_MARKERS = (
+    b".nv_fatbin",
+    b"__nv_relfatbin",
+    b".nv.info",
+    b"__CLANG_OFFLOAD_BUNDLE__",
+    b".hip_fatbin",
+)
+
+
+def _has_gpu_device_code(path: str) -> bool:
+    """Fast pure-Python check for embedded CUDA/ROCm device code in `.a`/`.so`/`.o` archives."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(64)
+            if len(head) >= 20 and head[:4] == b"\x7fELF":
+                e_machine = int.from_bytes(head[18:20], "little")
+                if e_machine in (0xBE, 0xE0):  # EM_CUDA / EM_AMDGPU
+                    return True
+            if head.startswith(b"CCOB") or any(m in head for m in _GPU_DEVICE_MARKERS):
+                return True
+            tail = head[-32:]
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    return False
+                buf = tail + chunk
+                if any(m in buf for m in _GPU_DEVICE_MARKERS):
+                    return True
+                tail = chunk[-32:]
+    except OSError:
+        return False
 
 
 def _discover_grid_files(raw_targets: List[str]) -> List[str]:
@@ -1044,6 +1204,9 @@ def _expand_targets(raw_targets: List[str], include_bins: bool = True) -> List[s
                     for fn in sorted(fnames):
                         if _is_auditable_filename(fn, include_bins=include_bins):
                             fp = os.path.join(root, fn)
+                            low_fn = fn.lower()
+                            if (low_fn.endswith(_HOST_CONTAINER_EXTS) or ".so." in low_fn) and not _has_gpu_device_code(fp):
+                                continue
                             rp = os.path.realpath(fp)
                             if rp not in seen:
                                 seen.add(rp)
@@ -1079,7 +1242,7 @@ _CCOB_MAGIC = b"CCOB"
 
 
 def _llvm_objdump_candidates() -> Tuple[str, ...]:
-    return (
+    base = (
         "llvm-objdump",
         "/opt/rocm/llvm/bin/llvm-objdump",
         "llvm-objdump-20",
@@ -1088,6 +1251,9 @@ def _llvm_objdump_candidates() -> Tuple[str, ...]:
         "llvm-objdump-17",
         "llvm-objdump-16",
     )
+    if sys.platform == "darwin":
+        return ("/opt/homebrew/opt/llvm/bin/llvm-objdump", "/usr/local/opt/llvm/bin/llvm-objdump") + base
+    return base
 
 
 def _normalize_rocm_arch(arch: str) -> str:

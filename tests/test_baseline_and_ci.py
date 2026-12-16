@@ -748,8 +748,11 @@ def test_release_workflow_yaml_valid_and_complete():
 
     # Verify required workflow elements (works with or without PyYAML)
     assert "ubuntu-22.04" in text
+    assert "ubuntu-24.04-arm" in text
+    assert "macos-15" in text
     assert "LEAN_NUM_THREADS=2 lake build" in text
-    assert "tilecert-lean-linux-x86_64.tar.gz" in text
+    assert "tilecert-lean-${TARGET_ID}.tar.gz" in text
+    assert "linux-x86_64" in text and "linux-aarch64" in text and "darwin-arm64" in text
     assert "SHA256SUMS.txt" in text
     assert "LICENSE" in text and "README.md" in text
     assert "softprops/action-gh-release@v3" in text
@@ -768,7 +771,9 @@ def test_release_workflow_yaml_valid_and_complete():
         assert parsed["permissions"]["contents"] == "read"
         jobs = parsed["jobs"]
         assert "build" in jobs and "publish" in jobs
-        assert jobs["build"]["runs-on"] == "ubuntu-22.04"
+        assert jobs["build"]["runs-on"] == "${{ matrix.os }}"
+        mat_targets = {e["target_id"] for e in jobs["build"]["strategy"]["matrix"]["include"]}
+        assert mat_targets == {"linux-x86_64", "linux-aarch64", "darwin-arm64"}
         assert jobs["publish"]["permissions"]["contents"] == "write"
 
 
