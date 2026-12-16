@@ -766,7 +766,7 @@ private def stripCommentsAndObjdump (line : String) : String := Id.run do
   while j < hi do
     let b := fastByteAt line j
     if b == ':'.toUInt8 then
-      if j > lo && allHex && j + 1 < hi && fastByteAt line (j + 1) == ' '.toUInt8 then
+      if j > lo && allHex && j + 1 < hi && isAsciiWs (fastByteAt line (j + 1)) then
         return fastTrimSlice line (j + 1) hi
       break
     if !isHexByte b then
@@ -4321,7 +4321,8 @@ private def isInternalLabel (nm : String) : Bool :=
 private def looksLikeAmdInstr (raw : String) : Bool :=
   let c := stripCommentsAndObjdump raw
   c.startsWith "s_" || c.startsWith "v_" || c.startsWith "ds_" ||
-  c.startsWith "global_" || c.startsWith "flat_" || c.startsWith "buffer_"
+  c.startsWith "global_" || c.startsWith "flat_" || c.startsWith "buffer_" ||
+  c.startsWith "scratch_"
 
 private def splitAmdModuleLines (lineArr : Array String) : Array (String × AmdKernelMeta × Array String) := Id.run do
   let yamlMeta := parseAmdYamlMeta lineArr
