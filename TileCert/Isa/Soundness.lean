@@ -6006,6 +6006,78 @@ theorem laneXorSymmetric_lds_broadcast {α : Type} {m : Nat} {addr : Fin 32 → 
     LaneXorSymmetric m (fun l => mem (addr l)) :=
   laneXorSymmetric_map mem h
 
+/-! #### 10E. Soundness of 3-Valued `KnownBits32` Predicate Abstraction & Branch Pruning -/
+
+/-- **Soundness of `kb32Not` (`!P`):** bitwise negation preserves the `KnownBits32.Matches` invariant. -/
+theorem kb32Not_sound (a : KnownBits32) (x : UInt32) (hx : a.Matches x) :
+    (kb32Not a).Matches (~~~x) := by
+  unfold KnownBits32.Matches kb32Not at *
+  have hx' := congrArg UInt32.toBitVec hx
+  apply UInt32.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hxi := congrArg (fun bv : BitVec 32 => bv.getLsbD i) hx'
+  simp only [UInt32.toBitVec_and, UInt32.toBitVec_not,
+    BitVec.getLsbD_and, BitVec.getLsbD_not, hi, decide_true, Bool.true_and] at hxi ⊢
+  cases hx0 : x.toBitVec.getLsbD i <;>
+  cases ham : a.mask.toBitVec.getLsbD i <;>
+  cases hav : a.val.toBitVec.getLsbD i <;>
+  simp_all
+
+/-- **Soundness of `kb32MayBeTrue`:** every lane `l < 32` where concrete predicate `x` is `true`
+    is retained in `kb32MayBeTrue a`. -/
+theorem kb32MayBeTrue_sound (a : KnownBits32) (x : UInt32) (hx : a.Matches x)
+    (l : Nat) (hl : l < 32) (ht : x.toNat.testBit l = true) :
+    (kb32MayBeTrue a).toNat.testBit l = true := by
+  unfold KnownBits32.Matches at hx
+  have hx' := congrArg (fun u : UInt32 => u.toBitVec.getLsbD l) hx
+  have hxl : x.toBitVec.getLsbD l = true := by
+    rw [BitVec.getLsbD_eq_getElem hl, BitVec.getElem_eq_testBit_toNat, UInt32.toNat_toBitVec]
+    exact ht
+  have hres : (kb32MayBeTrue a).toBitVec.getLsbD l = true := by
+    unfold kb32MayBeTrue
+    simp only [UInt32.toBitVec_and, UInt32.toBitVec_or, UInt32.toBitVec_not,
+      BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_not, hl, decide_true, Bool.true_and] at hx' ⊢
+    rw [hxl] at hx'
+    cases ham : a.mask.toBitVec.getLsbD l <;> cases hav : a.val.toBitVec.getLsbD l <;> simp_all
+  rwa [BitVec.getLsbD_eq_getElem hl, BitVec.getElem_eq_testBit_toNat, UInt32.toNat_toBitVec] at hres
+
+/-- **Soundness of `kb32MayBeFalse`:** every lane `l < 32` where concrete predicate `x` is `false`
+    is retained in `kb32MayBeFalse a` (justifying fallthrough pruning on `@P BRA`). -/
+theorem kb32MayBeFalse_sound (a : KnownBits32) (x : UInt32) (hx : a.Matches x)
+    (l : Nat) (hl : l < 32) (hf : x.toNat.testBit l = false) :
+    (kb32MayBeFalse a).toNat.testBit l = true := by
+  unfold KnownBits32.Matches at hx
+  have hx' := congrArg (fun u : UInt32 => u.toBitVec.getLsbD l) hx
+  have hxl : x.toBitVec.getLsbD l = false := by
+    rw [BitVec.getLsbD_eq_getElem hl, BitVec.getElem_eq_testBit_toNat, UInt32.toNat_toBitVec]
+    exact hf
+  have hres : (kb32MayBeFalse a).toBitVec.getLsbD l = true := by
+    unfold kb32MayBeFalse
+    simp only [UInt32.toBitVec_and, UInt32.toBitVec_or, UInt32.toBitVec_not,
+      BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_not, hl, decide_true, Bool.true_and] at hx' ⊢
+    rw [hxl] at hx'
+    cases ham : a.mask.toBitVec.getLsbD l <;> cases hav : a.val.toBitVec.getLsbD l <;> simp_all
+  rwa [BitVec.getLsbD_eq_getElem hl, BitVec.getElem_eq_testBit_toNat, UInt32.toNat_toBitVec] at hres
+
+/-- **End-to-End Soundness of 3-Valued `ISETP.*.OR` + `@P0 BRA` Fallthrough Pruning:**
+    When `P0 := cmp || comb` is abstracted by `evalLop3Kb32 cmpKb combKb (const 0) 0xfc`,
+    every concrete lane `l < 32` that falls through `@P0 BRA` (`(cmp ||| comb)[l] = false`)
+    is guaranteed to survive in `kb32MayBeFalse`, even when either `cmp` or `comb` is unknown. -/
+theorem sass_isetp_or_branch_prune_sound (cmpKb combKb : KnownBits32) (cmp comb : UInt32)
+    (hcmp : cmpKb.Matches cmp) (hcomb : combKb.Matches comb)
+    (l : Nat) (hl : l < 32) (hfall : (cmp ||| comb).toNat.testBit l = false) :
+    (kb32MayBeFalse (evalLop3Kb32 cmpKb combKb (KnownBits32.const 0) 0xfc)).toNat.testBit l = true := by
+  have hlop := evalLop3Kb32_sound cmpKb combKb (KnownBits32.const 0) cmp comb 0 0xfc
+    hcmp hcomb (kb32Const_matches 0)
+  have heq : evalLop3U32 cmp comb 0 0xfc = cmp ||| comb := by
+    unfold evalLop3U32
+    apply UInt32.eq_of_toBitVec_eq
+    simp only [UInt32.toBitVec_or]
+    exact evalLop3Bv_or cmp.toBitVec comb.toBitVec (0 : UInt32).toBitVec
+  rw [heq] at hlop
+  exact kb32MayBeFalse_sound _ (cmp ||| comb) hlop l hl hfall
+
 /-- Kernel-checked smoke certificate instantiating SASS `KnownBits32` arithmetic (`kb32Add`,
     `kb32Shl`, `evalLop3Kb32`), 64-bit WGMMA descriptor pair soundness, TMA 16B alignment,
     and post-`SHFL.BFLY` idempotent broadcast `STS` soundness. -/

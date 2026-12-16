@@ -1513,3 +1513,126 @@ def test_sass_uiadd3_64_hopper_wgmma_desc_and_lds_broadcast_sts128(tmp_path: Pat
     assert ds["sbo_bytes"] == 1024
     sts_site = [s for s in k["sites"] if s["opcode"] == "STS.128"][0]
     assert sts_site["write_race"] is False
+
+
+def test_sass_sm100_elect_voteu_utcqmma_tmem(tmp_path: Path):
+    """Blackwell `ELECT` + `VOTEU.ANY` + `@UP2 UMOV` must not leave stale TMEM descriptor in `UTCQMMA.2CTA`."""
+    sass = """
+	code for sm_100f
+		Function : blackwell_elect_utcqmma_tmem
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  ISETP.LT.U32.AND P0, PT, R0, RZ, PT ;
+        /*0020*/  UMOV UR20, 0x13400 ;
+        /*0030*/  UMOV UR32, 0x4000040 ;
+        /*0040*/  ELECT P0, URZ, PT ;
+        /*0050*/  VOTEU.ANY UP2, P0 ;
+        /*0060*/  VOTEU.ANY UP3, P0 ;
+        /*0070*/  @UP2 UMOV UR20, 0x0 ;
+        /*0080*/  @UP2 UMOV UR32, 0x0 ;
+        /*0090*/  @UP2 UMOV UR21, 0x30c00290 ;
+        /*00a0*/  @UP2 UMOV UR9, 0x40004040 ;
+        /*00b0*/  @UP2 UMOV UR19, 0x40004040 ;
+        /*00c0*/  @UP3 UTCQMMA.2CTA gdesc[UR8], gdesc[UR18], tmem[UR40], tmem[UR20], idesc[UR21], tmem[UR12], UPT ;
+        /*00d0*/  @UP3 UTCQMMA.2CTA gdesc[UR8], gdesc[UR18], tmem[UR38], tmem[UR32], idesc[UR21], tmem[UR12], UPT ;
+        /*00e0*/  EXIT ;
+"""
+    r = run_sass(sass, "--arch", "sm_100", "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 0, k["errors"]
+    checked = [t for t in k["tmem_sites"] if t["in_bounds"] is not None]
+    assert len(checked) == 2
+    assert all(t["row"] == 0 and t["col"] == 0 and t["in_bounds"] is True and t["ok"] is True for t in checked)
+
+
+def test_sass_sm100_call_rel_and_rebased_stack_local_forwarding(tmp_path: Path):
+    """Blackwell `CALL.REL.NOINC` + `LDC R1, c[0x0][0x37c]` / `local_window_base` rebasing resolves SMEM sites."""
+    sass = """
+	code for sm_100f
+		Function : blackwell_call_rel_rebased_stack
+        /*0000*/  LDC R1, c[0x0][0x37c] ;
+        /*0010*/  VIADD R1, R1, 0xfffffdd8 ;
+        /*0020*/  R2UR UR8, R1 ;
+        /*0030*/  S2R R2, SR_TID.X ;
+        /*0040*/  S2R R3, SR_CgaCtaId ;
+        /*0050*/  LDCU UR15, c[0x0][0x2f8] ;
+        /*0060*/  UIADD3 UR15, UP0, UPT, UR8, UR15, URZ ;
+        /*0070*/  IMAD.U32 R68, RZ, RZ, UR15 ;
+        /*0080*/  VIADD R68, R68, 0xd0 ;
+        /*0090*/  MOV R0, 0x400 ;
+        /*00a0*/  LEA R0, R3, R0, 0x18 ;
+        /*00b0*/  STL.64 [R1+0x110], R2 ;
+        /*00c0*/  MOV R84, R0 ;
+        /*00d0*/  CALL.REL.NOINC 0x200 ;
+        /*00e0*/  EXIT ;
+        /*0200*/  LDCU UR13, c[0x0][0x2f8] ;
+        /*0210*/  VIADD R75, R68, -UR13 ;
+        /*0220*/  MOV R76, R84 ;
+        /*0230*/  LDL R5, [R75+0x40] ;
+        /*0240*/  IMAD R13, R5, 0x4, R76 ;
+        /*0250*/  STS [R13+0x12000], R8 ;
+        /*0260*/  RET.ABS.NODEC R74 0x0 ;
+"""
+    r = run_sass(sass, "--arch", "sm_100", "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["smem_sites_total"] == 1
+    assert k["resolved_sites"] == 1
+    assert k["unresolved_sites"] == 0
+    assert k["conflict_sites"] == 0
+    assert k["error_sites"] == 0
+
+
+def test_sass_three_valued_isetp_or_prunes_write_race_marlin_and_splitkv(tmp_path: Path):
+    """3-valued `KnownBits32` predicates soundly prune Marlin & PyTorch splitkv `ISETP.*.OR` false write races while preserving real races."""
+    sass = """
+	code for sm_90a
+		Function : marlin_isetp_or_stride4
+        /*0000*/  S2R R29, SR_TID.X ;
+        /*0010*/  LOP3.LUT P0, RZ, R29, 0x3, RZ, 0xc0, !PT ;
+        /*0020*/  ISETP.GE.U32.OR P0, PT, R29, R84, P0 ;
+        /*0030*/  @P0 BRA 0x80 ;
+        /*0040*/  SHF.R.U32.HI R11, RZ, 0x2, R29 ;
+        /*0050*/  UMOV UR10, 0x400 ;
+        /*0060*/  LEA R11, R11, UR10, 0x4 ;
+        /*0070*/  STS.128 [R11], R16 ;
+        /*0080*/  EXIT ;
+
+		Function : splitkv_isetp_or_halfwarp
+        /*0000*/  S2R R4, SR_TID.X ;
+        /*0010*/  LDC R2, c[0x0][0x3cc] ;
+        /*0020*/  LOP3.LUT R5, R4, 0x3, RZ, 0xc0, !PT ;
+        /*0030*/  ISETP.GE.AND P0, PT, R5, R2, PT ;
+        /*0040*/  ISETP.GT.OR P0, PT, R4, 0xf, P0 ;
+        /*0050*/  @P0 BRA 0x90 ;
+        /*0060*/  LOP3.LUT R17, R4, 0xf, RZ, 0xc0, !PT ;
+        /*0070*/  IMAD.SHL.U32 R17, R17, 0x4, RZ ;
+        /*0080*/  STS [R17], R6 ;
+        /*0090*/  EXIT ;
+
+		Function : unguarded_real_write_race_negative_control
+        /*0000*/  S2R R4, SR_TID.X ;
+        /*0010*/  LOP3.LUT R17, R4, 0xf, RZ, 0xc0, !PT ;
+        /*0020*/  IMAD.SHL.U32 R17, R17, 0x4, RZ ;
+        /*0030*/  STS [R17], R6 ;
+        /*0040*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    # Exit code 1 because `unguarded_real_write_race_negative_control` has a real write race
+    assert r.returncode == 1, r.stderr
+    ks = {k["name"]: k for k in json.loads(r.stdout)["kernels"]}
+
+    k_marlin = ks["marlin_isetp_or_stride4"]
+    assert k_marlin["error_sites"] == 0
+    assert k_marlin["sites"][0]["active_lanes"] == 8
+    assert k_marlin["sites"][0]["write_race"] is False
+
+    k_splitkv = ks["splitkv_isetp_or_halfwarp"]
+    assert k_splitkv["error_sites"] == 0
+    assert k_splitkv["sites"][0]["active_lanes"] == 16
+    assert k_splitkv["sites"][0]["write_race"] is False
+
+    k_race = ks["unguarded_real_write_race_negative_control"]
+    assert k_race["error_sites"] == 1
+    assert k_race["sites"][0]["active_lanes"] == 32
+    assert k_race["sites"][0]["write_race"] is True
