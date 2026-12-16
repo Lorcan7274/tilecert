@@ -9,6 +9,7 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `turboderp-org/exllamav3` | [#732](https://github.com/turboderp-org/exllamav3/pull/732) | Merged | Use warp-striped `float4` layout for `sh_c` in multi-row `threadblock_reduce` (1.05x to 1.06x faster on H100 MoE prefill, 99.9% fewer conflicts) |
 | `ROCm/aiter` | [#9318](https://github.com/ROCm/aiter/pull/9318) | Merged | Fix `BK=256` uninitialized LDS `NaN`, `K < BK` OOB reads, and LDS bank conflicts in `fused_split_gdr_update.cu` |
 | `vllm-project/vllm` | [#72290](https://github.com/vllm-project/vllm/pull/72290) | Merged | Vectorize BF16/FP16 `load_state4` and `store_state4` to 64-bit `uint2` in GDN decode (1.02x to 1.03x faster on H100 `S=4` MTP decode) |
+| `tile-ai/tilelang` | [#5290](https://github.com/tile-ai/tilelang/pull/5290) | Merged | Fix out-of-bounds AMD CDNA MFMA swizzle layout for non-power-of-two inner dimensions |
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
 | `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
 | `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Approved | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
@@ -52,7 +53,6 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `deepseek-ai/FlashMLA` | [#266](https://github.com/deepseek-ai/FlashMLA/pull/266) | Open | Replace 32B-strided SMEM permute loop with diagonal 16B traversal in `permute_wv_proj_kernel` to eliminate `LDS.128`/`STS.128` bank conflicts (1.06x to 1.39x faster on H100, 0 extra regs/SMEM, bit-exact) |
 | `Dao-AILab/flash-attention` | [#3309](https://github.com/Dao-AILab/flash-attention/pull/3309) | Open | Fix Ampere SMEM swizzle parameters for FP32 bank conflicts and FP8 misaligned address faults |
 | `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Open | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
-| `tile-ai/tilelang` | [#5290](https://github.com/tile-ai/tilelang/pull/5290) | Open | Fix out-of-bounds AMD CDNA MFMA swizzle layout for non-power-of-two inner dimensions |
 | `HazyResearch/ThunderKittens` | [#225](https://github.com/HazyResearch/ThunderKittens/pull/225) | Open | Fix float row-major `shared_to_register` load/store for non-swizzled and 32B tiles |
 | `HazyResearch/ThunderKittens` | [#226](https://github.com/HazyResearch/ThunderKittens/pull/226) | Open | Fix OOB writes in `group::load`/`store` and indexing bugs in `st_subtile` |
 | `HazyResearch/ThunderKittens` | [#227](https://github.com/HazyResearch/ThunderKittens/pull/227) | Open | Fix `st_subtile` indexing and `copy()` in group shared tile maps |
