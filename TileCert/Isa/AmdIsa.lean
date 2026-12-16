@@ -2023,17 +2023,73 @@ private structure LoopAnalysis where
   regIvs    : Array (Nat × Nat × Nat × Nat)  -- (hdr, tail, regKey, stride)
   m0Ivs     : Array (Nat × Nat × Nat)        -- (hdr, tail, stride)
 
+/-- Parse exact ELF byte address from an `llvm-objdump -d` comment (`// 00000004FA7C: ...`). -/
+private def parseObjdumpByteAddr? (rawLine : String) : Option Nat :=
+  match rawLine.splitOn "//" with
+  | _ :: rest :: _ =>
+      let tail := trimStr rest
+      match tail.splitOn ":" with
+      | hexTok :: _ :: _ =>
+          let h := trimStr hexTok
+          if h.isEmpty then none
+          else
+            let hClean := if h.startsWith "0x" || h.startsWith "0X" then h else "0x" ++ h
+            parseNatHexOrDec? hClean
+      | _ => none
+  | _ => none
+
+/-- Parse a relative AMDGPU `s_branch` / `s_cbranch_*` `simm16` dword offset (`-42`, `65494`, `0xffd6`). -/
+private def parseRelBranchSimm16? (tgt : String) : Option Int :=
+  let t := trimStr tgt
+  if t.isEmpty then none
+  else if t.startsWith "-" then
+    (parseNatHexOrDec? (t.drop 1).toString).map (fun n => -(Int.ofNat n))
+  else
+    match parseNatHexOrDec? t with
+    | some u =>
+        if u ≥ 32768 && u < 65536 then some (Int.ofNat u - 65536)
+        else if u < 32768 then some (Int.ofNat u)
+        else none
+    | none => none
+
+private def isBackwardRelBranch (tgt : String) : Bool :=
+  match parseRelBranchSimm16? tgt with
+  | some simm => simm < 0
+  | none => false
+
 private def computeLoopAnalysis (instrs : Array AmdInstr) (lines : Array String) : LoopAnalysis := Id.run do
   let mut lblPc : Std.HashMap String Nat := {}
+  let mut addrToPc : Std.HashMap Nat Nat := {}
+  let mut pcToAddr : Array (Option Nat) := Array.replicate instrs.size none
   for pc in [0:instrs.size] do
     match instrs[pc]! with
     | .label nm => lblPc := lblPc.insert nm pc
     | _ => pure ()
+    if pc < lines.size then
+      if let some bAddr := parseObjdumpByteAddr? lines[pc]! then
+        addrToPc := addrToPc.insert bAddr pc
+        pcToAddr := pcToAddr.set! pc (some bAddr)
   let mut loopTails : Std.HashMap Nat Nat := {}
   for pc in [0:instrs.size] do
     match instrs[pc]! with
     | .branch tgt =>
-        match lblPc[tgt]? with
+        let tpc? : Option Nat :=
+          match lblPc[tgt]? with
+          | some tpc => some tpc
+          | none =>
+              match parseRelBranchSimm16? tgt with
+              | some simm =>
+                  if simm < 0 then
+                    match pcToAddr[pc]! with
+                    | some curAddr =>
+                        let tgtAddr : Int := Int.ofNat curAddr + 4 + 4 * simm
+                        if tgtAddr ≥ 0 then addrToPc[tgtAddr.toNat]? else none
+                    | none =>
+                        let backSteps := (-simm).toNat
+                        some (if backSteps ≤ pc then pc - backSteps else 0)
+                  else none
+              | none => none
+        match tpc? with
         | some tpc =>
             if tpc ≤ pc then
               let prev := loopTails.getD tpc pc
@@ -2908,8 +2964,9 @@ private def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInf
         deadFallthrough := false
     | .branch tgt =>
         -- Forward branches record a snapshot for sound diamond / if-else CFG join at `tgt`.
-        -- Backward branches (loops) leave `pendingJoins` and `deadFallthrough` untouched.
-        if !seenLabels.contains tgt then
+        -- Backward branches (loops, including `llvm-objdump` relative `simm16 < 0`) leave
+        -- `pendingJoins` and `deadFallthrough` untouched.
+        if !seenLabels.contains tgt && !isBackwardRelBranch tgt then
           let lowLn := rawLine.toLower
           let isCond := fastHasSub lowLn "s_cbranch"
           let cur := makeSnap vregs sregs vAligned sAligned vIvStrides sIvStrides vStage sStage execMask sgprMasks savedExec laneSpills scc? vSym sSym anyParamSym

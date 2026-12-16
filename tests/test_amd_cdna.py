@@ -246,3 +246,40 @@ spilled_exec_lds_write:
     assert k["errors"] == []
     assert k["lds_site_reports"][0]["active_lanes"] == 2
     assert k["lds_site_reports"][0]["aligned"] is True
+
+
+def test_amdgpu_objdump_relative_branch_loop_detection(tmp_path: Path):
+    """`llvm-objdump -d` relative backward `s_cbranch_*` offsets (both signed and unsigned 16-bit) mark `in_loop=True`."""
+    asm = tmp_path / "objdump_rel_loop.s"
+    asm.write_text(
+        """.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+.globl objdump_loop_kernel
+objdump_loop_kernel:
+	v_lshlrev_b32_e32 v1, 2, v0                                // 000000001000: 24020082
+	ds_read_b32 v2, v1                                         // 000000001004: D86C0000 02000001
+	v_lshlrev_b32_e32 v3, 7, v0                                // 00000000100C: 24060087
+	ds_read_b32 v4, v3                                         // 000000001010: D86C0000 04000003
+	s_add_u32 s4, s4, 1                                        // 000000001018: 80048104
+	s_cmp_lt_u32 s4, 16                                        // 00000000101C: BF0A9004
+	s_cbranch_scc1 65530                                       // 000000001020: BF85FFFA <objdump_loop_kernel+0xc>
+	s_endpgm                                                   // 000000001024: BF810000
+"""
+    )
+    res = subprocess.run(
+        [LEAN_CLI, "audit-amdgpu", str(asm), "--arch", "cdna3", "--json"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 1, res.stdout + res.stderr
+    k = json.loads(res.stdout)["kernels"][0]
+    sites = k["lds_site_reports"]
+    assert len(sites) == 2
+    # Site 0 at 0x1004 is BEFORE loop header (0x100C = 0x1020 + 4 + 4*(-6)) -> in_loop=False
+    assert sites[0]["in_loop"] is False
+    assert sites[0]["bank_conflict_free"] is True
+    # Site 1 at 0x1010 is INSIDE loop [0x100C, 0x1020] -> in_loop=True and 32-way conflict
+    assert sites[1]["in_loop"] is True
+    assert sites[1]["loop_depth"] == 1
+    assert sites[1]["bank_conflict_free"] is False
+    assert k["lds_sites_hot_loop_conflicts"] == 1
