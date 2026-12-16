@@ -8,7 +8,7 @@ Read the write-up: [Hunting GPU Memory Layout Bugs with Lean 4](https://djsaunde
 
 ## Quick Start
 
-Install the self-contained Linux `x86_64` wheel from PyPI (bundles `tilecert` and `tilecert-lean`, no Lean toolchain required) or download the standalone binary tarball from [Releases](https://github.com/djsaunde/tilecert/releases):
+Install the self-contained wheel from PyPI (Linux `x86_64`/`aarch64` and macOS Apple Silicon; bundles `tilecert` and `tilecert-lean`, no Lean toolchain required) or download a standalone binary tarball from [Releases](https://github.com/djsaunde/tilecert/releases):
 
 ```bash
 pip install tilecert
@@ -22,7 +22,7 @@ tilecert audit kernel.ttgir --suggest-fix
 Or use the standalone binary directly:
 
 ```bash
-curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.4.0/tilecert-lean-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.4.1/tilecert-lean-linux-x86_64.tar.gz
 tar -xzf tilecert-lean-linux-x86_64.tar.gz
 ./tilecert-lean audit-ptx kernel.ptx --arch sm_90a --suggest-fix --emit-cert Cert.lean
 ```
@@ -143,7 +143,7 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
   author  = {Saunders, Dan},
   title   = {{TileCert}: Static Analyzer and Lean 4 Verifier for GPU Memory Layouts},
   year    = {2026},
-  version = {0.4.0},
+  version = {0.4.1},
   url     = {https://github.com/djsaunde/tilecert}
 }
 ```

@@ -109,12 +109,15 @@ def _build_metadata(proj: dict, readme_text: str) -> str:
 def build_wheel(binary: Path, out_dir: Path, plat_tag: str, check_glibc: bool = True) -> Path:
     if not binary.is_file():
         raise FileNotFoundError(f"tilecert-lean binary not found: {binary}")
-    if check_glibc and "manylinux_2_17" in plat_tag:
-        max_ver = _max_glibc_version(binary)
-        if max_ver is not None and max_ver > (2, 17):
-            raise RuntimeError(
-                f"Binary {binary} requires GLIBC_{max_ver[0]}.{max_ver[1]}, exceeding {plat_tag}"
-            )
+    if check_glibc:
+        m_ml = re.search(r"manylinux_(\d+)_(\d+)", plat_tag)
+        if m_ml:
+            ceil_ver = (int(m_ml.group(1)), int(m_ml.group(2)))
+            max_ver = _max_glibc_version(binary)
+            if max_ver is not None and max_ver > ceil_ver:
+                raise RuntimeError(
+                    f"Binary {binary} requires GLIBC_{max_ver[0]}.{max_ver[1]}, exceeding {plat_tag}"
+                )
 
     proj = _load_project_meta(REPO_ROOT / "pyproject.toml")
     name = proj["name"]
