@@ -354,6 +354,7 @@ structure SassSiteResult where
   writeRace        : Bool
   hasParamBase     : Bool           -- address includes a uniform constant-bank base
   resolved         : Bool           -- true if concrete 32-lane address was recovered
+  idempotentRedMask : Option Nat := none -- non-zero XOR symmetry mask when colliding STS is proved idempotent
   sourceFile       : Option String := none
   sourceLine       : Option Nat := none
   deriving Repr
@@ -404,6 +405,8 @@ structure SassTmaSiteResult where
   direction  : String           -- "load" or "store"
   smemAddr   : Option Nat := none
   aligned16  : Option Bool := none
+  kbMask     : UInt32 := 0
+  kbVal      : UInt32 := 0
   ok         : Bool := true
   errors     : Array String := #[]
   sourceFile : Option String := none
@@ -438,6 +441,10 @@ structure SassTmemSiteResult where
   row        : Option Nat := none
   col        : Option Nat := none
   cols       : Nat := 0
+  rawAddr    : Option UInt32 := none
+  shape      : Option TmemShape := none
+  mult       : Nat := 1
+  packing    : TmemPacking := .packed
   inBounds   : Option Bool := none
   waitHazard : Bool := false
   ok         : Bool := true
@@ -2250,15 +2257,16 @@ private def resolveConcreteAddr? (mask : Nat) (aval : SassVal) : Option (Array U
 /-- Concrete SMEM site evaluation shared across Pass 0, multi-iteration loop IV checks,
     and non-zero `(tid.y, warpid)` probes. -/
 private structure ConcreteSmemEval where
-  addrsNat         : Array Nat
-  bankConflictFree : Bool
-  maxWay           : Nat
-  excessWavefronts : Nat
-  misaligned       : Bool
-  writeRace        : Bool
-  activeMask       : Nat
-  activeLanes      : Nat
-  hasParamBase     : Bool
+  addrsNat          : Array Nat
+  bankConflictFree  : Bool
+  maxWay            : Nat
+  excessWavefronts  : Nat
+  misaligned        : Bool
+  writeRace         : Bool
+  idempotentRedMask : Option Nat := none
+  activeMask        : Nat
+  activeLanes       : Nat
+  hasParamBase      : Bool
 
 private def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
     (kind : AccessKind) (width : AccessWidth) : Option ConcreteSmemEval := Id.run do
@@ -2310,17 +2318,20 @@ private def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
                 if ai != aj || ((i ^^^ j) &&& nonRed) != 0 then
                   return false
       return true
-  let wr :=
+  let (wr, idemMask) : Bool × Option Nat :=
     if kind == .store then
-      if hasUnknownGuard || electedUnif then false
-      else if fastCheckMaskedWarpByteWriteRaceFreeArr width mask addrsNat then false
-      else if ins.baseOp == "STS" && ins.operands.size ≥ 2 &&
-              isIdempotentBroadcastStore (evalStoreValSym ins.operands[1]! width) then false
-      else true
-    else false
+      if hasUnknownGuard || electedUnif then (false, none)
+      else if fastCheckMaskedWarpByteWriteRaceFreeArr width mask addrsNat then (false, none)
+      else if ins.baseOp == "STS" && ins.operands.size ≥ 2 then
+        let rm := evalStoreValSym ins.operands[1]! width
+        if isIdempotentBroadcastStore rm then (false, some rm)
+        else (true, none)
+      else (true, none)
+    else (false, none)
   return some {
     addrsNat, bankConflictFree := bcf, maxWay := mw, excessWavefronts := ex,
-    misaligned := mis, writeRace := wr, activeMask := mask, activeLanes := actLanes,
+    misaligned := mis, writeRace := wr, idempotentRedMask := idemMask,
+    activeMask := mask, activeLanes := actLanes,
     hasParamBase := aval.isParamBase
   }
 
@@ -2371,6 +2382,7 @@ private def mergeSecondarySiteEval (sites : Array SassSiteResult)
               sampleAddrs := ev.addrsNat, bankConflictFree := ev.bankConflictFree,
               maxWay := ev.maxWay, excessWavefronts := ev.excessWavefronts,
               misaligned := ev.misaligned, writeRace := ev.writeRace,
+              idempotentRedMask := ev.idempotentRedMask,
               hasParamBase := ev.hasParamBase, resolved := true
             }
             let c' := if !ev.bankConflictFree then conflictSites + 1 else conflictSites
@@ -2393,7 +2405,10 @@ private def mergeSecondarySiteEval (sites : Array SassSiteResult)
                 bankConflictFree := prev.bankConflictFree && ev.bankConflictFree,
                 maxWay := max prev.maxWay ev.maxWay,
                 excessWavefronts := max prev.excessWavefronts ev.excessWavefronts,
-                misaligned := newMis, writeRace := newWr
+                misaligned := newMis, writeRace := newWr,
+                idempotentRedMask := if newWr then none
+                  else if worseConf || (!prevErr && newErr) then ev.idempotentRedMask
+                  else prev.idempotentRedMask
               }
               let c' := if prev.bankConflictFree && !ev.bankConflictFree then conflictSites + 1 else conflictSites
               let e' := if !prevErr && newErr then errorSites + 1 else errorSites
@@ -2491,6 +2506,8 @@ private def auditSassTmaSite (gpuArch? : Option GpuArch) (st : SassState) (ins :
       errs := errs.push s!"{ins.opcode} unsupported on {repr g} (requires Hopper sm_90+)"
   let mut smemAddr? : Option Nat := none
   let mut aligned16? : Option Bool := none
+  let mut kbMask : UInt32 := 0
+  let mut kbVal : UInt32 := 0
   if smemIdx < ins.operands.size then
     let tok := ins.operands[smemIdx]!
     let aval := evalMemAddr st tok
@@ -2498,12 +2515,16 @@ private def auditSassTmaSite (gpuArch? : Option GpuArch) (st : SassState) (ins :
     | .unif v false =>
         let addr := v.toNat
         smemAddr? := some addr
+        kbMask := 0xffffffff
+        kbVal := v
         let al := addr % 16 == 0
         aligned16? := some al
         if !al then
           errs := errs.push s!"{ins.opcode} misaligned shared-memory base 0x{Nat.toDigits 16 addr |> String.ofList} (mod 16 = {addr % 16}, requires 16B alignment)"
     | _ =>
         let kb := evalMemAddrKb32 st tok
+        kbMask := kb.mask
+        kbVal := kb.val
         if (kb.mask &&& 0xf) == 0xf then
           let al := (kb.val &&& 0xf) == 0
           aligned16? := some al
@@ -2515,6 +2536,7 @@ private def auditSassTmaSite (gpuArch? : Option GpuArch) (st : SassState) (ins :
   return {
     pc := ins.pc, opcode := ins.opcode, direction := dir,
     smemAddr := smemAddr?, aligned16 := aligned16?,
+    kbMask, kbVal,
     ok := errs.isEmpty, errors := errs,
     sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
   }
@@ -2630,8 +2652,8 @@ private def auditSassDescSites (gpuArch? : Option GpuArch) (st : SassState) (ins
     }
   return out
 
-/-- Parse TMEM column span for a Blackwell `LDTM` / `STTM` instruction via `TmemModel.tmemColsPerInstr`. -/
-private def parseSassTmemCols (opcode : String) : Nat :=
+/-- Parse TMEM shape, multiplier, and packing for a Blackwell `LDTM` / `STTM` instruction. -/
+private def parseSassTmemSpec (opcode : String) : TmemShape × Nat × TmemPacking :=
   let shape : TmemShape :=
     if fastHasSub opcode ".16dp256" || fastHasSub opcode ".16x256" then .dp16x256b
     else if fastHasSub opcode ".16dp128" || fastHasSub opcode ".16x128" then .dp16x128b
@@ -2651,7 +2673,7 @@ private def parseSassTmemCols (opcode : String) : Nat :=
     else if fastHasSub opcode ".x4" || fastHasSub opcode ".X4" then 4
     else if fastHasSub opcode ".x2" || fastHasSub opcode ".X2" then 2
     else 1
-  tmemColsPerInstr shape mult packing
+  (shape, mult, packing)
 
 /-- Audit Blackwell SM100 Tensor Memory instructions (`LDTM`, `STTM`, `UTCCP`, `UTC*MMA`) for
     architecture legality, TMEM row (`< 128`) & column (`col + cols ≤ 512`) bounds, and `STTM` -> `UTC*MMA` fence hazards. -/
@@ -2668,10 +2690,12 @@ private def auditSassTmemSites (gpuArch? : Option GpuArch) (st : SassState) (ins
     else if isSttm then "sttm"
     else if isUtccp then "utccp"
     else "mma"
-  let cols : Nat :=
-    if isLdtm || isSttm then parseSassTmemCols ins.opcode
-    else if isUtccp then 4
-    else 1
+  let (shape?, mult, packing, cols) : Option TmemShape × Nat × TmemPacking × Nat :=
+    if isLdtm || isSttm then
+      let (sh, m, pk) := parseSassTmemSpec ins.opcode
+      (some sh, m, pk, tmemColsPerInstr sh m pk)
+    else if isUtccp then (none, 1, .packed, 4)
+    else (none, 1, .packed, 1)
   let tmemOps := ins.operands.filter (fun tok => fastHasSub tok "tmem[")
   let waitHaz := isUtcMma && st.sttmPending
   if tmemOps.isEmpty then
@@ -2696,6 +2720,7 @@ private def auditSassTmemSites (gpuArch? : Option GpuArch) (st : SassState) (ins
       errs := errs.push s!"{ins.opcode}: STTM followed by UTC*MMA without intervening FENCE.VIEW.ASYNC.T / sync"
     let mut row? : Option Nat := none
     let mut col? : Option Nat := none
+    let mut rawAddr? : Option UInt32 := none
     let mut inB? : Option Bool := none
     match evalMemAddr st tok with
     | .unif v false =>
@@ -2703,6 +2728,7 @@ private def auditSassTmemSites (gpuArch? : Option GpuArch) (st : SassState) (ins
         let c := v.toNat &&& 0xffff
         row? := some r
         col? := some c
+        rawAddr? := some v
         let okRow := r < SM100_MAX_TMEM_ROWS
         let okCol := c + cols ≤ SM100_MAX_TMEM_COLS
         inB? := some (okRow && okCol)
@@ -2714,6 +2740,7 @@ private def auditSassTmemSites (gpuArch? : Option GpuArch) (st : SassState) (ins
     out := out.push {
       pc := ins.pc, opcode := ins.opcode, kind,
       row := row?, col := col?, cols,
+      rawAddr := rawAddr?, shape := shape?, mult, packing,
       inBounds := inB?, waitHazard := hazHere,
       ok := errs.isEmpty, errors := errs,
       sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
@@ -2900,6 +2927,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
               sampleAddrs := ev.addrsNat, bankConflictFree := ev.bankConflictFree,
               maxWay := ev.maxWay, excessWavefronts := ev.excessWavefronts,
               misaligned := ev.misaligned, writeRace := ev.writeRace,
+              idempotentRedMask := ev.idempotentRedMask,
               hasParamBase := ev.hasParamBase, resolved := true,
               sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
             }
@@ -3150,13 +3178,38 @@ private def sassKindCtor : AccessKind → String
   | .store => ".store"
   | .atomic => ".atomic"
 
-/-- Emit a standalone kernel-checkable Lean 4 certificate for verified SASS SMEM sites. -/
+private def sassTmemShapeCtor : TmemShape → String
+  | .dp16x64b   => ".dp16x64b"
+  | .dp16x32bx2 => ".dp16x32bx2"
+  | .dp16x128b  => ".dp16x128b"
+  | .dp16x256b  => ".dp16x256b"
+  | .dp32x32b   => ".dp32x32b"
+
+private def sassTmemPackingCtor : TmemPacking → String
+  | .packed    => ".packed"
+  | .sparse16b => ".sparse16b"
+
+/-- Emit a standalone kernel-checkable Lean 4 certificate covering verified SASS SMEM
+    bank-conflict-freedom, byte-level write-race-freedom, post-`SHFL.BFLY` idempotent
+    broadcast stores, 64-bit WGMMA/UMMA descriptors (`certified` + `verified_hi32`),
+    TMA 16-byte SMEM alignment, and Blackwell SM100 TMEM bounds. -/
 def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : String := Id.run do
-  let hasCertifiedDesc := ks.any fun k => k.descSites.any fun d => d.status == "certified" && d.ok
+  let hasIdemSts := ks.any fun k => k.sites.any fun s =>
+    s.resolved && s.kind == .store && !s.writeRace && s.sampleAddrs.size == 32 && s.idempotentRedMask.isSome
+  let hasTmaCert := ks.any fun k => k.tmaSites.any fun t =>
+    t.ok && t.aligned16 == some true && (t.kbMask &&& 0xf) == 0xf && (t.kbVal &&& 0xf) == 0
+  let hasTmemCert := ks.any fun k => k.tmemSites.any fun tm =>
+    tm.ok && tm.inBounds == some true && tm.rawAddr.isSome && tm.shape.isSome
+  let hasDescCert := ks.any fun k => k.descSites.any fun d =>
+    (d.status == "certified" || d.status == "verified_hi32") && d.ok
+  let needsSoundness := hasIdemSts || hasTmaCert || hasTmemCert
+  let needsIsa := needsSoundness || hasDescCert
   let mut lines : Array String := #[
     "import TileCert.Hardware.BankModel"
   ]
-  if hasCertifiedDesc then
+  if needsSoundness then
+    lines := lines.push "import TileCert.Isa.Soundness"
+  else if hasDescCert then
     lines := lines.push "import TileCert.Isa.PtxIsa"
   lines := lines ++ #[
     "",
@@ -3166,59 +3219,148 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
     "  Zero `sorry`, zero `native_decide`.",
     "-/",
     "",
-    if hasCertifiedDesc then "open TileCert.Hardware TileCert.Isa" else "open TileCert.Hardware",
+    if needsIsa then "open TileCert.Hardware TileCert.Isa" else "open TileCert.Hardware",
     "set_option maxRecDepth 8192",
     "",
     "namespace TileCert.Cert.Sass",
     ""
   ]
-  let mut emitted := 0
   let mut kIdx := 0
   for k in ks do
     let kTag := sanitizeIdent k.name
+    let mut smemEmitted := 0
     for s in k.sites do
-      if emitted ≥ maxCertSites then break
-      if !s.resolved || !s.bankConflictFree || s.sampleAddrs.size != 32 then continue
-      -- Only emit kernel-checked certificates when the concrete masked bank predicate actually holds
-      -- (skips elected single-lane uniform `ATOMS` whose conflict was suppressed heuristically).
-      if !(fastMaskedBankStatsArr s.kind s.accessWidth s.activeMask s.sampleAddrs).1 then continue
+      if smemEmitted ≥ maxCertSites then break
+      if !s.resolved || s.sampleAddrs.size != 32 then continue
       let kC := sassKindCtor s.kind
       let wC := sassWidthCtor s.accessWidth
       let arrStr := String.intercalate ", " (s.sampleAddrs.toList.map toString)
-      let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_bcf"
       let opDoc := sanitizeCommentStr s.opcode
-      lines := lines.push s!"/-- Verified NVIDIA SASS `{opDoc}` at pc={s.pc} (arch={sanitizeCommentStr k.arch}, active_lanes={s.activeLanes}). -/"
-      lines := lines.push s!"theorem {thmName} :"
-      lines := lines.push s!"    MaskedBankConflictFree {kC} {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
-      lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kC} {wC} {s.activeMask} _).mp (by decide)"
-      lines := lines.push ""
-      emitted := emitted + 1
+      -- 1. Masked bank-conflict-freedom
+      if s.bankConflictFree && (fastMaskedBankStatsArr s.kind s.accessWidth s.activeMask s.sampleAddrs).1 then
+        let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_bcf"
+        lines := lines.push s!"/-- Verified NVIDIA SASS `{opDoc}` at pc={s.pc} (arch={sanitizeCommentStr k.arch}, active_lanes={s.activeLanes}). -/"
+        lines := lines.push s!"theorem {thmName} :"
+        lines := lines.push s!"    MaskedBankConflictFree {kC} {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+        lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kC} {wC} {s.activeMask} _).mp (by decide)"
+        lines := lines.push ""
+        smemEmitted := smemEmitted + 1
+      -- 2. Byte-level write-race-freedom (disjoint `STS`) or idempotent post-`SHFL.BFLY` broadcast safety
+      if s.kind == .store && !s.writeRace then
+        if fastCheckMaskedWarpByteWriteRaceFreeArr s.accessWidth s.activeMask s.sampleAddrs then
+          let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_wrf"
+          lines := lines.push s!"/-- Verified byte-level write-race-free NVIDIA SASS `{opDoc}` at pc={s.pc}. -/"
+          lines := lines.push s!"theorem {thmName} :"
+          lines := lines.push s!"    MaskedWarpByteWriteRaceFree {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+          lines := lines.push s!"  (checkMaskedWarpByteWriteRaceFree_eq_true_iff {wC} {s.activeMask} _).mp (by decide)"
+          lines := lines.push ""
+        else if let some rm := s.idempotentRedMask then
+          let rmHex := String.ofList (Nat.toDigits 16 rm)
+          let thmName := s!"k{kIdx}_{kTag}_pc{s.pc}_idem_sts"
+          lines := lines.push s!"/-- Verified idempotent post-`SHFL.BFLY` broadcast SASS `{opDoc}` (XOR symmetry mask 0x{rmHex}) at pc={s.pc}. -/"
+          lines := lines.push s!"theorem {thmName} \{α : Type} (val : Fin 32 → α)"
+          lines := lines.push s!"    (hsym : LaneXorSymmetric 0x{rmHex} val) :"
+          lines := lines.push s!"    IdempotentWarpByteStoreSafe {wC} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) val :="
+          lines := lines.push s!"  checkIdempotentBroadcastStore_sound {wC} {s.activeMask} 0x{rmHex} _ val hsym (by decide)"
+          lines := lines.push ""
+    -- 3. Universal 64-bit Hopper WGMMA & Blackwell UMMA descriptor certificates (`certified` & `verified_hi32`)
+    let mut descEmitted := 0
     let mut dIdx := 0
     for d in k.descSites do
-      if emitted ≥ maxCertSites then break
-      if d.status != "certified" || !d.ok then continue
-      let archCtor :=
+      if descEmitted ≥ maxCertSites then break
+      if !d.ok || (d.status != "certified" && d.status != "verified_hi32") then continue
+      let effArch : GpuArch :=
         match parseSassGpuArch k.arch with
-        | some .sm90 => ".sm90"
-        | some .sm103 => ".sm103"
-        | some .sm100 => ".sm100"
+        | some g => g
+        | none => if d.kind == "wgmma" then .sm90 else .sm100
+      let archCtor :=
+        match effArch with
+        | .sm90 => ".sm90"
+        | .sm103 => ".sm103"
+        | .sm100 => ".sm100"
         | _ => if d.kind == "wgmma" then ".sm90" else ".sm100"
+      let kb : KnownBits64 := ⟨d.kbMask, d.kbVal⟩
       let thmName := s!"k{kIdx}_{kTag}_pc{d.pc}_desc{dIdx}"
       let opDoc := sanitizeCommentStr d.opcode
       let mHex := String.ofList (Nat.toDigits 16 d.kbMask.toNat)
       let vHex := String.ofList (Nat.toDigits 16 d.kbVal.toNat)
-      lines := lines.push s!"/-- Universally certified 64-bit SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}) at pc={d.pc}. -/"
-      if d.kind == "wgmma" then
-        lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw) :"
-        lines := lines.push s!"    ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw) :="
-        lines := lines.push s!"  checkWgmmaDescKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h"
-      else
-        lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw) :"
-        lines := lines.push s!"    ∃ mode, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) mode :="
-        lines := lines.push s!"  checkUmmaDescKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h"
+      if d.status == "certified" then
+        if d.kind == "wgmma" && checkWgmmaDescKbBool effArch kb then
+          lines := lines.push s!"/-- Universally certified 64-bit SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}) at pc={d.pc}. -/"
+          lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw) :"
+          lines := lines.push s!"    ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw) :="
+          lines := lines.push s!"  checkWgmmaDescKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h"
+          lines := lines.push ""
+          descEmitted := descEmitted + 1
+          dIdx := dIdx + 1
+        else if d.kind != "wgmma" && checkUmmaDescKbBool effArch kb then
+          lines := lines.push s!"/-- Universally certified 64-bit SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}) at pc={d.pc}. -/"
+          lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw) :"
+          lines := lines.push s!"    ∃ mode, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) mode :="
+          lines := lines.push s!"  checkUmmaDescKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h"
+          lines := lines.push ""
+          descEmitted := descEmitted + 1
+          dIdx := dIdx + 1
+      else if d.status == "verified_hi32" then
+        if d.kind == "wgmma" && checkWgmmaDescHiKbBool effArch kb then
+          lines := lines.push s!"/-- Universally certified high-word SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}, explicit low-word reserved-bit hypothesis) at pc={d.pc}. -/"
+          lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw)"
+          lines := lines.push s!"    (hres : (raw &&& descLowResMask64) = 0) :"
+          lines := lines.push s!"    ValidWgmmaDesc {archCtor} (decodeWgmmaDesc64 raw) :="
+          lines := lines.push s!"  checkWgmmaDescHiKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h hres"
+          lines := lines.push ""
+          descEmitted := descEmitted + 1
+          dIdx := dIdx + 1
+        else if d.kind != "wgmma" && checkUmmaDescHiKbBool effArch kb then
+          lines := lines.push s!"/-- Universally certified high-word SASS `{opDoc}` {d.kind} descriptor `{d.regName}` ({d.swizzleMode}, explicit low-word reserved-bit hypothesis) at pc={d.pc}. -/"
+          lines := lines.push s!"theorem {thmName} (raw : UInt64) (h : KnownBits64.Matches ⟨0x{mHex}, 0x{vHex}⟩ raw)"
+          lines := lines.push s!"    (hres : (raw &&& descLowResMask64) = 0) :"
+          lines := lines.push s!"    ∃ mode, ValidUmmaDesc {archCtor} (decodeUmmaDesc64 raw) mode :="
+          lines := lines.push s!"  checkUmmaDescHiKbBool_sound {archCtor} ⟨0x{mHex}, 0x{vHex}⟩ (by decide) raw h hres"
+          lines := lines.push ""
+          descEmitted := descEmitted + 1
+          dIdx := dIdx + 1
+    -- 4. Universal TMA / bulk-copy 16-byte SMEM alignment certificates
+    let mut tmaEmitted := 0
+    let mut tIdx := 0
+    for t in k.tmaSites do
+      if tmaEmitted ≥ maxCertSites then break
+      if !t.ok || t.aligned16 != some true then continue
+      if (t.kbMask &&& 0xf) != 0xf || (t.kbVal &&& 0xf) != 0 then continue
+      let mHex := String.ofList (Nat.toDigits 16 t.kbMask.toNat)
+      let vHex := String.ofList (Nat.toDigits 16 t.kbVal.toNat)
+      let thmName := s!"k{kIdx}_{kTag}_pc{t.pc}_tma{tIdx}_align16"
+      let opDoc := sanitizeCommentStr t.opcode
+      lines := lines.push s!"/-- Universally certified 16B-aligned SASS TMA `{opDoc}` ({t.direction}) at pc={t.pc}. -/"
+      lines := lines.push s!"theorem {thmName} (addr : UInt32) (h : KnownBits32.Matches ⟨0x{mHex}, 0x{vHex}⟩ addr) :"
+      lines := lines.push s!"    addr.toNat % 16 = 0 :="
+      lines := lines.push s!"  sass_tma_align16_sound ⟨0x{mHex}, 0x{vHex}⟩ addr h (by decide) (by decide)"
       lines := lines.push ""
-      emitted := emitted + 1
-      dIdx := dIdx + 1
+      tmaEmitted := tmaEmitted + 1
+      tIdx := tIdx + 1
+    -- 5. Blackwell SM100 TMEM row & column bounds certificates (`LDTM` / `STTM`)
+    let mut tmemEmitted := 0
+    let mut tmIdx := 0
+    for tm in k.tmemSites do
+      if tmemEmitted ≥ maxCertSites then break
+      if !tm.ok || tm.inBounds != some true then continue
+      let (some v, some sh) := (tm.rawAddr, tm.shape) | continue
+      let vHex := String.ofList (Nat.toDigits 16 v.toNat)
+      let shC := sassTmemShapeCtor sh
+      let pkC := sassTmemPackingCtor tm.packing
+      let thmName := s!"k{kIdx}_{kTag}_pc{tm.pc}_tmem{tmIdx}_bounds"
+      let opDoc := sanitizeCommentStr tm.opcode
+      lines := lines.push s!"/-- Verified Blackwell SM100 TMEM bounds for SASS `{opDoc}` (row={tm.row.getD 0}, col={tm.col.getD 0}, cols={tm.cols}) at pc={tm.pc}. -/"
+      lines := lines.push s!"theorem {thmName} :"
+      lines := lines.push s!"    tmemAddrRow (0x{vHex} : UInt32).toNat < SM100_MAX_TMEM_ROWS ∧"
+      lines := lines.push s!"    tmemOpInBounds SM100_MAX_TMEM_COLS \{"
+      lines := lines.push s!"      shape := {shC}, instrMult := {tm.mult}, packing := {pkC},"
+      lines := lines.push s!"      baseCol := tmemAddrCol (0x{vHex} : UInt32).toNat, colStride := 0, numIters := 1"
+      lines := lines.push s!"    } :="
+      lines := lines.push s!"  sass_tmem_bounds_sound (0x{vHex} : UInt32) {shC} {tm.mult} {pkC} (by decide) (by decide)"
+      lines := lines.push ""
+      tmemEmitted := tmemEmitted + 1
+      tmIdx := tmIdx + 1
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.Sass"
   return String.intercalate "\n" lines.toList ++ "\n"
