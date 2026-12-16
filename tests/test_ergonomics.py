@@ -540,3 +540,56 @@ def test_minimal_cuda_shim_covers_standalone_runtime_types(tmp_path: Path) -> No
         pytest.skip(f"clang++ without NVPTX backend: {err}")
     assert ok, err
     assert ".entry" in out_ptx.read_text()
+
+
+def test_compiler_lowered_ownership_tagging_and_user_only_filter(tmp_path: Path) -> None:
+    # 1. Create a fake autotuned Triton Python kernel with tl.sum() on line 5
+    py_src = tmp_path / "triton_reduce.py"
+    py_src.write_text(
+        "@triton.autotune(configs=[], key=['N'])\n"
+        "@triton.jit\n"
+        "def reduce_k(x_ptr):\n"
+        "    x = tl.load(x_ptr)\n"
+        "    y = tl.sum(x, axis=0)\n"
+    )
+    triton_ptx = tmp_path / "triton_lowered.ptx"
+    triton_ptx.write_text(
+        CONFLICT_PTX.replace('demo_kernel.cu', str(py_src)).replace('.loc 1 42 5', '.loc 1 5 5')
+    )
+    user_ptx = tmp_path / "user_cuda.ptx"
+    user_ptx.write_text(CONFLICT_PTX)
+
+    # Default audit tags Triton .py site as compiler-lowered and .cu site as user-layout
+    j_triton = tmp_path / "triton.json"
+    r1 = subprocess.run(
+        [PY, "-m", "tilecert", "audit", str(triton_ptx), "--arch", "sm_90a", "--json", str(j_triton)],
+        text=True, capture_output=True, check=True,
+    )
+    assert "[compiler-lowered: triton-reduce-lowering+autotuned]" in r1.stdout
+    assert "compiler_lowered=2" in r1.stdout
+    doc = json.loads(j_triton.read_text())
+    k0 = doc["files"][0]["kernels"][0]
+    assert k0["compiler_lowered_conflicts"] == 2
+    assert k0["user_layout_conflicts"] == 0
+    bad_sites = [s for s in k0["smem_site_reports"] if not s.get("bank_conflict_free", True)]
+    assert all(s["ownership"] == "compiler-lowered" for s in bad_sites)
+    assert all(s["ownership_reason"] == "triton-reduce-lowering+autotuned" for s in bad_sites)
+
+    # --user-only omits compiler-lowered conflicts so --fail-on-conflict passes on Triton lowering
+    r2 = subprocess.run(
+        [PY, "-m", "tilecert", "audit", str(triton_ptx), "--arch", "sm_90a", "--user-only", "--fail-on-conflict"],
+        text=True, capture_output=True,
+    )
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert "conflicts=0" in r2.stdout
+
+    # --user-only still catches and fails on explicit user CUDA (.cu) conflicts
+    j_user = tmp_path / "user.json"
+    r3 = subprocess.run(
+        [PY, "-m", "tilecert", "audit", str(user_ptx), "--arch", "sm_90a", "--user-only", "--fail-on-conflict", "--json", str(j_user)],
+        text=True, capture_output=True,
+    )
+    assert r3.returncode == 1, r3.stdout + r3.stderr
+    uk0 = json.loads(j_user.read_text())["files"][0]["kernels"][0]
+    assert uk0["user_layout_conflicts"] == 2
+    assert uk0["compiler_lowered_conflicts"] == 0
