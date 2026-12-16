@@ -2196,9 +2196,6 @@ private def paramFailReasonName : ParamFailureKind → String
   | .loadBankConflict w => s!"load_bank_conflict_{w}_way"
   | .storeBankConflict w => s!"store_bank_conflict_{w}_way"
 
-private def jsonNatListBasic (xs : List Nat) : String :=
-  "[" ++ String.intercalate "," (xs.map toString) ++ "]"
-
 private def parseJsonIntAfter (chunk key : String) : Option Int :=
   match chunk.splitOn ("\"" ++ key ++ "\":") with
   | _ :: rest :: _ =>
@@ -2365,8 +2362,8 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
         s!"\"align_step\":{analysis.alignStep}",
         s!"\"verdict\":{jsonStr analysis.verdict.toStr}",
         s!"\"precondition\":{jsonStr analysis.precondition}",
-        s!"\"good_residues\":{jsonNatListBasic analysis.goodResidues}",
-        s!"\"bad_residues\":{jsonNatListBasic analysis.badResidues}",
+        s!"\"good_residues\":{jsonNatList analysis.goodResidues}",
+        s!"\"bad_residues\":{jsonNatList analysis.badResidues}",
         s!"\"worst_way\":{analysis.worstWay}",
         s!"\"worst_witness\":{witJson}"
       ] ++ "}")
@@ -2593,7 +2590,7 @@ private def cmdOptimizeParametric (args : List String) : IO UInt32 := do
               s!"\"period_bytes\":{rule.periodBytes}",
               s!"\"pad_elems\":{rule.padElems}",
               s!"\"pad_bytes\":{rule.padBytes}",
-              s!"\"bad_residues\":{jsonNatListBasic rule.badResidues}",
+              s!"\"bad_residues\":{jsonNatList rule.badResidues}",
               s!"\"all_clean\":{rule.allClean}"
             ] ++ "}")
           else

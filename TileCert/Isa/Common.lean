@@ -126,6 +126,30 @@ def jsonEscape (s : String) : String :=
 
 @[inline] def jsonStr (s : String) : String := "\"" ++ jsonEscape s ++ "\""
 
+@[inline] def jsonOptStr : Option String → String
+  | some s => jsonStr s
+  | none   => "null"
+
+@[inline] def jsonOptNat : Option Nat → String
+  | some n => toString n
+  | none   => "null"
+
+@[inline] def jsonOptBool : Option Bool → String
+  | some true  => "true"
+  | some false => "false"
+  | none       => "null"
+
+def jsonNatList (xs : List Nat) : String :=
+  "[" ++ String.intercalate "," (xs.map toString) ++ "]"
+
+def jsonStrList (xs : List String) : String :=
+  "[" ++ String.intercalate "," (xs.map jsonStr) ++ "]"
+
+/-- Explicit proved-vs-static verification boundary emitted in all 4 ISA JSON frontends. -/
+def jsonVerificationBoundary (proved staticGuardrails : List String) : String :=
+  "{\"proved\":" ++ jsonStrList proved ++
+  ",\"static_guardrails\":" ++ jsonStrList staticGuardrails ++ "}"
+
 /-- Neutralize Lean block-comment delimiters (`/-`, `-/`) inside generated doc comments. -/
 def sanitizeCommentStr (s : String) : String :=
   ((s.replace "-/" "- /").replace "/-" "/ -").replace "\r" " " |>.replace "\n" " "

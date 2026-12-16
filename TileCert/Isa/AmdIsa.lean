@@ -4481,17 +4481,6 @@ def auditAmdAsmText (text : String) (archOpt : Option AmdGpuArch := none)
 
 /-! ### 6. JSON Serializer for Native CLI Output -/
 
-private def jsonOptStr : Option String → String
-  | some s => jsonStr s
-  | none   => "null"
-
-private def jsonOptNat : Option Nat → String
-  | some n => toString n
-  | none   => "null"
-
-private def jsonNatList (xs : List Nat) : String :=
-  "[" ++ String.intercalate "," (xs.map toString) ++ "]"
-
 private def amdSiteKindStr (s : AmdSiteResult) : String :=
   match s.kind with
   | .atomic => "atomic"
@@ -4572,13 +4561,23 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
   let sitesJson := "[" ++ String.intercalate "," (k.sites.toList.map amdSiteToJson) ++ "]"
   let gsitesJson := "[" ++ String.intercalate "," (k.globalSites.toList.map amdGlobalSiteToJson) ++ "]"
   let psitesJson := "[" ++ String.intercalate "," (k.parametricSites.toList.map amdParamSiteToJson) ++ "]"
-  let errsJson := "[" ++ String.intercalate "," (k.errors.toList.map jsonStr) ++ "]"
-  let warnsJson := "[" ++ String.intercalate "," (k.warnings.toList.map jsonStr) ++ "]"
-  let assumesJson := "[" ++ String.intercalate "," (k.assumptions.toList.map jsonStr) ++ "]"
+  let errsJson := jsonStrList k.errors.toList
+  let warnsJson := jsonStrList k.warnings.toList
+  let assumesJson := jsonStrList k.assumptions.toList
+  let resolvedTotal := k.ldsSitesSliced + k.parametricSites.size
+  let boundaryJson := jsonVerificationBoundary
+    ["cdna3_cdna4_lds_bank_conflicts", "alignment", "bounds", "exec_mask_pruning", "parametric_periodicity"]
+    ["hot_loop_scratch_spills"]
   "{" ++ String.intercalate "," [
     s!"\"name\":{jsonStr k.name}",
     s!"\"arch\":{jsonStr (amdArchStr k.arch)}",
     s!"\"ok\":{k.errors.isEmpty}",
+    s!"\"smem_sites_total\":{k.ldsSitesTotal}",
+    s!"\"resolved_sites\":{resolvedTotal}",
+    s!"\"conflicts\":{k.ldsSitesConf}",
+    s!"\"hot_conflicts\":{k.ldsSitesHotConf}",
+    s!"\"hot_spills\":{k.scratchHotOps}",
+    s!"\"verification_boundary\":{boundaryJson}",
     s!"\"isa_lines\":{k.isaLines}",
     s!"\"static_lds_bytes\":{k.staticLdsBytes}",
     s!"\"private_scratch_bytes\":{k.scratchBytes}",

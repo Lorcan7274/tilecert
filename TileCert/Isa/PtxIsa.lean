@@ -6369,12 +6369,7 @@ private def ptxWidthStr : AccessWidth → String
   | .ldmatrix_x1 => "ldmatrix_x1" | .ldmatrix_x2 => "ldmatrix_x2" | .ldmatrix_x4 => "ldmatrix_x4"
 
 private def ptxSiteToJson (s : PtxSiteResult) : String :=
-  let srcFileJson := match s.sourceFile with | some f => ptxJsonStr f | none => "null"
-  let srcLineJson := match s.sourceLine with | some ln => toString ln | none => "null"
-  let stageModJson := match s.stageMod with | some m => toString m | none => "null"
-  let ivStridesJson := "[" ++ String.intercalate "," (s.ivStrides.map toString) ++ "]"
-  let fusedWJson := match s.ptxasFusedWidth? with | some w => ptxJsonStr (ptxWidthStr w) | none => "null"
-  let fusedMwJson := match s.ptxasFusedMaxWay? with | some m => toString m | none => "null"
+  let fusedWJson := jsonOptStr (s.ptxasFusedWidth?.map ptxWidthStr)
   "{" ++ String.intercalate "," [
     s!"\"pc\":{s.pc}",
     s!"\"opcode\":{ptxJsonStr s.opcode}",
@@ -6386,13 +6381,13 @@ private def ptxSiteToJson (s : PtxSiteResult) : String :=
     s!"\"total_wavefronts\":{s.totalWavefronts}",
     s!"\"bank_conflict_free\":{s.bankConflictFree}",
     s!"\"ptxas_fused_width\":{fusedWJson}",
-    s!"\"ptxas_fused_max_way\":{fusedMwJson}",
+    s!"\"ptxas_fused_max_way\":{jsonOptNat s.ptxasFusedMaxWay?}",
     s!"\"active_mask\":{s.activeMask}",
     s!"\"active_lanes\":{s.activeLanes}",
     s!"\"in_loop\":{s.inLoop}",
     s!"\"has_loop_iv\":{s.hasLoopIv}",
-    s!"\"source_file\":{srcFileJson}",
-    s!"\"source_line\":{srcLineJson}",
+    s!"\"source_file\":{jsonOptStr s.sourceFile}",
+    s!"\"source_line\":{jsonOptNat s.sourceLine}",
     s!"\"loop_depth\":{s.loopDepth}",
     s!"\"impact_tier\":{ptxJsonStr s.impactTier}",
     s!"\"priority_score\":{s.priorityScore}",
@@ -6400,14 +6395,12 @@ private def ptxSiteToJson (s : PtxSiteResult) : String :=
     s!"\"uninit_read\":{s.uninitRead}",
     s!"\"misaligned\":{s.misaligned}",
     s!"\"write_race\":{s.writeRace}",
-    s!"\"iv_strides\":{ivStridesJson}",
-    s!"\"stage_mod\":{stageModJson}",
+    s!"\"iv_strides\":{jsonNatList s.ivStrides}",
+    s!"\"stage_mod\":{jsonOptNat s.stageMod}",
     "\"lean_verified\":true"
   ] ++ "}"
 
 private def ptxGlobalSiteToJson (g : PtxGlobalSiteResult) : String :=
-  let srcFileJson := match g.sourceFile with | some f => ptxJsonStr f | none => "null"
-  let srcLineJson := match g.sourceLine with | some ln => toString ln | none => "null"
   "{" ++ String.intercalate "," [
     s!"\"pc\":{g.pc}",
     s!"\"opcode\":{ptxJsonStr g.opcode}",
@@ -6417,60 +6410,45 @@ private def ptxGlobalSiteToJson (g : PtxGlobalSiteResult) : String :=
     s!"\"ideal_sectors_32b\":{g.idealSectors32}",
     s!"\"coalesced\":{g.coalesced}",
     s!"\"in_loop\":{g.inLoop}",
-    s!"\"source_file\":{srcFileJson}",
-    s!"\"source_line\":{srcLineJson}"
+    s!"\"source_file\":{jsonOptStr g.sourceFile}",
+    s!"\"source_line\":{jsonOptNat g.sourceLine}"
   ] ++ "}"
 
-private def optNatJson : Option Nat → String
-  | some n => toString n
-  | none => "null"
-
 private def ptxWgmmaDescToJson (w : PtxWgmmaDescResult) : String :=
-  let srcFileJson := match w.sourceFile with | some sf => ptxJsonStr sf | none => "null"
-  let srcLineJson := match w.sourceLine with | some sl => toString sl | none => "null"
-  let errsJson := "[" ++ String.intercalate "," (w.errors.toList.map ptxJsonStr) ++ "]"
   "{" ++ String.intercalate "," [
     s!"\"pc\":{w.pc}",
     s!"\"opcode\":{ptxJsonStr w.opcode}",
     s!"\"operand\":{ptxJsonStr w.operand}",
     s!"\"swizzle_mode\":{ptxJsonStr w.swizzleMode}",
-    s!"\"lbo_bytes\":{optNatJson w.lboBytes}",
-    s!"\"sbo_bytes\":{optNatJson w.sboBytes}",
-    s!"\"base_offset\":{optNatJson w.baseOffset}",
-    s!"\"start_addr_bytes\":{optNatJson w.startAddrBytes}",
+    s!"\"lbo_bytes\":{jsonOptNat w.lboBytes}",
+    s!"\"sbo_bytes\":{jsonOptNat w.sboBytes}",
+    s!"\"base_offset\":{jsonOptNat w.baseOffset}",
+    s!"\"start_addr_bytes\":{jsonOptNat w.startAddrBytes}",
     s!"\"ok\":{w.ok}",
-    s!"\"errors\":{errsJson}",
-    s!"\"source_file\":{srcFileJson}",
-    s!"\"source_line\":{srcLineJson}"
+    s!"\"errors\":{jsonStrList w.errors.toList}",
+    s!"\"source_file\":{jsonOptStr w.sourceFile}",
+    s!"\"source_line\":{jsonOptNat w.sourceLine}"
   ] ++ "}"
 
 private def ptxUmmaDescToJson (u : PtxUmmaDescResult) : String :=
-  let srcFileJson := match u.sourceFile with | some sf => ptxJsonStr sf | none => "null"
-  let srcLineJson := match u.sourceLine with | some sl => toString sl | none => "null"
-  let errsJson := "[" ++ String.intercalate "," (u.errors.toList.map ptxJsonStr) ++ "]"
   "{" ++ String.intercalate "," [
     s!"\"pc\":{u.pc}",
     s!"\"opcode\":{ptxJsonStr u.opcode}",
     s!"\"operand\":{ptxJsonStr u.operand}",
     s!"\"swizzle_mode\":{ptxJsonStr u.swizzleMode}",
-    s!"\"version\":{optNatJson u.version}",
-    s!"\"lbo_bytes\":{optNatJson u.lboBytes}",
-    s!"\"sbo_bytes\":{optNatJson u.sboBytes}",
-    s!"\"base_offset\":{optNatJson u.baseOffset}",
-    s!"\"start_addr_bytes\":{optNatJson u.startAddrBytes}",
+    s!"\"version\":{jsonOptNat u.version}",
+    s!"\"lbo_bytes\":{jsonOptNat u.lboBytes}",
+    s!"\"sbo_bytes\":{jsonOptNat u.sboBytes}",
+    s!"\"base_offset\":{jsonOptNat u.baseOffset}",
+    s!"\"start_addr_bytes\":{jsonOptNat u.startAddrBytes}",
     s!"\"ok\":{u.ok}",
-    s!"\"errors\":{errsJson}",
-    s!"\"source_file\":{srcFileJson}",
-    s!"\"source_line\":{srcLineJson}"
+    s!"\"errors\":{jsonStrList u.errors.toList}",
+    s!"\"source_file\":{jsonOptStr u.sourceFile}",
+    s!"\"source_line\":{jsonOptNat u.sourceLine}"
   ] ++ "}"
 
 private def ptxParamSiteToJson (p : PtxParamSiteResult) : String :=
-  let srcFileJson := match p.sourceFile with | some sf => ptxJsonStr sf | none => "null"
-  let srcLineJson := match p.sourceLine with | some sl => toString sl | none => "null"
-  let p2Json := match p.param2Name with | some s => ptxJsonStr s | none => "null"
   let kindStr := match p.kind with | .load => "load" | .store => "store" | .atomic => "atomic"
-  let goodJson := "[" ++ String.intercalate "," (p.goodResidues.map toString) ++ "]"
-  let badJson := "[" ++ String.intercalate "," (p.badResidues.map toString) ++ "]"
   "{" ++ String.intercalate "," [
     s!"\"pc\":{p.pc}",
     s!"\"opcode\":{ptxJsonStr p.opcode}",
@@ -6481,19 +6459,19 @@ private def ptxParamSiteToJson (p : PtxParamSiteResult) : String :=
     s!"\"active_lanes\":{p.activeLanes}",
     s!"\"in_loop\":{p.inLoop}",
     s!"\"param_name\":{ptxJsonStr p.paramName}",
-    s!"\"param2_name\":{p2Json}",
+    s!"\"param2_name\":{jsonOptStr p.param2Name}",
     s!"\"modulus\":{p.modulus}",
     s!"\"align_step\":{p.alignStep}",
     s!"\"periodicity_proved\":{p.periodicityProved}",
     s!"\"proof_method\":{ptxJsonStr p.proofMethod}",
     s!"\"verdict\":{ptxJsonStr p.verdict.toStr}",
     s!"\"precondition\":{ptxJsonStr p.precondition}",
-    s!"\"good_residues\":{goodJson}",
-    s!"\"bad_residues\":{badJson}",
+    s!"\"good_residues\":{jsonNatList p.goodResidues}",
+    s!"\"bad_residues\":{jsonNatList p.badResidues}",
     s!"\"worst_way\":{p.worstWay}",
-    s!"\"worst_witness\":{optNatJson p.worstWitness}",
-    s!"\"source_file\":{srcFileJson}",
-    s!"\"source_line\":{srcLineJson}"
+    s!"\"worst_witness\":{jsonOptNat p.worstWitness}",
+    s!"\"source_file\":{jsonOptStr p.sourceFile}",
+    s!"\"source_line\":{jsonOptNat p.sourceLine}"
   ] ++ "}"
 
 def ptxKernelResultToJson (k : PtxKernelResult) : String :=
@@ -6502,15 +6480,19 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
   let globalSitesJson := "[" ++ String.intercalate "," (k.globalSites.toList.map ptxGlobalSiteToJson) ++ "]"
   let wgmmaDescsJson := "[" ++ String.intercalate "," (k.wgmmaDescReports.toList.map ptxWgmmaDescToJson) ++ "]"
   let ummaDescsJson := "[" ++ String.intercalate "," (k.ummaDescReports.toList.map ptxUmmaDescToJson) ++ "]"
-  let errsJson := "[" ++ String.intercalate "," (k.errors.toList.map ptxJsonStr) ++ "]"
-  let warnsJson := "[" ++ String.intercalate "," (k.warnings.toList.map ptxJsonStr) ++ "]"
-  let assumesJson := "[" ++ String.intercalate "," (k.assumptions.toList.map ptxJsonStr) ++ "]"
-  let tmemStr := match k.tmemAllocCols with | some n => toString n | none => "null"
-  let ctaGrpsJson := "[" ++ String.intercalate "," (k.tmemCtaGroups.toList.map ptxJsonStr) ++ "]"
+  let resolvedTotal := k.smemSitesSliced + k.parametricSites.size
+  let boundaryJson := jsonVerificationBoundary
+    ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity"]
+    ["generic_mem_warnings", "ptxas_fusion_heuristics"]
   "{" ++ String.intercalate "," [
     s!"\"name\":{ptxJsonStr k.name}",
     s!"\"arch\":{ptxJsonStr k.arch}",
     s!"\"ok\":{k.errors.isEmpty}",
+    s!"\"resolved_sites\":{resolvedTotal}",
+    s!"\"conflicts\":{k.smemSitesConf}",
+    s!"\"hot_conflicts\":{k.smemSitesHotConf}",
+    s!"\"hot_spills\":0",
+    s!"\"verification_boundary\":{boundaryJson}",
     s!"\"ptx_lines\":{k.ptxLines}",
     s!"\"static_smem_bytes\":{k.staticSmemBytes}",
     s!"\"local_spill_ops\":{k.localSpillOps}",
@@ -6525,8 +6507,8 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     s!"\"umma_descs_invalid\":{k.ummaDescsInvalid}",
     s!"\"umma_desc_reports\":{ummaDescsJson}",
     s!"\"tma_ops\":{k.tmaOps}",
-    s!"\"tmem_alloc_cols\":{tmemStr}",
-    s!"\"tmem_cta_groups\":{ctaGrpsJson}",
+    s!"\"tmem_alloc_cols\":{jsonOptNat k.tmemAllocCols}",
+    s!"\"tmem_cta_groups\":{jsonStrList k.tmemCtaGroups.toList}",
     s!"\"tmem_max_row_end\":{k.tmemMaxRowEnd}",
     s!"\"tmem_max_col_end\":{k.tmemMaxColEnd}",
     s!"\"smem_sites_total\":{k.smemSitesTotal}",
@@ -6552,11 +6534,11 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     s!"\"global_sites_sliced\":{k.globalSitesSliced}",
     s!"\"global_sites_uncoalesced\":{k.globalSitesUncoalesced}",
     s!"\"global_site_reports\":{globalSitesJson}",
-    s!"\"assumptions\":{assumesJson}",
+    s!"\"assumptions\":{jsonStrList k.assumptions.toList}",
     s!"\"smem_site_reports\":{sitesJson}",
     s!"\"parametric_sites\":{paramSitesJson}",
-    s!"\"errors\":{errsJson}",
-    s!"\"warnings\":{warnsJson}"
+    s!"\"errors\":{jsonStrList k.errors.toList}",
+    s!"\"warnings\":{jsonStrList k.warnings.toList}"
   ] ++ "}"
 
 def auditPtxResultsToJson (ks : Array PtxKernelResult) : String :=

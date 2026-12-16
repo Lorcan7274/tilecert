@@ -3513,41 +3513,31 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
 
 /-! ### 8. JSON Serialization -/
 
-private def optJsonStr : Option String → String
-  | some s => s!"\"{jsonEscape s}\""
-  | none   => "null"
-
-private def optJsonNat : Option Nat → String
-  | some n => toString n
-  | none   => "null"
-
 private def sassParamSiteToJson (p : SassParamSiteResult) : String :=
   let kindStr := match p.kind with | .load => "load" | .store => "store" | .atomic => "atomic"
-  let goodJson := "[" ++ String.intercalate "," (p.goodResidues.map toString) ++ "]"
-  let badJson := "[" ++ String.intercalate "," (p.badResidues.map toString) ++ "]"
   "{" ++
   s!"\"pc\":{p.pc}," ++
-  s!"\"opcode\":\"{jsonEscape p.opcode}\"," ++
+  s!"\"opcode\":{jsonStr p.opcode}," ++
   s!"\"kind\":\"{kindStr}\"," ++
   s!"\"access_bytes\":{p.accessBytes}," ++
   s!"\"is_store\":{p.isStore}," ++
   s!"\"active_mask\":{p.activeMask}," ++
   s!"\"active_lanes\":{p.activeLanes}," ++
   s!"\"in_loop\":{p.inLoop}," ++
-  s!"\"param_name\":\"{jsonEscape p.paramName}\"," ++
+  s!"\"param_name\":{jsonStr p.paramName}," ++
   s!"\"param2_name\":null," ++
   s!"\"modulus\":{p.modulus}," ++
   s!"\"align_step\":{p.alignStep}," ++
   s!"\"periodicity_proved\":true," ++
   s!"\"proof_method\":\"periodic_exact\"," ++
   s!"\"verdict\":\"{p.verdict.toStr}\"," ++
-  s!"\"precondition\":\"{jsonEscape p.precondition}\"," ++
-  s!"\"good_residues\":{goodJson}," ++
-  s!"\"bad_residues\":{badJson}," ++
+  s!"\"precondition\":{jsonStr p.precondition}," ++
+  s!"\"good_residues\":{jsonNatList p.goodResidues}," ++
+  s!"\"bad_residues\":{jsonNatList p.badResidues}," ++
   s!"\"worst_way\":{p.worstWay}," ++
-  s!"\"worst_witness\":{optJsonNat p.worstWitness}," ++
-  s!"\"source_file\":{optJsonStr p.sourceFile}," ++
-  s!"\"source_line\":{optJsonNat p.sourceLine}" ++
+  s!"\"worst_witness\":{jsonOptNat p.worstWitness}," ++
+  s!"\"source_file\":{jsonOptStr p.sourceFile}," ++
+  s!"\"source_line\":{jsonOptNat p.sourceLine}" ++
   "}"
 
 def sassKernelToJson (k : SassKernelResult) : String := Id.run do
@@ -3555,7 +3545,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     let isSt := s.kind == .store
     "{" ++
     s!"\"pc\":{s.pc}," ++
-    s!"\"opcode\":\"{jsonEscape s.opcode}\"," ++
+    s!"\"opcode\":{jsonStr s.opcode}," ++
     s!"\"kind\":\"{reprStr s.kind}\"," ++
     s!"\"is_store\":{isSt}," ++
     s!"\"width\":\"{reprStr s.accessWidth}\"," ++
@@ -3567,13 +3557,16 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"excess_wavefronts\":{s.excessWavefronts}," ++
     s!"\"misaligned\":{s.misaligned}," ++
     s!"\"write_race\":{s.writeRace}," ++
-    s!"\"source_file\":{optJsonStr s.sourceFile}," ++
-    s!"\"source_line\":{optJsonNat s.sourceLine}" ++
+    s!"\"source_file\":{jsonOptStr s.sourceFile}," ++
+    s!"\"source_line\":{jsonOptNat s.sourceLine}" ++
     "}"
   let paramJsons := k.parametricSites.toList.map sassParamSiteToJson
   let mut errList : List String := []
+  let mut hotConflicts : Nat := 0
   for s in k.sites do
     let pcHex := String.ofList (Nat.toDigits 16 s.pc)
+    if !s.bankConflictFree && s.inLoop then
+      hotConflicts := hotConflicts + 1
     if s.misaligned then
       errList := errList ++ [s!"pc=0x{pcHex} {s.opcode}: misaligned shared-memory access"]
     if s.writeRace then
@@ -3590,62 +3583,54 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     let pcHex := String.ofList (Nat.toDigits 16 tm.pc)
     for e in tm.errors do
       errList := errList ++ [s!"pc=0x{pcHex} {e}"]
-  let errJsons := errList.map (fun e => s!"\"{jsonEscape e}\"")
-  let optJsonBool : Option Bool → String
-    | some true  => "true"
-    | some false => "false"
-    | none       => "null"
   let tmaJsons := k.tmaSites.toList.map fun t =>
-    let eArr := "[" ++ String.intercalate "," (t.errors.toList.map fun e => s!"\"{jsonEscape e}\"") ++ "]"
     "{" ++
     s!"\"pc\":{t.pc}," ++
-    s!"\"opcode\":\"{jsonEscape t.opcode}\"," ++
-    s!"\"direction\":\"{jsonEscape t.direction}\"," ++
-    s!"\"smem_addr\":{optJsonNat t.smemAddr}," ++
-    s!"\"aligned_16\":{optJsonBool t.aligned16}," ++
+    s!"\"opcode\":{jsonStr t.opcode}," ++
+    s!"\"direction\":{jsonStr t.direction}," ++
+    s!"\"smem_addr\":{jsonOptNat t.smemAddr}," ++
+    s!"\"aligned_16\":{jsonOptBool t.aligned16}," ++
     s!"\"ok\":{t.ok}," ++
-    s!"\"errors\":{eArr}," ++
-    s!"\"source_file\":{optJsonStr t.sourceFile}," ++
-    s!"\"source_line\":{optJsonNat t.sourceLine}" ++
+    s!"\"errors\":{jsonStrList t.errors.toList}," ++
+    s!"\"source_file\":{jsonOptStr t.sourceFile}," ++
+    s!"\"source_line\":{jsonOptNat t.sourceLine}" ++
     "}"
   let descJsons := k.descSites.toList.map fun d =>
-    let eArr := "[" ++ String.intercalate "," (d.errors.toList.map fun e => s!"\"{jsonEscape e}\"") ++ "]"
     "{" ++
     s!"\"pc\":{d.pc}," ++
-    s!"\"opcode\":\"{jsonEscape d.opcode}\"," ++
-    s!"\"kind\":\"{jsonEscape d.kind}\"," ++
-    s!"\"reg\":\"{jsonEscape d.regName}\"," ++
-    s!"\"swizzle_mode\":\"{jsonEscape d.swizzleMode}\"," ++
-    s!"\"lbo_bytes\":{optJsonNat d.lboBytes}," ++
-    s!"\"sbo_bytes\":{optJsonNat d.sboBytes}," ++
-    s!"\"base_offset\":{optJsonNat d.baseOffset}," ++
-    s!"\"start_addr_bytes\":{optJsonNat d.startAddrBytes}," ++
-    s!"\"status\":\"{jsonEscape d.status}\"," ++
+    s!"\"opcode\":{jsonStr d.opcode}," ++
+    s!"\"kind\":{jsonStr d.kind}," ++
+    s!"\"reg\":{jsonStr d.regName}," ++
+    s!"\"swizzle_mode\":{jsonStr d.swizzleMode}," ++
+    s!"\"lbo_bytes\":{jsonOptNat d.lboBytes}," ++
+    s!"\"sbo_bytes\":{jsonOptNat d.sboBytes}," ++
+    s!"\"base_offset\":{jsonOptNat d.baseOffset}," ++
+    s!"\"start_addr_bytes\":{jsonOptNat d.startAddrBytes}," ++
+    s!"\"status\":{jsonStr d.status}," ++
     s!"\"ok\":{d.ok}," ++
-    s!"\"errors\":{eArr}," ++
-    s!"\"source_file\":{optJsonStr d.sourceFile}," ++
-    s!"\"source_line\":{optJsonNat d.sourceLine}" ++
+    s!"\"errors\":{jsonStrList d.errors.toList}," ++
+    s!"\"source_file\":{jsonOptStr d.sourceFile}," ++
+    s!"\"source_line\":{jsonOptNat d.sourceLine}" ++
     "}"
   let tmemJsons := k.tmemSites.toList.map fun tm =>
-    let eArr := "[" ++ String.intercalate "," (tm.errors.toList.map fun e => s!"\"{jsonEscape e}\"") ++ "]"
     "{" ++
     s!"\"pc\":{tm.pc}," ++
-    s!"\"opcode\":\"{jsonEscape tm.opcode}\"," ++
-    s!"\"kind\":\"{jsonEscape tm.kind}\"," ++
-    s!"\"row\":{optJsonNat tm.row}," ++
-    s!"\"col\":{optJsonNat tm.col}," ++
+    s!"\"opcode\":{jsonStr tm.opcode}," ++
+    s!"\"kind\":{jsonStr tm.kind}," ++
+    s!"\"row\":{jsonOptNat tm.row}," ++
+    s!"\"col\":{jsonOptNat tm.col}," ++
     s!"\"cols\":{tm.cols}," ++
-    s!"\"in_bounds\":{optJsonBool tm.inBounds}," ++
+    s!"\"in_bounds\":{jsonOptBool tm.inBounds}," ++
     s!"\"wait_hazard\":{tm.waitHazard}," ++
     s!"\"ok\":{tm.ok}," ++
-    s!"\"errors\":{eArr}," ++
-    s!"\"source_file\":{optJsonStr tm.sourceFile}," ++
-    s!"\"source_line\":{optJsonNat tm.sourceLine}" ++
+    s!"\"errors\":{jsonStrList tm.errors.toList}," ++
+    s!"\"source_file\":{jsonOptStr tm.sourceFile}," ++
+    s!"\"source_line\":{jsonOptNat tm.sourceLine}" ++
     "}"
   let gJsons := k.globalSites.toList.map fun g =>
     "{" ++
     s!"\"pc\":{g.pc}," ++
-    s!"\"opcode\":\"{jsonEscape g.opcode}\"," ++
+    s!"\"opcode\":{jsonStr g.opcode}," ++
     s!"\"is_store\":{g.isStore}," ++
     s!"\"bytes_per_lane\":{g.bytesPerLane}," ++
     s!"\"in_loop\":{g.inLoop}," ++
@@ -3653,10 +3638,9 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"distinct_sectors\":{g.distinctSectors}," ++
     s!"\"optimal_sectors\":{g.optimalSectors}," ++
     s!"\"coalesced\":{g.coalesced}," ++
-    s!"\"source_file\":{optJsonStr g.sourceFile}," ++
-    s!"\"source_line\":{optJsonNat g.sourceLine}" ++
+    s!"\"source_file\":{jsonOptStr g.sourceFile}," ++
+    s!"\"source_line\":{jsonOptNat g.sourceLine}" ++
     "}"
-  let warnJsons := k.warnings.toList.map (fun w => s!"\"{jsonEscape w}\"")
   let st := k.stats
   let opsB32 := st.lds32 + st.sts32
   let opsB64 := st.lds64 + st.sts64
@@ -3665,6 +3649,9 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let resolvedConcrete := k.sites.size - k.unresolvedSites
   let totalSmemSites := k.sites.size + k.parametricSites.size
   let resolvedTotal := resolvedConcrete + k.parametricSites.size
+  let boundaryJson := jsonVerificationBoundary
+    ["layout_bank_conflicts", "alignment", "write_race_idempotence", "known_bits_predicates", "tma_alignment", "wgmma_umma_descriptors", "tmem_bounds", "parametric_periodicity"]
+    ["hot_loop_ldl_stl_spills", "lds64_split_detection", "opcode_histograms"]
   let statsJson :=
     "{" ++
     s!"\"lds_32\":{st.lds32},\"lds_64\":{st.lds64},\"lds_128\":{st.lds128}," ++
@@ -3678,9 +3665,14 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let sitesArr := "[" ++ String.intercalate "," siteJsons ++ "]"
   let paramArr := "[" ++ String.intercalate "," paramJsons ++ "]"
   return "{" ++
-    s!"\"name\":\"{jsonEscape k.name}\"," ++
-    s!"\"arch\":\"{jsonEscape k.arch}\"," ++
+    s!"\"name\":{jsonStr k.name}," ++
+    s!"\"arch\":{jsonStr k.arch}," ++
+    s!"\"ok\":{errList.isEmpty}," ++
     s!"\"total_instrs\":{k.totalInstrs}," ++
+    s!"\"conflicts\":{k.conflictSites}," ++
+    s!"\"hot_conflicts\":{hotConflicts}," ++
+    s!"\"hot_spills\":{st.hotSpills}," ++
+    s!"\"verification_boundary\":{boundaryJson}," ++
     s!"\"conflict_sites\":{k.conflictSites}," ++
     s!"\"unresolved_sites\":{k.unresolvedSites}," ++
     s!"\"error_sites\":{k.errorSites}," ++
@@ -3688,11 +3680,12 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"smem_sites_sliced\":{resolvedConcrete}," ++
     s!"\"resolved_sites\":{resolvedTotal}," ++
     s!"\"smem_sites_bank_conflicts\":{k.conflictSites}," ++
+    s!"\"smem_sites_hot_loop_conflicts\":{hotConflicts}," ++
     s!"\"smem_ops_b32\":{opsB32}," ++
     s!"\"smem_ops_b64\":{opsB64}," ++
     s!"\"smem_ops_b128\":{opsB128}," ++
     s!"\"local_spill_ops\":{spillOps}," ++
-    s!"\"errors\":[{String.intercalate "," errJsons}]," ++
+    s!"\"errors\":{jsonStrList errList}," ++
     s!"\"stats\":{statsJson}," ++
     s!"\"sites\":{sitesArr}," ++
     s!"\"parametric_sites\":{paramArr}," ++
@@ -3700,7 +3693,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"tma_sites\":[{String.intercalate "," tmaJsons}]," ++
     s!"\"descriptor_sites\":[{String.intercalate "," descJsons}]," ++
     s!"\"tmem_sites\":[{String.intercalate "," tmemJsons}]," ++
-    s!"\"warnings\":[{String.intercalate "," warnJsons}]" ++
+    s!"\"warnings\":{jsonStrList k.warnings.toList}" ++
     "}"
 
 end TileCert.Isa

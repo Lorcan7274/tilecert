@@ -30,7 +30,7 @@ tar -xzf tilecert-lean-linux-x86_64.tar.gz
 **Which frontend to use:**
 - `audit-ptx`: Default for NVIDIA kernel development — gives `file:line` locations, parametric `ld.param` stride preconditions, and TMA/WGMMA/TMEM descriptor checks.
 - `audit-sass` (or `tilecert audit --sass`): For post-`ptxas` verification and stripped `.cubin`/`.so` binaries — audits final `sm_80`–`sm_121a` machine code (`-lineinfo` locations, parametric `c[0x0]` strides, `LDS.64` splits, hot-loop `LDL`/`STL` spills, and bank conflicts).
-- `audit-amdgpu`: For AMD CDNA3/CDNA4 (`.s` / `.hsaco`), which is already final machine ISA.
+- `audit-amdgpu`: For AMD CDNA3/CDNA4 (`.s`, `.hsaco`, `.co`, or prebuilt ROCm `.so` HIP fatbins / `CCOB` bundles unpacked via `llvm-objdump` with zero GPU), which is already final machine ISA.
 - `audit-ttgir`: For Triton/Gluon shared-memory and TMEM layout encodings before LLVM lowering.
 
 Example output:
@@ -116,7 +116,10 @@ During `tilecert audit`, runtime-parameterized sites (`ld.param` in PTX, `s_load
 
 ## Trust boundary
 
-The layout algebra, hardware bank/descriptor/TMEM models, and abstract-interpreter soundness ([Soundness.lean](TileCert/Isa/Soundness.lean)) are proved in Lean 4 using only standard axioms (`propext`, `Classical.choice`, `Quot.sound`). Emitted `.lean` certificates typecheck independently via `lake env lean` (most by Lean's kernel alone; 32-bit parametric proofs use `bv_decide`, which also trusts Lean's compiled LRAT checker).
+TileCert explicitly separates **kernel-checked Lean 4 proofs** from **static ISA lowering guardrails** (both in docs and in the `verification_boundary` field of every `--json` report across `audit-ptx`, `audit-sass`, `audit-amdgpu`, and `audit-ttgir`):
+
+- **Proved in Lean 4** (standard axioms `{propext, Classical.choice, Quot.sound}` only; zero `sorry`, `admit`, or `native_decide`): layout algebra, swizzle validity, NVIDIA/AMD bank-conflict freedom on resolved warp/wavefront traces, alignment, write-race / idempotent broadcast safety, 3-valued `KnownBits32` predicate pruning, TMA/WGMMA/UMMA descriptors, Blackwell TMEM bounds, Triton `.ttgir` layout encodings, and parametric periodicity ([Soundness.lean](TileCert/Isa/Soundness.lean)). Emitted `.lean` certificates typecheck independently via `lake env lean` (32-bit parametric certificates use `bv_decide`, which also trusts Lean's compiled LRAT checker).
+- **Static ISA guardrails** (warnings / regression gates, not formal proofs): hot-loop register spills (`LDL`/`STL` in SASS, `scratch_*` in AMDGPU, `PATTERN-09`), `ptxas` `LDS.64` split-load detection, `ptxas` fusion heuristics, and `tilecert compare` vectorization regression checks.
 
 The unproved TCB consists of the text parsers and abstract evaluators (`PtxIsa`, `SassIsa`, `AmdIsa`, `Ttgir`), C++ printer, optional Python wrappers, and (for PTX audits) `ptxas` lowering to SASS. AMDGPU `.s` is already final machine ISA; on NVIDIA, run `audit-sass` (or `tilecert audit --sass`) to verify compiled `sm_80`–`sm_121a` machine code directly and confirm wall-clock speedups with `ncu`. Pass `--strict` to fail closed on unsliced/unresolved ops, unconstrained parametric preconditions, or bounded-sample sites (use `--assume` to supply runtime constraints or `--emit-cert` for full `BitVec 32` `bv_decide` proofs). TileCert does not verify full functional equivalence, cross-warp memory-model races, or `mbarrier` protocols; see [docs/SCOPE_AND_LANDSCAPE.md](docs/SCOPE_AND_LANDSCAPE.md).
 

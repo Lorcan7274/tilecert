@@ -1139,17 +1139,27 @@ private def tmemAllocToJson (t : TtgirTmemAllocSite) : String :=
   ] ++ "}"
 
 def ttgirModuleResultToJson (r : TtgirModuleResult) (sourceName : String := "") : String :=
-  let ksJson := "[" ++ String.intercalate "," (r.kernels.toList.map ttgJsonStr) ++ "]"
+  let ksJson := jsonStrList r.kernels.toList
   let shJson := "[" ++ String.intercalate "," (r.sharedAllocs.toList.map sharedAllocToJson) ++ "]"
   let tmJson := "[" ++ String.intercalate "," (r.tmemAllocs.toList.map tmemAllocToJson) ++ "]"
-  let errsJson := "[" ++ String.intercalate "," (r.errors.toList.map ttgJsonStr) ++ "]"
-  let warnsJson := "[" ++ String.intercalate "," (r.warnings.toList.map ttgJsonStr) ++ "]"
+  let errsJson := jsonStrList r.errors.toList
+  let warnsJson := jsonStrList r.warnings.toList
+  let conflictAllocs := r.sharedAllocs.foldl (fun acc s => if !s.bcf then acc + 1 else acc) 0
+  let boundaryJson := jsonVerificationBoundary
+    ["ttgir_shared_encoding_valid", "ttgir_shared_bank_conflicts", "tmem_alloc_bounds"]
+    []
   "{" ++ String.intercalate "," [
     "\"verifier\":\"tilecert-lean\"",
     "\"isa\":\"ttgir\"",
     s!"\"source\":{ttgJsonStr sourceName}",
     s!"\"arch\":{ttgJsonStr r.arch}",
     s!"\"ok\":{r.errors.isEmpty}",
+    s!"\"smem_sites_total\":{r.sharedAllocs.size}",
+    s!"\"resolved_sites\":{r.sharedAllocs.size}",
+    s!"\"conflicts\":{conflictAllocs}",
+    s!"\"hot_conflicts\":{conflictAllocs}",
+    "\"hot_spills\":0",
+    s!"\"verification_boundary\":{boundaryJson}",
     s!"\"kernels\":{ksJson}",
     s!"\"shared_allocs\":{shJson}",
     s!"\"tmem_allocs\":{tmJson}",
