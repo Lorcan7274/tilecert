@@ -1,6 +1,6 @@
 # Upstream Contributions
 
-Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-15.
+Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-16.
 
 | Repo | PR / Issue | Status | What it fixes |
 |---|---|---|---|
@@ -13,6 +13,8 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
 | `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
 | `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Approved | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
+| `openxla/xla` | [#55644](https://github.com/openxla/xla/pull/55644) | Open | Bitpack GPU `TopK` KV pairs (`uint32_t`/`uint64_t`), remove `union` shuffle padding, and unroll `MergeTopKs` across CUDA & ROCm (`30,918 -> 0` spills, `2,416 B -> 0 B` stack, `-40%` to `-90%` SASS size, **27x to 67.7x faster** on H100 `bf16` `K=16`, 9.6x on `K=8`, 4.8x on `f32/u16`, 2.96x on `PartialOrder`, 1.74x on `f32/u32`, 0 spills on ROCm `gfx942`/`gfx950`) |
+| `openxla/xla` | [#55645](https://github.com/openxla/xla/pull/55645) | Open | Add 8-rank register fast path in `TwoShotAllReduceKernelImpl` Step 2 to eliminate 1 KiB local-memory stack spill while preserving rotated peer load order and deterministic rank-order reduction (`1,024 B -> 0 B` stack, 1.48x faster Step 2 on H100) |
 | `NVIDIA/TransformerEngine` | [#4108](https://github.com/NVIDIA/TransformerEngine/pull/4108) | Open | Guard `IVec staged[8]` with `sizeof(IType) < 4` in `group_block_scaled_2d_tma_kernel` to eliminate FP32 local-memory spills (`3.42M -> 0` sectors, +4.6% to +7.7% faster on H100, up to 2.90 TB/s) |
 | `NVIDIA/cuvs` | [#3180](https://github.com/NVIDIA/cuvs/pull/3180) | Open | Fix out-of-bounds SMEM read and shift UB in `compress_to_bits_kernel` and drop unused SMEM staging (1.2x to 7.25x faster on H100) |
 | `NVIDIA/cuvs` | [#3193](https://github.com/NVIDIA/cuvs/pull/3193) | Open | Specialize Vamana `SortPairsKernel<CANDS, BLOCK_DIM>` with compact local `SortPair`, coalesced striped loads, and `cub::BlockStore` (2.13x to 7.32x faster on H100, `14.1M -> 0` local spill sectors, `255 -> 30-32` regs, -90% to -92% SMEM store conflicts) |
