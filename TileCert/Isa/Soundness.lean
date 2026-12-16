@@ -5883,6 +5883,129 @@ theorem sass_tmem_bounds_sound (v : UInt32) (shape : TmemShape) (mult : Nat) (pa
   simp only [Nat.one_ne_zero, ↓reduceIte, Nat.sub_self, Nat.zero_mul, Nat.zero_add, hcolEq]
   exact ⟨by decide, hcol, Nat.le_refl _⟩
 
+/-- Bitwise implication implies numerical ordering (`a ⊆ b → a ≤ b`) for all `Nat`. -/
+private theorem nat_le_of_testBit_imp : ∀ (n a b : Nat),
+    a < 2 ^ n → (∀ i, a.testBit i = true → b.testBit i = true) → a ≤ b
+  | 0, a, _, ha, _ => by omega
+  | n + 1, a, b, ha, himp => by
+      have ha' : a / 2 < 2 ^ n := by
+        have hpow : 2 ^ (n + 1) = 2 ^ n * 2 := Nat.pow_succ 2 n
+        omega
+      have himp' : ∀ i, (a / 2).testBit i = true → (b / 2).testBit i = true := by
+        intro i hi
+        have h1 : a.testBit (i + 1) = true := by
+          rw [Nat.testBit_succ]; exact hi
+        have h2 := himp (i + 1) h1
+        rwa [Nat.testBit_succ] at h2
+      have ih := nat_le_of_testBit_imp n (a / 2) (b / 2) ha' himp'
+      have h0 : a % 2 ≤ b % 2 := by
+        by_cases hmod : a % 2 = 0
+        · omega
+        · have ha0 : a.testBit 0 = true := by
+            rw [Nat.testBit_zero]; exact decide_eq_true (by omega)
+          have hb0 := himp 0 ha0
+          rw [Nat.testBit_zero, decide_eq_true_eq] at hb0
+          omega
+      omega
+
+theorem kb32MinNat_le (a : KnownBits32) (x : UInt32) (hx : a.Matches x) :
+    kb32MinNat a ≤ x.toNat := by
+  unfold kb32MinNat KnownBits32.Matches at *
+  rw [← hx]
+  apply nat_le_of_testBit_imp 32 _ _ (x &&& a.mask).toNat_lt_size
+  intro i hi
+  rw [UInt32.toNat_and, Nat.testBit_and, Bool.and_eq_true] at hi
+  exact hi.1
+
+theorem le_kb32MaxNat (a : KnownBits32) (x : UInt32) (hx : a.Matches x) :
+    x.toNat ≤ kb32MaxNat a := by
+  unfold kb32MaxNat KnownBits32.Matches at *
+  rw [← hx]
+  apply nat_le_of_testBit_imp 32 _ _ x.toNat_lt_size
+  intro i hi
+  by_cases hlt : i < 32
+  · have hEq : ((x &&& a.mask) ||| ~~~a.mask).toBitVec.getLsbD i =
+               (x ||| ~~~a.mask).toBitVec.getLsbD i := by
+      simp only [UInt32.toBitVec_or, UInt32.toBitVec_and, UInt32.toBitVec_not,
+        BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_not, hlt, decide_true, Bool.true_and]
+      cases x.toBitVec.getLsbD i <;> cases a.mask.toBitVec.getLsbD i <;> rfl
+    have hxB : x.toBitVec.getLsbD i = true := by
+      rw [BitVec.getLsbD_eq_getElem hlt, BitVec.getElem_eq_testBit_toNat, UInt32.toNat_toBitVec]
+      exact hi
+    have hOr : (x ||| ~~~a.mask).toBitVec.getLsbD i = true := by
+      simp only [UInt32.toBitVec_or, BitVec.getLsbD_or, hxB, Bool.true_or]
+    have hRes := hEq.trans hOr
+    rwa [BitVec.getLsbD_eq_getElem hlt, BitVec.getElem_eq_testBit_toNat, UInt32.toNat_toBitVec] at hRes
+  · have h0 := nat_testBit_false_of_lt (Nat.lt_of_lt_of_le x.toNat_lt_size
+      (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 32 ≤ i)))
+    rw [h0] at hi; cases hi
+
+/-- **Soundness of 64-bit `UIADD3.64` High-Word Known-Bits Transfer (`kb32Add64Hi_sound`):**
+    Certifies the exact high 32-bit word `hiA + hiB + hiC + carry` for any concrete
+    64-bit 3-input uniform addition `(loA, hiA) + (loB, hiB) + (loC, hiC)` (used by
+    Hopper `HGMMA` descriptor construction in Triton/Inductor `triton_mm`). -/
+theorem kb32Add64Hi_sound (loA loB loC hiA hiB hiC : KnownBits32)
+    (xLoA xLoB xLoC xHiA xHiB xHiC : UInt32)
+    (hLoA : loA.Matches xLoA) (hLoB : loB.Matches xLoB) (hLoC : loC.Matches xLoC)
+    (hHiA : hiA.Matches xHiA) (hHiB : hiB.Matches xHiB) (hHiC : hiC.Matches xHiC) :
+    (kb32Add64Hi loA loB loC hiA hiB hiC).Matches
+      (xHiA + xHiB + xHiC + UInt32.ofNat ((xLoA.toNat + xLoB.toNat + xLoC.toNat) / 4294967296)) := by
+  have hBase : (kb32Add (kb32Add hiA hiB) hiC).Matches (xHiA + xHiB + xHiC) :=
+    kb32Add_sound _ _ _ _ (kb32Add_sound _ _ _ _ hHiA hHiB) hHiC
+  have hMinA := kb32MinNat_le loA xLoA hLoA
+  have hMinB := kb32MinNat_le loB xLoB hLoB
+  have hMinC := kb32MinNat_le loC xLoC hLoC
+  have hMaxA := le_kb32MaxNat loA xLoA hLoA
+  have hMaxB := le_kb32MaxNat loB xLoB hLoB
+  have hMaxC := le_kb32MaxNat loC xLoC hLoC
+  have hxA := xLoA.toNat_lt_size
+  have hxB := xLoB.toNat_lt_size
+  have hxC := xLoC.toNat_lt_size
+  have hsz : UInt32.size = 4294967296 := rfl
+  have hCarryBound : (xLoA.toNat + xLoB.toNat + xLoC.toNat) / 4294967296 ≤ 2 := by omega
+  unfold kb32Add64Hi
+  dsimp only
+  split
+  · rename_i hlt
+    have hc0 : (xLoA.toNat + xLoB.toNat + xLoC.toNat) / 4294967296 = 0 := by omega
+    rw [hc0]; simpa using hBase
+  · split
+    · rename_i _ h1
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
+      have hc1 : (xLoA.toNat + xLoB.toNat + xLoC.toNat) / 4294967296 = 1 := by omega
+      rw [hc1]
+      exact kb32Add_sound _ _ _ (UInt32.ofNat 1) hBase (kb32Const_matches _)
+    · split
+      · rename_i _ _ hlt2
+        have hc01 : (xLoA.toNat + xLoB.toNat + xLoC.toNat) / 4294967296 = 0 ∨
+                    (xLoA.toNat + xLoB.toNat + xLoC.toNat) / 4294967296 = 1 := by omega
+        rcases hc01 with hc0 | hc1
+        · rw [hc0]
+          exact kb32Join_sound_left _ _ _ (by simpa using hBase)
+        · rw [hc1]
+          exact kb32Join_sound_right _ _ _ (kb32Add_sound _ _ _ (UInt32.ofNat 1) hBase (kb32Const_matches _))
+      · have hc012 : (xLoA.toNat + xLoB.toNat + xLoC.toNat) / 4294967296 = 0 ∨
+                     (xLoA.toNat + xLoB.toNat + xLoC.toNat) / 4294967296 = 1 ∨
+                     (xLoA.toNat + xLoB.toNat + xLoC.toNat) / 4294967296 = 2 := by omega
+        rcases hc012 with hc0 | hc1 | hc2
+        · rw [hc0]
+          exact kb32Join_sound_left _ _ _ (kb32Join_sound_left _ _ _ (by simpa using hBase))
+        · rw [hc1]
+          exact kb32Join_sound_left _ _ _ (kb32Join_sound_right _ _ _
+            (kb32Add_sound _ _ _ (UInt32.ofNat 1) hBase (kb32Const_matches _)))
+        · rw [hc2]
+          exact kb32Join_sound_right _ _ _
+            (kb32Add_sound _ _ _ (UInt32.ofNat 2) hBase (kb32Const_matches _))
+
+/-- **Soundness of `LDS` Broadcast Lane-XOR Symmetry (`laneXorSymmetric_lds_broadcast`):**
+    When a shared-memory load `LDS Rd, [addr]` has `LaneXorSymmetric m addr`,
+    all lanes agreeing outside mask `m` read the exact same SMEM address and therefore
+    receive the exact same value from any memory snapshot `mem : Nat → α`. -/
+theorem laneXorSymmetric_lds_broadcast {α : Type} {m : Nat} {addr : Fin 32 → Nat}
+    (mem : Nat → α) (h : LaneXorSymmetric m addr) :
+    LaneXorSymmetric m (fun l => mem (addr l)) :=
+  laneXorSymmetric_map mem h
+
 /-- Kernel-checked smoke certificate instantiating SASS `KnownBits32` arithmetic (`kb32Add`,
     `kb32Shl`, `evalLop3Kb32`), 64-bit WGMMA descriptor pair soundness, TMA 16B alignment,
     and post-`SHFL.BFLY` idempotent broadcast `STS` soundness. -/

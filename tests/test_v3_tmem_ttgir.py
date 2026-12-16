@@ -318,3 +318,29 @@ def test_ttgir_emit_cert_typechecks_in_lean(tmp_path: Path, verify_lean_cert):
     assert "theorem ttgir_shared_valid_1" in cert_txt
     assert "theorem ttgir_shared_bcf_1" in cert_txt
     assert "theorem ttgir_tmem_valid_1" in cert_txt
+
+
+def test_ttgir_triton32_inductor_long_dialect_syntax():
+    """Supports PyTorch 2.6 / Triton 3.2 `triton_gpu.shared`, `triton_gpu.local_alloc`, and `triton_gpu.target`."""
+    triton32 = """\
+#shared = #triton_gpu.shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0], hasLeadingOffset = true}>
+module attributes {"triton_gpu.num-ctas" = 1 : i32, "triton_gpu.num-warps" = 4 : i32, triton_gpu.target = "cuda:90"} {
+  tt.func public @triton_mm_inductor() {
+    %a = triton_gpu.local_alloc : () -> !tt.memdesc<128x64xbf16, #shared, mutable>
+    %v = triton_gpu.local_load %a : !tt.memdesc<128x64xbf16, #shared, mutable> -> tensor<128x64xbf16>
+    triton_gpu.local_dealloc %a : !tt.memdesc<128x64xbf16, #shared, mutable>
+    tt.return
+  }
+}
+"""
+    res = _run_cli(["audit-ttgir", "-", "--json"], stdin_text=triton32)
+    assert res.returncode == 0, res.stderr or res.stdout
+    data = json.loads(res.stdout)
+    assert data["arch"] == "sm_90a"
+    assert data["ok"] is True
+    assert data["kernels"] == ["triton_mm_inductor"]
+    assert len(data["shared_allocs"]) == 1
+    assert data["shared_allocs"][0]["valid"] is True
+    assert data["shared_allocs"][0]["bank_conflict_free"] is True
+    assert data["local_load_ops"] == 1
+    assert data["total_smem_bytes"] == 128 * 64 * 2

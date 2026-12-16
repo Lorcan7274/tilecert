@@ -629,7 +629,7 @@ def parseTtgirAttr? (raw : String) : Option ParsedTtgirAttr :=
     let maxPhase := (extractKeyNat? s "maxPhase").getD 1
     let order := extractKeyNatList s "order"
     some (.shared (.amdRotatingShared vec perPhase maxPhase order ctaSplit))
-  else if hasSubStr s "swizzled_shared" then
+  else if hasSubStr s "swizzled_shared" || hasSubStr s "triton_gpu.shared<" then
     let vec := (extractKeyNat? s "vec").getD 1
     let perPhase := (extractKeyNat? s "perPhase").getD 1
     let maxPhase := (extractKeyNat? s "maxPhase").getD 1
@@ -785,19 +785,30 @@ private def parseFuncName? (line : String) : Option String :=
         if nm'.isEmpty then none else some nm'
     | _ => none
 
-/-- Extract module target string from `ttg.target = "..."` / `"ttg.target" = "..."`
-    or `ttg.compute-capability = N`. -/
+/-- Extract module target string from `ttg.target = "..."` / `triton_gpu.target = "..."`
+    or `{ttg,triton_gpu}.compute-capability = N`. -/
 private def detectModuleTarget? (text : String) : Option TtgirTarget :=
-  match (text.splitOn "ttg.target").tail? with
-  | some (after :: _) =>
+  let afterTarget? : Option String :=
+    match (text.splitOn "ttg.target").tail? with
+    | some (after :: _) => some after
+    | _ =>
+        match (text.splitOn "triton_gpu.target").tail? with
+        | some (after :: _) => some after
+        | _ => none
+  match afterTarget? with
+  | some after =>
       let rhs := match (after.splitOn "=").tail? with
         | some (r :: _) => r
         | _ => after
       match (rhs.splitOn "\"").tail? with
       | some (tStr :: _) => parseTtgirTarget? tStr
       | _ => none
-  | _ =>
-      match extractKeyNat? text "ttg.compute-capability" with
+  | none =>
+      let cc? :=
+        match extractKeyNat? text "ttg.compute-capability" with
+        | some c => some c
+        | none => extractKeyNat? text "triton_gpu.compute-capability"
+      match cc? with
       | some cc =>
           if cc >= 120 then some .nvidiaSm120
           else if cc >= 100 then some .nvidiaSm100
@@ -814,15 +825,20 @@ private def extractSsaDef? (ln : String) : Option String :=
   else none
 
 private def extractLocalDeallocArg? (ln : String) : Option String :=
-  if !hasSubStr ln "ttg.local_dealloc" then none
-  else
-    let parts := ln.splitOn "ttg.local_dealloc"
-    if parts.length < 2 then none
-    else
-      let after := trimStr (String.intercalate "ttg.local_dealloc" parts.tail!)
-      let tok := ((after.splitOn " " |>.headD "").splitOn ":" |>.headD "").splitOn "," |>.headD ""
-      let tok := trimStr tok
-      if tok.startsWith "%" then some tok else none
+  let key? : Option String :=
+    if hasSubStr ln "ttg.local_dealloc" then some "ttg.local_dealloc"
+    else if hasSubStr ln "triton_gpu.local_dealloc" then some "triton_gpu.local_dealloc"
+    else none
+  match key? with
+  | none => none
+  | some key =>
+      let parts := ln.splitOn key
+      if parts.length < 2 then none
+      else
+        let after := trimStr (String.intercalate key parts.tail!)
+        let tok := ((after.splitOn " " |>.headD "").splitOn ":" |>.headD "").splitOn "," |>.headD ""
+        let tok := trimStr tok
+        if tok.startsWith "%" then some tok else none
 
 /-- Audit an entire Triton / Gluon `.ttgir` MLIR file natively in Lean 4 (zero Python). -/
 def auditTtgirText (ttgir : String) (archOpt : String := "auto") : TtgirModuleResult := Id.run do
@@ -888,11 +904,11 @@ def auditTtgirText (ttgir : String) (archOpt : String := "auto") : TtgirModuleRe
       if let some sz := liveAllocBytes[deallocVar]? then
         curFuncSmemBytes := curFuncSmemBytes - sz
         liveAllocBytes := liveAllocBytes.erase deallocVar
-    if hasSubStr ln "ttg.local_load" then localLoads := localLoads + 1
-    if hasSubStr ln "ttg.local_store" then localStores := localStores + 1
-    if hasSubStr ln "ttng.tmem_load" then tmemLoads := tmemLoads + 1
-    if hasSubStr ln "ttng.tmem_store" then tmemStores := tmemStores + 1
-    if hasSubStr ln "ttng.tc_gen5_mma" then
+    if hasSubStr ln "ttg.local_load" || hasSubStr ln "triton_gpu.local_load" then localLoads := localLoads + 1
+    if hasSubStr ln "ttg.local_store" || hasSubStr ln "triton_gpu.local_store" then localStores := localStores + 1
+    if hasSubStr ln "ttng.tmem_load" || hasSubStr ln "triton_nvidia_gpu.tmem_load" then tmemLoads := tmemLoads + 1
+    if hasSubStr ln "ttng.tmem_store" || hasSubStr ln "triton_nvidia_gpu.tmem_store" then tmemStores := tmemStores + 1
+    if hasSubStr ln "ttng.tc_gen5_mma" || hasSubStr ln "triton_nvidia_gpu.tc_gen5_mma" then
       tcgen5Mmas := tcgen5Mmas + 1
       if !target.supportsTmem then
         errors := errors.push s!"line {lineIdx}: ttng.tc_gen5_mma unsupported on target {target.toArchString} (requires sm_100a)"
@@ -901,8 +917,8 @@ def auditTtgirText (ttgir : String) (archOpt : String := "auto") : TtgirModuleRe
       else if hasSubStr ln "two_ctas" then
         mmaTwoCtas := mmaTwoCtas.push true
 
-    let isLocalAlloc := hasSubStr ln "ttg.local_alloc"
-    let isTmemAlloc := hasSubStr ln "ttng.tmem_alloc"
+    let isLocalAlloc := hasSubStr ln "ttg.local_alloc" || hasSubStr ln "triton_gpu.local_alloc"
+    let isTmemAlloc := hasSubStr ln "ttng.tmem_alloc" || hasSubStr ln "triton_nvidia_gpu.tmem_alloc"
     if isLocalAlloc || isTmemAlloc then
       if let some (shape, elemBits, encTok, isTmemSpace) := extractMemDesc? ln then
         let resolved? : Option ParsedTtgirAttr :=

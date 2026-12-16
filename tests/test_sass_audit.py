@@ -1479,3 +1479,37 @@ def test_sass_emit_cert_full_parity_typechecks(tmp_path: Path):
         timeout=120,
     )
     assert chk.returncode == 0, f"Emitted SASS cert failed Lean kernel check:\n{chk.stdout}\n{chk.stderr}"
+
+
+def test_sass_uiadd3_64_hopper_wgmma_desc_and_lds_broadcast_sts128(tmp_path: Path):
+    """Inductor `UIADD3.64` Hopper `HGMMA` descriptor pair & `LDS`-broadcast `STS.128` produce zero false positives."""
+    sass = """
+	code for sm_90a
+		Function : inductor_triton_mm_and_red
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  SHF.R.U32.HI UR24, URZ, 0x4, UR20 ;
+        /*0020*/  UMOV UR25, URZ ;
+        /*0030*/  UMOV UR8, 0x4000006 ;
+        /*0040*/  UMOV UR9, 0x40000040 ;
+        /*0050*/  UIADD3.64 UR4, UR24, UR8, URZ ;
+        /*0060*/  HGMMA.64x128x16.F32.BF16 R88, gdesc[UR4].tnspB, R88 ;
+        /*0070*/  LOP3.LUT R2, R0, 0x18, RZ, 0xc0, !PT ;
+        /*0080*/  LDS R4, [R2] ;
+        /*0090*/  LDS R5, [R2+0x10] ;
+        /*00a0*/  LDS R6, [R2+0x20] ;
+        /*00b0*/  LDS R7, [R2+0x30] ;
+        /*00c0*/  IMAD.SHL.U32 R15, R2, 0x4, RZ ;
+        /*00d0*/  STS.128 [R15], R4 ;
+        /*00e0*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    k = json.loads(r.stdout)["kernels"][0]
+    assert k["error_sites"] == 0, k
+    ds = k["descriptor_sites"][0]
+    assert ds["ok"] is True
+    assert ds["status"] == "verified_hi32"
+    assert ds["swizzle_mode"] == "SWIZZLE_128B"
+    assert ds["sbo_bytes"] == 1024
+    sts_site = [s for s in k["sites"] if s["opcode"] == "STS.128"][0]
+    assert sts_site["write_race"] is False

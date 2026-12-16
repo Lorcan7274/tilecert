@@ -160,6 +160,34 @@ def kb32Add (a b : KnownBits32) : KnownBits32 :=
   let prefMask : UInt32 := (inv &&& (0 - inv)) - 1
   ⟨prefMask, (a.val + b.val) &&& prefMask⟩
 
+/-- Maximum concrete `Nat` value matching `a : KnownBits32`. -/
+def kb32MaxNat (a : KnownBits32) : Nat :=
+  ((a.val &&& a.mask) ||| ~~~a.mask).toNat
+
+/-- Minimum concrete `Nat` value matching `a : KnownBits32`. -/
+def kb32MinNat (a : KnownBits32) : Nat :=
+  (a.val &&& a.mask).toNat
+
+/-- Sound high-32-bit known-bits transfer for 64-bit 3-input uniform addition
+    `UIADD3.64 (loA, hiA) + (loB, hiB) + (loC, hiC)`:
+    proves carry = 0 whenever `max(loA) + max(loB) + max(loC) < 2^32`,
+    carry = 1 whenever `2^32 ≤ min ≤ max < 2 * 2^32`, and soundly joins
+    all feasible carries `{0, 1}` or `{0, 1, 2}` otherwise. -/
+def kb32Add64Hi (loA loB loC hiA hiB hiC : KnownBits32) : KnownBits32 :=
+  let baseHi := kb32Add (kb32Add hiA hiB) hiC
+  let minLo := kb32MinNat loA + kb32MinNat loB + kb32MinNat loC
+  let maxLo := kb32MaxNat loA + kb32MaxNat loB + kb32MaxNat loC
+  let p32 : Nat := 4294967296
+  if maxLo < p32 then
+    baseHi
+  else if p32 ≤ minLo && maxLo < 2 * p32 then
+    kb32Add baseHi (KnownBits32.const 1)
+  else if maxLo < 2 * p32 then
+    kb32Join baseHi (kb32Add baseHi (KnownBits32.const 1))
+  else
+    kb32Join (kb32Join baseHi (kb32Add baseHi (KnownBits32.const 1)))
+             (kb32Add baseHi (KnownBits32.const 2))
+
 /-- **Soundness of `kb32Join` (left):** -/
 theorem kb32Join_sound_left (a b : KnownBits32) (x : UInt32) (hx : a.Matches x) :
     (kb32Join a b).Matches x := by
@@ -1374,6 +1402,34 @@ private def stepBflySym (pre post : SassState) (ins : SassInstr) : SassState := 
               return { post with bflySym := sym1, bflyPartner := part1 }
         return { post with bflySym := sym0, bflyPartner := part0 }
     return post
+  -- `LDS[.64|.128] Rd, [addr]`: lanes reading the exact same concrete SMEM address read identical words!
+  if base == "LDS" && fullWarp && ops.size ≥ 2 then
+    if let some (.r dstIdx) := parseSassReg ops[0]! then
+      let words := if fastHasSub op ".128" then 4 else if fastHasSub op ".64" then 2 else 1
+      let mut sym0 := post.bflySym
+      let mut part0 := post.bflyPartner
+      for w in [0:words] do
+        let (s', p') := eraseBflyReg sym0 part0 (dstIdx + w)
+        sym0 := s'; part0 := p'
+      if let some addrTok := ops.find? (fun tok => fastHasSub tok "[") then
+        let aval := evalMemAddr pre addrTok
+        let addrsOpt : Option (Array UInt32) :=
+          match aval with
+          | .unif v _ => some (Array.replicate 32 v)
+          | .vec vs _ => if vs.size == 32 then some vs else none
+          | _ => none
+        if let some addrsU32 := addrsOpt then
+          let mut m : Nat := 0
+          for bit in [0:5] do
+            let d := 1 <<< bit
+            let mut ok := true
+            for l in [0:32] do
+              if addrsU32[l]! != addrsU32[l ^^^ d]! then ok := false
+            if ok then m := m ||| d
+          if m != 0 then
+            for w in [0:words] do
+              sym0 := sym0.insert (dstIdx + w) m
+      return { post with bflySym := sym0, bflyPartner := part0 }
   let off := skipPredPrefix ops 0
   if ops.size ≤ off then return post
   let some (.r dstIdx) := parseSassReg ops[off]! | return post
@@ -1626,7 +1682,8 @@ private def stepSassStateCore (st : SassState) (ins : SassInstr)
           if kb.mask != 0 then return s1.setUrKb idx kb
         return s1
     return st
-  -- IADD3 / UIADD3 (3-input; carry-in `.X` is conservative `.unknown`; skip 0..2 carry-out preds)
+  -- IADD3 / UIADD3 (3-input; carry-in `.X` is conservative `.unknown`; skip 0..2 carry-out preds;
+  -- handles 64-bit uniform pair add `UIADD3.64 URd, URa, URb, URc` used by Hopper `HGMMA` descriptors)
   if base == "IADD3" || base == "UIADD3" then
     if ops.size ≥ 4 then
       if let some dst := parseSassReg ops[0]! then
@@ -1636,13 +1693,41 @@ private def stepSassStateCore (st : SassState) (ins : SassInstr)
           let a := st.evalOperand ops[1 + off]!
           let b := st.evalOperand ops[2 + off]!
           let c := st.evalOperand ops[3 + off]!
-          let s1 := setDst st dst (SassVal.add (SassVal.add a b) c)
+          let mut s1 := setDst st dst (SassVal.add (SassVal.add a b) c)
           if let .ur idx := dst then
             let ka := st.evalUrKbOperand ops[1 + off]!
             let kb := st.evalUrKbOperand ops[2 + off]!
             let kc := st.evalUrKbOperand ops[3 + off]!
             let ksum := kb32Add (kb32Add ka kb) kc
-            if ksum.mask != 0 then return s1.setUrKb idx ksum
+            if ksum.mask != 0 then s1 := s1.setUrKb idx ksum
+            if fastHasSub op ".64" then
+              let evalHiKb (tok : String) : KnownBits32 :=
+                let s := trimStr tok
+                if s == "URZ" || s == "RZ" || s == "0" || s == "0x0" then KnownBits32.const 0
+                else match parseSassReg s with
+                  | some (.ur k) => st.getUrKb (k + 1)
+                  | some .urz | some .rz => KnownBits32.const 0
+                  | _ => KnownBits32.top
+              let evalHiVal (tok : String) : SassVal :=
+                let s := trimStr tok
+                if s == "URZ" || s == "RZ" || s == "0" || s == "0x0" then .unif 0 false
+                else match parseSassReg s with
+                  | some (.ur k) => st.getReg (.ur (k + 1))
+                  | some .urz | some .rz => .unif 0 false
+                  | _ => .unknown
+              let ha := evalHiKb ops[1 + off]!
+              let hb := evalHiKb ops[2 + off]!
+              let hc := evalHiKb ops[3 + off]!
+              let hiKb := kb32Add64Hi ka kb kc ha hb hc
+              let hiVal : SassVal :=
+                match a, b, c, evalHiVal ops[1 + off]!, evalHiVal ops[2 + off]!, evalHiVal ops[3 + off]! with
+                | .unif va false, .unif vb false, .unif vc false,
+                  .unif vha false, .unif vhb false, .unif vhc false =>
+                    let carry : UInt32 := UInt32.ofNat ((va.toNat + vb.toNat + vc.toNat) / 4294967296)
+                    .unif (vha + vhb + vhc + carry) false
+                | _, _, _, _, _, _ => .unknown
+              s1 := setDst s1 (.ur (idx + 1)) hiVal
+              if hiKb.mask != 0 then s1 := s1.setUrKb (idx + 1) hiKb
           return s1
     return st
   -- LEA / ULEA:
