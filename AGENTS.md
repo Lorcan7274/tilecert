@@ -23,6 +23,9 @@ Every task or edit MUST satisfy all four gates before finishing:
    - Exported C++20 headers MUST compile cleanly against `third_party/cutlass/include` with `g++ -std=c++20 -Wall -Werror` (host-only, no `nvcc` needed).
 - **Scope Discipline (Vertical Slices):**
    - Implement and fully prove one focused vertical slice at a time. Never leave half-proved stubs across multiple files.
+- **Upstream Kernel-Patch Verification Discipline:**
+   - Before proposing or opening any upstream kernel rewrite (padding, swizzle, vectorization, or launch bounds), always run `tilecert compare` across **all instantiated template configurations** (not just a single worst-case parameter) so store regressions on smaller/other shapes are caught.
+   - In any NVIDIA `ncu` capture, always collect **both** load and store bank conflicts (`l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_{ld,st}.sum`) plus total shared-memory wavefronts (`l1tex__data_pipe_lsu_wavefronts_mem_shared_op_{ld,st}.sum`).
 
 ---
 

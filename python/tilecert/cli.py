@@ -1977,6 +1977,12 @@ def _is_store_opcode(op: str) -> bool:
     o = (op or "").lower()
     return (
         o.startswith("st.")
+        or o == "sts"
+        or o.startswith("sts.")
+        or o.startswith("stsm")
+        or o.startswith("ldgsts")
+        or o.startswith("atoms")
+        or o.startswith("reds")
         or o.startswith("ds_write")
         or o.startswith("ds_store")
         or o.startswith("atom.")
@@ -2005,7 +2011,12 @@ def _extract_rw_metrics(k: Dict[str, Any]) -> Dict[str, int]:
         if not isinstance(s, dict):
             continue
         op = str(s.get("opcode") or "")
-        is_st = bool(s["is_store"]) if "is_store" in s else _is_store_opcode(op)
+        if "is_store" in s:
+            is_st = bool(s["is_store"])
+        elif "kind" in s:
+            is_st = str(s.get("kind") or "").lower() in ("store", "atomic")
+        else:
+            is_st = _is_store_opcode(op)
         if is_st:
             wr_sites += 1
         else:
@@ -2191,8 +2202,10 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
         a_spills = int(ak.get("local_spill_ops") or ak.get("scratch_ops") or 0)
 
         # Also check SASS histograms when available on both reports
-        b_sass = bk.get("sass_smem_ops") if isinstance(bk.get("sass_smem_ops"), dict) else None
-        a_sass = ak.get("sass_smem_ops") if isinstance(ak.get("sass_smem_ops"), dict) else None
+        b_sass = bk.get("sass_smem_ops") or bk.get("stats")
+        a_sass = ak.get("sass_smem_ops") or ak.get("stats")
+        b_sass = b_sass if isinstance(b_sass, dict) else None
+        a_sass = a_sass if isinstance(a_sass, dict) else None
         sass_vec_regressed = False
         if b_sass and a_sass:
             b_sv = int(b_sass.get("lds_64", 0)) + int(b_sass.get("lds_128", 0)) + int(b_sass.get("sts_64", 0)) + int(b_sass.get("sts_128", 0))

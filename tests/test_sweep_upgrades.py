@@ -1211,3 +1211,43 @@ hot_spill_k:
 
     assert tc_cli.main(["compare", str(p_cold), str(p), "--arch", "gfx942"]) == 1
     assert tc_cli.main(["compare", str(p), str(p_cold), "--arch", "gfx942"]) == 0
+
+
+def test_compare_sass_catches_2sided_load_vs_store_trap():
+    """Regression test (ggml-org/llama.cpp#34263): `tilecert compare` on SASS JSON
+    must classify `STS`/`STS.*`/`STSM`/`LDGSTS` as stores so a patch that eliminates
+    4-way `LDS` conflicts while introducing 2-way `STS` conflicts fails as a store regression."""
+    from tilecert import cli as tc_cli
+
+    before_doc = {
+        "isa": "sass",
+        "kernels": [{
+            "name": "ssm_conv_long_token",
+            "smem_sites_total": 2,
+            "smem_sites_bank_conflicts": 1,
+            "sites": [
+                {"pc": 100, "opcode": "STS", "max_way": 1, "excess_wavefronts": 0, "in_loop": True},
+                {"pc": 200, "opcode": "LDS", "max_way": 4, "excess_wavefronts": 3, "in_loop": True},
+            ],
+            "stats": {"lds_32": 1, "lds_64": 0, "lds_128": 0, "sts_32": 1, "sts_64": 0, "sts_128": 0},
+        }],
+    }
+    after_doc = {
+        "isa": "sass",
+        "kernels": [{
+            "name": "ssm_conv_long_token",
+            "smem_sites_total": 2,
+            "smem_sites_bank_conflicts": 1,
+            "sites": [
+                {"pc": 100, "opcode": "STS", "max_way": 2, "excess_wavefronts": 1, "in_loop": True},
+                {"pc": 200, "opcode": "LDS", "max_way": 1, "excess_wavefronts": 0, "in_loop": True},
+            ],
+            "stats": {"lds_32": 1, "lds_64": 0, "lds_128": 0, "sts_32": 1, "sts_64": 0, "sts_128": 0},
+        }],
+    }
+    rep = tc_cli.compare_ptx_reports(before_doc, after_doc)
+    assert rep["passed"] is False
+    k0 = rep["kernels"][0]
+    assert k0["store_regression"] is True
+    assert k0["load_regression"] is False
+    assert k0["status"] == "STORE_REGRESSION"
