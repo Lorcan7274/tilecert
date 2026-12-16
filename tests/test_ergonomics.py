@@ -252,7 +252,7 @@ def _run_action_audit_step(tmp_path: Path, env_overrides: dict) -> tuple[subproc
         "INPUT_ARCH": "auto",
         "INPUT_BASELINE": "",
         "INPUT_SARIF_OUTPUT": str(tmp_path / "action.sarif"),
-        "INPUT_VERSION": "v0.3.0",
+        "INPUT_VERSION": "v0.4.0",
         "INPUT_SUGGEST_FIX": "true",
         "INPUT_STRICT": "false",
         "INPUT_HOT_ONLY": "false",

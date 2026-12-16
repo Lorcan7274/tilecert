@@ -30,9 +30,9 @@ inputs:
     required: false
     default: 'false'
   version:
-    description: 'TileCert release version tag to download (e.g. v0.3.0 or latest)'
+    description: 'TileCert release version tag to download (e.g. v0.4.0 or latest)'
     required: false
-    default: 'v0.3.0'
+    default: 'v0.4.0'
   binary-path:
     description: 'Optional path to a prebuilt tilecert-lean executable (skips release download; useful for local/self-test)'
     required: false
@@ -127,7 +127,7 @@ runs:
             REQ_VER="latest"
           fi
           if ! [[ "$REQ_VER" =~ ^(latest|v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?)$ ]]; then
-            echo "::error::Invalid TileCert version '${REQ_VER}' (expected 'latest' or semver tag like 'v0.3.0')."
+            echo "::error::Invalid TileCert version '${REQ_VER}' (expected 'latest' or semver tag like 'v0.4.0')."
             exit 2
           fi
           INSTALL_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/tilecert-lean-${REQ_VER}-XXXXXX")"
