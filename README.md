@@ -141,6 +141,10 @@ make build && make test && make oracles
 - MLC Community, [*What Must We Trust? How TxVerify Uses a Core/Assumption Split to Formally Verify Production GPU Kernels at the PTX Level*](https://blog.mlc.ai/2026/11/24/what-must-we-trust-verifying-production-gpu-kernels-with-a-core-assumption-split)
 - MLC Community, [*Automated Checking of GPU Megakernels with Task Decomposition*](https://blog.mlc.ai/2026/12/14/automated-checking-of-gpu-megakernels-with-task-decomposition)
 
+## Acknowledgments
+
+Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GPU hardware-model validation and upstream kernel benchmarks with compute credits!
+
 ## Citation
 
 If you use TileCert or its silicon hardware models in research, please cite:

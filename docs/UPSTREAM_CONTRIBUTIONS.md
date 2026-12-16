@@ -2,6 +2,8 @@
 
 Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-16.
 
+Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GPU hardware-model validation and upstream kernel benchmarks with compute credits!
+
 | Repo | PR / Issue | Status | What it fixes |
 |---|---|---|---|
 | `Dao-AILab/quack` | [#288](https://github.com/Dao-AILab/quack/pull/288) | Merged | Fix Hadamard SMEM swizzle shift for `N=256` and `N=512` (1.22x faster at `N=256`, 1.06x at `N=512` on H100) |
@@ -13,6 +15,7 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
 | `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
 | `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Approved | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
+| `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Approved | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
 | `openxla/xla` | [#55644](https://github.com/openxla/xla/pull/55644) | Open | Bitpack GPU `TopK` KV pairs (`uint32_t`/`uint64_t`), remove `union` shuffle padding, and unroll `MergeTopKs` across CUDA & ROCm (`30,918 -> 0` spills, `2,416 B -> 0 B` stack, `-40%` to `-90%` SASS size, **27x to 67.7x faster** on H100 `bf16` `K=16`, 9.6x on `K=8`, 4.8x on `f32/u16`, 2.96x on `PartialOrder`, 1.74x on `f32/u32`, 0 spills on ROCm `gfx942`/`gfx950`) |
 | `openxla/xla` | [#55645](https://github.com/openxla/xla/pull/55645) | Open | Add 8-rank register fast path in `TwoShotAllReduceKernelImpl` Step 2 to eliminate 1 KiB local-memory stack spill while preserving rotated peer load order and deterministic rank-order reduction (`1,024 B -> 0 B` stack, 1.48x faster Step 2 on H100) |
 | `NVIDIA/TransformerEngine` | [#4108](https://github.com/NVIDIA/TransformerEngine/pull/4108) | Open | Guard `IVec staged[8]` with `sizeof(IType) < 4` in `group_block_scaled_2d_tma_kernel` to eliminate FP32 local-memory spills (`3.42M -> 0` sectors, +4.6% to +7.7% faster on H100, up to 2.90 TB/s) |
@@ -56,7 +59,6 @@ Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and 
 | `deepseek-ai/FlashMLA` | [#263](https://github.com/deepseek-ai/FlashMLA/pull/263) | Open | Fix 2-way SMEM bank conflict in SM100 sparse head64 `o_accum_buf` (1.33x faster on B200, saves 1 KiB SMEM) |
 | `deepseek-ai/FlashMLA` | [#266](https://github.com/deepseek-ai/FlashMLA/pull/266) | Open | Replace 32B-strided SMEM permute loop with diagonal 16B traversal in `permute_wv_proj_kernel` to eliminate `LDS.128`/`STS.128` bank conflicts (1.06x to 1.39x faster on H100, 0 extra regs/SMEM, bit-exact) |
 | `Dao-AILab/flash-attention` | [#3309](https://github.com/Dao-AILab/flash-attention/pull/3309) | Open | Fix Ampere SMEM swizzle parameters for FP32 bank conflicts and FP8 misaligned address faults |
-| `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Open | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
 | `HazyResearch/ThunderKittens` | [#225](https://github.com/HazyResearch/ThunderKittens/pull/225) | Open | Fix float row-major `shared_to_register` load/store for non-swizzled and 32B tiles |
 | `HazyResearch/ThunderKittens` | [#226](https://github.com/HazyResearch/ThunderKittens/pull/226) | Open | Fix OOB writes in `group::load`/`store` and indexing bugs in `st_subtile` |
 | `HazyResearch/ThunderKittens` | [#227](https://github.com/HazyResearch/ThunderKittens/pull/227) | Open | Fix `st_subtile` indexing and `copy()` in group shared tile maps |
