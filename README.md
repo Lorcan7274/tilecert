@@ -19,14 +19,6 @@ tilecert audit kernel.s --arch gfx950 --suggest-fix
 tilecert audit kernel.ttgir --suggest-fix
 ```
 
-Or use the standalone binary directly:
-
-```bash
-curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.4.2/tilecert-lean-linux-x86_64.tar.gz
-tar -xzf tilecert-lean-linux-x86_64.tar.gz
-./tilecert-lean audit-ptx kernel.ptx --arch sm_90a --suggest-fix --emit-cert Cert.lean
-```
-
 Example output:
 
 ```text
