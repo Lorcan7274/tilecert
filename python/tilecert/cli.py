@@ -100,6 +100,10 @@ template <typename T> __device__ __forceinline__ T __ldg(const T* p) { return *p
 _MINIMAL_CUDA_SHIM = (
     r"""
 #pragma once
+#if defined(__CUDA_ARCH__)
+#undef __FLOAT128__
+#undef __SIZEOF_FLOAT128__
+#endif
 #include <cstddef>
 #include <cstdint>
 #define CUDART_VERSION 12060
@@ -194,6 +198,10 @@ __device__ __forceinline__ void __syncwarp(unsigned int mask = 0xffffffffu) { as
 _MINIMAL_HIP_SHIM = (
     r"""
 #pragma once
+#if defined(__HIP_DEVICE_COMPILE__)
+#undef __FLOAT128__
+#undef __SIZEOF_FLOAT128__
+#endif
 #include <cstddef>
 #include <cstdint>
 #define __global__ __attribute__((global))
