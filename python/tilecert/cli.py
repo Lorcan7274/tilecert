@@ -835,7 +835,7 @@ def compile_cu_to_ptx(
                 if res.returncode == 0 and os.path.isfile(out_ptx):
                     return True, eff_arch, ""
                 last_err = (res.stderr or res.stdout).strip()
-                if "unsupported" in last_err and "gpu architecture" in last_err:
+                if ("unsupported" in last_err and "gpu architecture" in last_err) or "invalid target ID" in last_err:
                     unsupported_arch = True
                     break
             if not unsupported_arch:
@@ -1004,7 +1004,7 @@ def compile_hip_to_asm(
                 if res.returncode == 0 and os.path.isfile(out_s):
                     return True, eff_arch, ""
                 last_err = (res.stderr or res.stdout).strip()
-                if "unsupported" in last_err and "gpu architecture" in last_err:
+                if ("unsupported" in last_err and "gpu architecture" in last_err) or "invalid target ID" in last_err:
                     unsupported_arch = True
                     break
             if not unsupported_arch:
