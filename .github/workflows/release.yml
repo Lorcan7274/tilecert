@@ -183,6 +183,23 @@ jobs:
           assert d["files"][0]["kernels"][0]["conflict_sites"] == 0, d
           print("Smoke-test wheel audit SASS OK")
           ' "$SMOKE_DIR/sass.json"
+            # Verify CUDA shim + macOS Apple-Clang diagnostics against real host SDK headers
+            cat <<'CU' > "$SMOKE_DIR/smoke_stdlib.cu"
+          #include <cmath>
+          #include <cstdlib>
+          #include <vector>
+          #include <cuda_runtime.h>
+          __global__ void smoke_cu_k(float* out, int n) {
+            int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) out[i] = fminf(fmaxf(fabsf((float)abs(i)), 0.0f), 1.0f);
+          }
+          CU
+            if [ "$(uname -s)" = "Darwin" ]; then
+              CU_OUT="$("$SMOKE_DIR/venv/bin/tilecert" audit "$SMOKE_DIR/smoke_stdlib.cu" 2>&1 || true)"
+              echo "$CU_OUT"
+              echo "$CU_OUT" | grep -qv "cannot overload"
+              echo "$CU_OUT" | grep -qE "brew install llvm|OK|SUMMARY:"
+            fi
           )
 
       - name: Upload platform release artifacts

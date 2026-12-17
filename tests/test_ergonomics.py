@@ -471,11 +471,18 @@ def test_compile_error_formatting_and_darwin_llvm_priority(monkeypatch) -> None:
     )
     assert "AMDGPU backend" in hip_msg and "brew install llvm" in hip_msg
 
-    nv_msg = tc_cli._format_compile_error(
+    for sample in (
+        "error: unable to create target: 'No available targets are compatible with triple \"nvptx64-nvidia-cuda\"'",
         "error: unable to create target: 'No available targets are compatible with triple 'nvptx64-nvidia-cuda''",
-        "cuda",
+    ):
+        nv_msg = tc_cli._format_compile_error(sample, "cuda")
+        assert "NVPTX backend" in nv_msg and "brew install llvm" in nv_msg
+
+    hip_triple_msg = tc_cli._format_compile_error(
+        'error: unable to create target: \'No available targets are compatible with triple "amdgcn-amd-amdhsa"\'',
+        "hip",
     )
-    assert "NVPTX backend" in nv_msg and "brew install llvm" in nv_msg
+    assert "AMDGPU backend" in hip_triple_msg and "brew install llvm" in hip_triple_msg
 
     hdr_msg = tc_cli._format_compile_error(
         "allreduce.cu:1:10: fatal error: 'kittens.cuh' file not found",
@@ -512,17 +519,22 @@ def test_minimal_cuda_shim_covers_standalone_runtime_types(tmp_path: Path) -> No
     ):
         assert sym in shim, f"Missing {sym} in _MINIMAL_CUDA_SHIM"
 
-    # End-to-end compile test via clang++ shim when a CUDA-capable clang++ is available
+    # End-to-end compile test via clang++ shim when a CUDA-capable clang++ is available.
+    # Includes <cmath>, <cstdlib>, and <vector> to guard against __host__/__device__
+    # overload collisions with system headers (e.g. macOS SDK <math.h> / <_stdlib.h>).
     cu = tmp_path / "standalone_video.cu"
     cu.write_text(
+        "#include <cmath>\n"
+        "#include <cstdlib>\n"
+        "#include <vector>\n"
         "#include <cuda_runtime.h>\n"
         "__constant__ float mat[4];\n"
         "__global__ void conv_k(uint8_t* dst, const uint8_t* src, int n) {\n"
         "  int x = blockIdx.x * blockDim.x + threadIdx.x;\n"
         "  if (x < n) {\n"
         "    uchar2 p{0, src[x]};\n"
-        "    float v = fminf(fmaxf((float)p.y, 0.0f), 255.0f);\n"
-        "    dst[x] = (uint8_t)v;\n"
+        "    float v = fminf(fmaxf(fabsf((float)p.y), 0.0f), 255.0f);\n"
+        "    dst[x] = (uint8_t)(v + (float)abs(x & 1));\n"
         "  }\n"
         "}\n"
         "int ver() { return CUDART_VERSION; }\n"

@@ -142,10 +142,10 @@ template <typename T>
 __host__ inline cudaError_t cudaMemcpyToSymbol(const T&, const void*, size_t, size_t = 0, cudaMemcpyKind = cudaMemcpyHostToDevice) { return cudaSuccess; }
 template <typename T>
 __host__ inline cudaError_t cudaMemcpyToSymbolAsync(const T&, const void*, size_t, size_t = 0, cudaMemcpyKind = cudaMemcpyHostToDevice, cudaStream_t = nullptr) { return cudaSuccess; }
-__device__ __host__ __forceinline__ float fminf(float a, float b) { return a < b ? a : b; }
-__device__ __host__ __forceinline__ float fmaxf(float a, float b) { return a > b ? a : b; }
-__device__ __host__ __forceinline__ float fabsf(float a) { return a < 0.0f ? -a : a; }
-__device__ __host__ __forceinline__ int abs(int a) { return a < 0 ? -a : a; }
+__device__ __forceinline__ float fminf(float a, float b) { return a < b ? a : b; }
+__device__ __forceinline__ float fmaxf(float a, float b) { return a > b ? a : b; }
+__device__ __forceinline__ float fabsf(float a) { return a < 0.0f ? -a : a; }
+__device__ __forceinline__ int abs(int a) { return a < 0 ? -a : a; }
 __device__ __forceinline__ unsigned int __tc_tidx() { unsigned int r; asm("mov.u32 %0, %%tid.x;" : "=r"(r)); return r; }
 __device__ __forceinline__ unsigned int __tc_tidy() { unsigned int r; asm("mov.u32 %0, %%tid.y;" : "=r"(r)); return r; }
 __device__ __forceinline__ unsigned int __tc_tidz() { unsigned int r; asm("mov.u32 %0, %%tid.z;" : "=r"(r)); return r; }
@@ -587,16 +587,18 @@ def _format_compile_error(err: str, target_kind: str) -> str:
     """Turn opaque Apple-Clang / missing-header diagnostics into concise actionable guidance."""
     if target_kind == "hip" and (
         "-amdgpu-internalize-symbols" in err
-        or "No available targets are compatible with triple 'amdgcn" in err
-        or "unknown target triple 'amdgcn" in err
+        or re.search(
+            r"(?:No available targets are compatible with triple|unknown target triple)\s+['\"]amdgcn",
+            err,
+        )
     ):
         return (
             "clang++ does not include the AMDGPU backend (Apple Clang omits GPU targets); "
             "install Homebrew LLVM (`brew install llvm`) or ROCm `hipcc` to compile .hip files."
         )
-    if target_kind == "cuda" and (
-        "No available targets are compatible with triple 'nvptx" in err
-        or "unknown target triple 'nvptx" in err
+    if target_kind == "cuda" and re.search(
+        r"(?:No available targets are compatible with triple|unknown target triple)\s+['\"]nvptx",
+        err,
     ):
         return (
             "clang++ does not include the NVPTX backend (Apple Clang omits GPU targets); "
