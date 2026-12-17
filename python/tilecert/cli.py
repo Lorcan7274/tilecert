@@ -129,6 +129,7 @@ enum cudaMemcpyKind {
 struct cudaResourceDesc { int resType; };
 struct cudaTextureDesc { int addressMode[3]; int filterMode; int readMode; int normalizedCoords; };
 extern "C" {
+  unsigned __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = nullptr);
   int cudaConfigureCall(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = nullptr);
   cudaError_t cudaMalloc(void**, size_t);
   cudaError_t cudaFree(void*);
@@ -171,18 +172,79 @@ __device__ __forceinline__ void __syncwarp(unsigned int mask = 0xffffffffu) { as
 _MINIMAL_HIP_SHIM = (
     r"""
 #pragma once
+#include <cstddef>
+#include <cstdint>
 #define __global__ __attribute__((global))
 #define __device__ __attribute__((device))
 #define __host__ __attribute__((host))
 #define __shared__ __attribute__((shared))
 #define __constant__ __attribute__((constant))
 #define __forceinline__ __attribute__((always_inline)) inline
+struct dim3 {
+  unsigned int x, y, z;
+  __host__ __device__ constexpr dim3(unsigned int vx = 1, unsigned int vy = 1, unsigned int vz = 1) : x(vx), y(vy), z(vz) {}
+};
 struct __tc_dim3 { unsigned int x, y, z; };
+typedef struct ihipStream_t* hipStream_t;
+typedef struct ihipEvent_t* hipEvent_t;
+enum hipError_t { hipSuccess = 0 };
+enum hipMemcpyKind {
+  hipMemcpyHostToHost = 0,
+  hipMemcpyHostToDevice = 1,
+  hipMemcpyDeviceToHost = 2,
+  hipMemcpyDeviceToDevice = 3,
+  hipMemcpyDefault = 4
+};
+struct hipDeviceProp_t {
+  char name[256];
+  char gcnArchName[256];
+  int multiProcessorCount;
+  int warpSize;
+  size_t totalGlobalMem;
+};
+extern "C" {
+  unsigned __hipPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, hipStream_t stream = nullptr);
+  int hipConfigureCall(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, hipStream_t stream = nullptr);
+  hipError_t hipMalloc(void**, size_t);
+  hipError_t hipFree(void*);
+  hipError_t hipMemcpy(void*, const void*, size_t, hipMemcpyKind);
+  hipError_t hipMemcpyAsync(void*, const void*, size_t, hipMemcpyKind, hipStream_t = nullptr);
+  hipError_t hipMemset(void*, int, size_t);
+  hipError_t hipDeviceSynchronize(void);
+  hipError_t hipGetLastError(void);
+  const char* hipGetErrorString(hipError_t);
+  hipError_t hipEventCreate(hipEvent_t*);
+  hipError_t hipEventDestroy(hipEvent_t);
+  hipError_t hipEventRecord(hipEvent_t, hipStream_t = nullptr);
+  hipError_t hipEventSynchronize(hipEvent_t);
+  hipError_t hipEventElapsedTime(float*, hipEvent_t, hipEvent_t);
+  hipError_t hipGetDeviceProperties(hipDeviceProp_t*, int);
+  hipError_t hipSetDevice(int);
+}
+#define hipLaunchKernelGGL(kernelName, numblocks, numthreads, memperblock, streamId, ...) \
+  kernelName<<<numblocks, numthreads, memperblock, streamId>>>(__VA_ARGS__)
+__device__ __forceinline__ unsigned int __tc_hip_bdx() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned short*)((const char*)__builtin_amdgcn_dispatch_ptr() + 4)) : 64u; }
+__device__ __forceinline__ unsigned int __tc_hip_bdy() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned short*)((const char*)__builtin_amdgcn_dispatch_ptr() + 6)) : 1u; }
+__device__ __forceinline__ unsigned int __tc_hip_bdz() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned short*)((const char*)__builtin_amdgcn_dispatch_ptr() + 8)) : 1u; }
+__device__ __forceinline__ unsigned int __tc_hip_gdx() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned int*)((const char*)__builtin_amdgcn_dispatch_ptr() + 12)) / __tc_hip_bdx() : 1u; }
+__device__ __forceinline__ unsigned int __tc_hip_gdy() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned int*)((const char*)__builtin_amdgcn_dispatch_ptr() + 16)) / __tc_hip_bdy() : 1u; }
+__device__ __forceinline__ unsigned int __tc_hip_gdz() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned int*)((const char*)__builtin_amdgcn_dispatch_ptr() + 20)) / __tc_hip_bdz() : 1u; }
 #define threadIdx (__tc_dim3{__builtin_amdgcn_workitem_id_x(), __builtin_amdgcn_workitem_id_y(), __builtin_amdgcn_workitem_id_z()})
 #define blockIdx (__tc_dim3{__builtin_amdgcn_workgroup_id_x(), __builtin_amdgcn_workgroup_id_y(), __builtin_amdgcn_workgroup_id_z()})
+#define blockDim (__tc_dim3{__tc_hip_bdx(), __tc_hip_bdy(), __tc_hip_bdz()})
+#define gridDim (__tc_dim3{__tc_hip_gdx(), __tc_hip_gdy(), __tc_hip_gdz()})
+static constexpr int warpSize = 64;
 __device__ __forceinline__ void __syncthreads() { __builtin_amdgcn_s_barrier(); }
 """
     + _COMMON_VEC_SHIM
+)
+
+_HIP_STUB_HEADERS = (
+    "hip/hip_runtime.h",
+    "hip/hip_runtime_api.h",
+    "hip/hip_fp16.h",
+    "hip/hip_bf16.h",
+    "hip/hip_bfloat16.h",
 )
 
 _CUDA_STUB_HEADERS = (
@@ -821,22 +883,26 @@ def compile_hip_to_asm(
     if not clang_bin:
         return False, eff_arch, "neither hipcc nor clang++ found to compile .hip to AMDGPU assembly"
 
-    shim_path = out_s + ".hip_shim.h"
+    shim_dir = tempfile.mkdtemp(prefix="tilecert_hip_shim_")
+    shim_path = os.path.join(shim_dir, "__tc_hip_shim.h")
     Path(shim_path).write_text(_MINIMAL_HIP_SHIM)
+    for hdr in _HIP_STUB_HEADERS:
+        hdr_path = Path(os.path.join(shim_dir, hdr))
+        hdr_path.parent.mkdir(parents=True, exist_ok=True)
+        hdr_path.write_text("#pragma once\n")
     last_err = ""
     try:
         base_cmd = [
             clang_bin, "-x", "hip", "--cuda-device-only", "-S", "-O2",
             "-gline-tables-only", f"-std={std}", f"--offload-arch={eff_arch}",
         ] + inc_flags + def_flags + x_flags
-        for extra in ([], ["-nogpulib", "-nogpuinc", "-include", shim_path], ["-nogpulib", "-nogpuinc"]):
+        for extra in ([], ["-nogpulib", "-nogpuinc", "-I", shim_dir, "-include", shim_path], ["-nogpulib", "-nogpuinc"]):
             res = subprocess.run(base_cmd + extra + [hip_path, "-o", out_s], text=True, capture_output=True)
             if res.returncode == 0 and os.path.isfile(out_s):
                 return True, eff_arch, ""
             last_err = (res.stderr or res.stdout).strip()
     finally:
-        if os.path.exists(shim_path):
-            os.unlink(shim_path)
+        shutil.rmtree(shim_dir, ignore_errors=True)
     if hipcc_err:
         return False, eff_arch, _format_compile_error(f"hipcc failed:\n{hipcc_err}\nclang++ fallback failed:\n{last_err}", "hip")
     return False, eff_arch, _format_compile_error(last_err, "hip")

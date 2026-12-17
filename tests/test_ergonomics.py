@@ -553,6 +553,28 @@ def test_minimal_cuda_shim_covers_standalone_runtime_types(tmp_path: Path) -> No
     assert ok, err
     assert ".entry" in out_ptx.read_text()
 
+    # Standalone HIP compile test with #include <hip/hip_runtime.h> + hipLaunchKernelGGL
+    hip = tmp_path / "standalone_hbm.hip"
+    hip.write_text(
+        "#include <hip/hip_runtime.h>\n"
+        "#include <vector>\n"
+        "__global__ void copy_k(const float* src, float* dst, size_t n) {\n"
+        "  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;\n"
+        "  size_t stride = (size_t)gridDim.x * blockDim.x;\n"
+        "  for (size_t i = idx; i < n; i += stride) dst[i] = src[i];\n"
+        "}\n"
+        "void launch_hip(const float* a, float* b, size_t n) {\n"
+        "  hipLaunchKernelGGL(copy_k, dim3(64), dim3(256), 0, 0, a, b, n);\n"
+        "  hipDeviceSynchronize();\n"
+        "}\n"
+    )
+    out_s = tmp_path / "standalone_hbm.s"
+    ok_h, _arch_h, err_h = tc_cli.compile_hip_to_asm(str(hip), str(out_s), arch="gfx942", compiler="clang")
+    if not ok_h and ("AMDGPU backend" in err_h or "not found" in err_h):
+        pytest.skip(f"clang++ without AMDGPU backend: {err_h}")
+    assert ok_h, err_h
+    assert "copy_k" in out_s.read_text()
+
 
 def test_compiler_lowered_ownership_tagging_and_user_only_filter(tmp_path: Path) -> None:
     # 1. Create a fake autotuned Triton Python kernel with tl.sum() on line 5
