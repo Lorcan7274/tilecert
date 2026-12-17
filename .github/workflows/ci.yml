@@ -89,6 +89,7 @@ jobs:
           tilecert check --sf nvfp4 --mn 128 --k 256
           tilecert optimize --layout "Layout<(8,128),(128,1)>" --arch sm90 --width b128
           tilecert optimize --rows 64 --cols 64 --elem-bytes 2 --arch gfx950 --width b128
+          python3 scripts/smoke_cli_e2e.py --tilecert tilecert --mode full
 
       - name: Create GitHub Action smoke fixtures
         run: |

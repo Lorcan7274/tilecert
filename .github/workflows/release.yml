@@ -77,6 +77,7 @@ jobs:
           REF_FULL: ${{ github.ref }}
         run: |
           set -euo pipefail
+          REPO_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           cp "dist/release/tilecert-lean-${TARGET_ID}.tar.gz" dist/release/*.whl "$SMOKE_DIR/"
@@ -183,22 +184,18 @@ jobs:
           assert d["files"][0]["kernels"][0]["conflict_sites"] == 0, d
           print("Smoke-test wheel audit SASS OK")
           ' "$SMOKE_DIR/sass.json"
-            # Verify CUDA shim + macOS Apple-Clang diagnostics against real host SDK headers
-            cat <<'CU' > "$SMOKE_DIR/smoke_stdlib.cu"
-          #include <cmath>
-          #include <cstdlib>
-          #include <vector>
-          #include <cuda_runtime.h>
-          __global__ void smoke_cu_k(float* out, int n) {
-            int i = blockIdx.x * blockDim.x + threadIdx.x;
-            if (i < n) out[i] = fminf(fmaxf(fabsf((float)abs(i)), 0.0f), 1.0f);
-          }
-          CU
+            # Full cross-platform CLI torture smoke test (real .cu/.hip/directory/ISA workflows)
             if [ "$(uname -s)" = "Darwin" ]; then
-              CU_OUT="$("$SMOKE_DIR/venv/bin/tilecert" audit "$SMOKE_DIR/smoke_stdlib.cu" 2>&1 || true)"
-              echo "$CU_OUT"
-              echo "$CU_OUT" | grep -qv "cannot overload"
-              echo "$CU_OUT" | grep -qE "brew install llvm|OK|SUMMARY:"
+              python3 "$REPO_DIR/scripts/smoke_cli_e2e.py" --tilecert "$SMOKE_DIR/venv/bin/tilecert" --mode apple-clang
+              if [ ! -x /opt/homebrew/opt/llvm/bin/clang++ ]; then
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+              fi
+              python3 "$REPO_DIR/scripts/smoke_cli_e2e.py" --tilecert "$SMOKE_DIR/venv/bin/tilecert" --mode full
+            else
+              if ! command -v clang++ >/dev/null 2>&1; then
+                sudo apt-get update -qq && sudo apt-get install -y -qq clang
+              fi
+              python3 "$REPO_DIR/scripts/smoke_cli_e2e.py" --tilecert "$SMOKE_DIR/venv/bin/tilecert" --mode full
             fi
           )
 
