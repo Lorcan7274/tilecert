@@ -1137,6 +1137,20 @@ def _run_lean_audit(
 
 _TRITON_REDUCE_TOKENS = ("tl.sum(", "tl.max(", "tl.min(", "tl.reduce(", "tl.cumsum(", "tl.associative_scan(")
 _TRITON_LAYOUT_TOKENS = ("tl.trans(", "tl.dot(", "tl.reshape(", "tl.view(", "tl.permute(")
+_TRITON_KERNEL_PREFIXES = (
+    "triton_poi_",
+    "triton_red_",
+    "triton_per_",
+    "triton_tem_",
+    "triton_unk_",
+    "_triton_",
+    "__triton_",
+)
+_CDNA4_NARROW_LDS_RE = re.compile(
+    r"^ds_(?:read|write)2?_(?:b32|u16|i16|b16|u8|i8|b8)(?:_d16(?:_hi)?)?$"
+)
+_TRITON_DWARF_PY_RE = re.compile(r'\.file\s+\d+[^\n"]*?"[^"\n]+\.py"')
+_TRITON_META_RE = re.compile(r"(?:triton_(?:poi|red|per|tem|unk)_|triton/language/|triton_version)", re.I)
 
 
 def _read_py_source_cached(path: str, cache: Dict[str, Optional[List[str]]]) -> Optional[List[str]]:
@@ -1153,22 +1167,87 @@ def _read_py_source_cached(path: str, cache: Dict[str, Optional[List[str]]]) -> 
     return None
 
 
+def _detect_triton_artifact_provenance(
+    source_path: str,
+    artifact_path: str,
+    prog: str = "tilecert audit",
+) -> Optional[str]:
+    """Detect whether an audited compiled artifact (.cubin/.hsaco/.ptx/.s/.amdgcn) originated
+    from Triton / TorchInductor lowering, even when DWARF line info is stripped.
+    """
+    low_src = source_path.lower()
+    if low_src.endswith((".cu", ".cuh", ".hip", ".cpp", ".cc", ".cxx", ".h", ".hpp")):
+        return None
+    if prog == "tilecert audit-triton":
+        return "triton-binary-lowering"
+    try:
+        sp = Path(source_path)
+        parent = sp.parent
+        stem = sp.stem
+        # Sibling Triton cache/dump artifacts (.ttgir/.ttir or Triton metadata JSON)
+        if any((parent / f"{stem}{ext}").is_file() for ext in (".ttgir", ".ttir")):
+            return "triton-binary-lowering"
+        meta_json = parent / f"{stem}.json"
+        if meta_json.is_file():
+            try:
+                meta = json.loads(meta_json.read_text(encoding="utf-8", errors="replace")[:8192])
+                if isinstance(meta, dict) and (
+                    "triton_version" in meta
+                    or ("num_warps" in meta and "num_stages" in meta and "hash" in meta)
+                ):
+                    return "triton-binary-lowering"
+            except (OSError, json.JSONDecodeError):
+                pass
+    except OSError:
+        pass
+    try:
+        if artifact_path and os.path.isfile(artifact_path):
+            head = Path(artifact_path).read_text(encoding="utf-8", errors="replace")[:65536]
+            if _TRITON_DWARF_PY_RE.search(head) or _TRITON_META_RE.search(head):
+                return "triton-binary-lowering"
+    except OSError:
+        pass
+    return None
+
+
+def _is_cdna4_narrow_2way_conflict(arch: str, site: Dict[str, Any]) -> bool:
+    """True when a site matches the CDNA4 (gfx950) 64-vs-32-bank <=32-bit LDS lowering bug."""
+    arch_l = (arch or "").lower()
+    if arch_l not in ("cdna4", "gfx950"):
+        return False
+    op = str(site.get("opcode") or "").lower()
+    mw = site.get("max_way")
+    return mw == 2 and bool(_CDNA4_NARROW_LDS_RE.match(op))
+
+
 def _classify_site_ownership(
     subcmd: str,
     site: Dict[str, Any],
     py_cache: Dict[str, Optional[List[str]]],
+    *,
+    kernel_name: str = "",
+    arch: str = "",
+    artifact_provenance: Optional[str] = None,
 ) -> Tuple[str, Optional[str]]:
     """Classify a bank-conflict site as `user-layout` vs `compiler-lowered`.
 
     CUDA/HIP/C++ shared-memory layouts are owned by the kernel author (`user-layout`).
-    Conflicts attributed to `.ttgir` shared allocs or lowered PTX/AMDGPU/SASS with a `.py`
-    DWARF source file come from compiler-synthesized shared/LDS layouts (Triton/TorchInductor)
-    where the user cannot directly pad or swizzle the scratch buffer (`compiler-lowered`).
+    Conflicts attributed to `.ttgir` shared allocs, `.py` DWARF debug info, TorchInductor
+    kernel prefixes, or Triton binary/cache artifacts come from compiler-synthesized
+    shared/LDS layouts where the user cannot directly pad or swizzle the scratch buffer
+    (`compiler-lowered`). On CDNA4 (`gfx950`), 2-way `<=32-bit` Triton LDS conflicts are
+    further tagged `cdna4-32bank` to flag Triton's 64-vs-32 effective bank lowering mismatch.
     """
     if subcmd == "audit-ttgir":
         return ("compiler-lowered", "triton-ttgir-alloc")
+
+    own: str = "user-layout"
+    reason: Optional[str] = None
+
     sf = site.get("source_file")
+    k_low = (kernel_name or "").lower()
     if isinstance(sf, str) and sf.lower().endswith(".py"):
+        own = "compiler-lowered"
         reason = "triton-dsl-lowering"
         lines = _read_py_source_cached(sf, py_cache)
         sl = site.get("source_line")
@@ -1181,11 +1260,26 @@ def _classify_site_ownership(
                     reason = "triton-layout-lowering"
             if any("@triton.autotune" in ln or "triton.autotune(" in ln for ln in lines):
                 reason = f"{reason}+autotuned"
-        return ("compiler-lowered", reason)
-    return ("user-layout", None)
+    elif any(k_low.startswith(pfx) for pfx in _TRITON_KERNEL_PREFIXES):
+        own = "compiler-lowered"
+        reason = "torchinductor-triton-lowering"
+    elif artifact_provenance:
+        own = "compiler-lowered"
+        reason = artifact_provenance
+
+    if own == "compiler-lowered" and _is_cdna4_narrow_2way_conflict(arch, site):
+        reason = "triton-cdna4-32bank-lowering" if reason in (None, "triton-binary-lowering") else f"{reason}+cdna4-32bank"
+
+    return (own, reason)
 
 
-def _annotate_ownership(subcmd: str, json_obj: Dict[str, Any]) -> None:
+def _annotate_ownership(
+    subcmd: str,
+    json_obj: Dict[str, Any],
+    *,
+    artifact_provenance: Optional[str] = None,
+    sarif_obj: Optional[Dict[str, Any]] = None,
+) -> None:
     """Stamp `ownership` (`user-layout` | `compiler-lowered`) onto conflicting sites and counts."""
     py_cache: Dict[str, Optional[List[str]]] = {}
     if subcmd == "audit-ttgir":
@@ -1205,9 +1299,12 @@ def _annotate_ownership(subcmd: str, json_obj: Dict[str, Any]) -> None:
         json_obj["compiler_lowered_conflicts"] = c_cnt
         return
 
+    site_own_by_kpc: Dict[Tuple[str, int], Tuple[str, Optional[str]]] = {}
     for k in json_obj.get("kernels") or []:
         if not isinstance(k, dict):
             continue
+        kname = str(k.get("name") or "")
+        karch = str(k.get("arch") or "")
         sites = (
             k.get("smem_site_reports") or k.get("sites") or []
             if subcmd in ("audit-ptx", "audit-sass")
@@ -1216,16 +1313,42 @@ def _annotate_ownership(subcmd: str, json_obj: Dict[str, Any]) -> None:
         u_cnt = c_cnt = 0
         for s in sites:
             if isinstance(s, dict) and not s.get("bank_conflict_free", True) and s.get("impact_tier") != "likely-ptxas-fused":
-                own, reason = _classify_site_ownership(subcmd, s, py_cache)
+                own, reason = _classify_site_ownership(
+                    subcmd,
+                    s,
+                    py_cache,
+                    kernel_name=kname,
+                    arch=karch,
+                    artifact_provenance=artifact_provenance,
+                )
                 s["ownership"] = own
                 if reason:
                     s["ownership_reason"] = reason
+                pc = s.get("pc")
+                if isinstance(pc, int):
+                    site_own_by_kpc[(kname, pc)] = (own, reason)
                 if own == "compiler-lowered":
                     c_cnt += 1
                 else:
                     u_cnt += 1
         k["user_layout_conflicts"] = u_cnt
         k["compiler_lowered_conflicts"] = c_cnt
+
+    if isinstance(sarif_obj, dict) and site_own_by_kpc:
+        for run in sarif_obj.get("runs") or []:
+            if not isinstance(run, dict):
+                continue
+            for res in run.get("results") or []:
+                if not isinstance(res, dict):
+                    continue
+                props = res.setdefault("properties", {})
+                kname = str(props.get("kernel") or "")
+                pc = props.get("pc")
+                if isinstance(pc, int) and (kname, pc) in site_own_by_kpc:
+                    own, reason = site_own_by_kpc[(kname, pc)]
+                    props["ownership"] = own
+                    if reason:
+                        props["ownership_reason"] = reason
 
 
 def _print_lean_summary(
@@ -2061,7 +2184,8 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                     for k in j_obj.get("kernels") or []:
                         if isinstance(k, dict) and k.get("name") in sass_ops:
                             k["sass_smem_ops"] = sass_ops[k["name"]]
-                _annotate_ownership(subcmd, j_obj)
+                art_prov = _detect_triton_artifact_provenance(fpath, artifact_path, prog=prog)
+                _annotate_ownership(subcmd, j_obj, artifact_provenance=art_prov, sarif_obj=s_obj)
                 all_json.append(j_obj)
                 for k in j_obj.get("kernels") or []:
                     if isinstance(k, dict):

@@ -654,3 +654,78 @@ def test_compiler_lowered_ownership_tagging_and_user_only_filter(tmp_path: Path)
     uk0 = json.loads(j_user.read_text())["files"][0]["kernels"][0]
     assert uk0["user_layout_conflicts"] == 2
     assert uk0["compiler_lowered_conflicts"] == 0
+
+
+def test_stripped_binary_and_cdna4_triton_lowering_attribution(tmp_path: Path) -> None:
+    import tilecert.cli as tc_cli
+
+    # 1. Stripped PTX with TorchInductor kernel prefix (no .py DWARF info)
+    inductor_ptx = tmp_path / "inductor_stripped.ptx"
+    inductor_ptx.write_text(
+        CONFLICT_PTX.replace("stride128_conflict", "triton_red_fused_sum_0")
+        .replace('.file 1 "demo_kernel.cu"\n', "")
+        .replace(".loc 1 42 5\n", "")
+    )
+    j_ind = tmp_path / "ind.json"
+    r_ind = subprocess.run(
+        [PY, "-m", "tilecert", "audit", str(inductor_ptx), "--arch", "sm_90a", "--json", str(j_ind)],
+        text=True, capture_output=True, check=True,
+    )
+    assert "[compiler-lowered: torchinductor-triton-lowering]" in r_ind.stdout
+    ik0 = json.loads(j_ind.read_text())["files"][0]["kernels"][0]
+    assert ik0["compiler_lowered_conflicts"] == 2
+    assert ik0["user_layout_conflicts"] == 0
+
+    # 2. Stripped PTX with sibling Triton cache .ttgir file (no .py DWARF, arbitrary kernel name)
+    cache_dir = tmp_path / "triton_cache"
+    cache_dir.mkdir()
+    (cache_dir / "solve_tril.ttgir").write_text("// stub triton ttgir\n")
+    cache_ptx = cache_dir / "solve_tril.ptx"
+    cache_ptx.write_text(
+        CONFLICT_PTX.replace('.file 1 "demo_kernel.cu"\n', "").replace(".loc 1 42 5\n", "")
+    )
+    j_cache = tmp_path / "cache.json"
+    r_cache = subprocess.run(
+        [PY, "-m", "tilecert", "audit", str(cache_ptx), "--arch", "sm_90a", "--json", str(j_cache)],
+        text=True, capture_output=True, check=True,
+    )
+    assert "[compiler-lowered: triton-binary-lowering]" in r_cache.stdout
+    ck0 = json.loads(j_cache.read_text())["files"][0]["kernels"][0]
+    assert ck0["compiler_lowered_conflicts"] == 2
+
+    # 3. CDNA4 (gfx950) 2-way <=32-bit Triton LDS conflict gets explicit triton-cdna4-32bank-lowering tag,
+    #    while b128 or user-layout HIP kernels do NOT.
+    cdna4_doc = {
+        "kernels": [
+            {
+                "name": "solve_tril_16x16_kernel",
+                "arch": "cdna4",
+                "lds_site_reports": [
+                    {"pc": 10, "opcode": "ds_read_b32", "bank_conflict_free": False, "max_way": 2},
+                    {"pc": 20, "opcode": "ds_read_b128", "bank_conflict_free": False, "max_way": 2},
+                ],
+            }
+        ]
+    }
+    tc_cli._annotate_ownership("audit-amdgpu", cdna4_doc, artifact_provenance="triton-binary-lowering")
+    r0, r1 = cdna4_doc["kernels"][0]["lds_site_reports"]
+    assert r0["ownership"] == "compiler-lowered"
+    assert r0["ownership_reason"] == "triton-cdna4-32bank-lowering"
+    assert r1["ownership"] == "compiler-lowered"
+    assert r1["ownership_reason"] == "triton-binary-lowering"
+
+    # Control: user HIP kernel on CDNA4 with 2-way ds_read_b32 stays user-layout
+    hip_doc = {
+        "kernels": [
+            {
+                "name": "my_hip_kernel",
+                "arch": "cdna4",
+                "lds_site_reports": [
+                    {"pc": 10, "opcode": "ds_read_b32", "bank_conflict_free": False, "max_way": 2},
+                ],
+            }
+        ]
+    }
+    tc_cli._annotate_ownership("audit-amdgpu", hip_doc, artifact_provenance=None)
+    assert hip_doc["kernels"][0]["lds_site_reports"][0]["ownership"] == "user-layout"
+    assert "ownership_reason" not in hip_doc["kernels"][0]["lds_site_reports"][0]
