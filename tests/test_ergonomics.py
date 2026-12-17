@@ -575,6 +575,18 @@ def test_minimal_cuda_shim_covers_standalone_runtime_types(tmp_path: Path) -> No
     assert ok_h, err_h
     assert "copy_k" in out_s.read_text()
 
+    # If a .hip file fails after including <hip/hip_runtime.h>, report the real error
+    # (never clobber it with a trailing no-shim retry saying 'hip/hip_runtime.h' not found).
+    bad_hip = tmp_path / "missing_sym.hip"
+    bad_hip.write_text(
+        "#include <hip/hip_runtime.h>\n"
+        "__global__ void bad_k() { __totally_unknown_hip_symbol__(); }\n"
+    )
+    ok_bad, _arch_bad, err_bad = tc_cli.compile_hip_to_asm(str(bad_hip), str(tmp_path / "bad.s"), arch="gfx942", compiler="clang")
+    assert not ok_bad
+    assert "__totally_unknown_hip_symbol__" in err_bad
+    assert "hip/hip_runtime.h" not in err_bad
+
 
 def test_compiler_lowered_ownership_tagging_and_user_only_filter(tmp_path: Path) -> None:
     # 1. Create a fake autotuned Triton Python kernel with tl.sum() on line 5

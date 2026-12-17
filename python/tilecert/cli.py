@@ -896,7 +896,7 @@ def compile_hip_to_asm(
             clang_bin, "-x", "hip", "--cuda-device-only", "-S", "-O2",
             "-gline-tables-only", f"-std={std}", f"--offload-arch={eff_arch}",
         ] + inc_flags + def_flags + x_flags
-        for extra in ([], ["-nogpulib", "-nogpuinc", "-I", shim_dir, "-include", shim_path], ["-nogpulib", "-nogpuinc"]):
+        for extra in ([], ["-nogpulib", "-nogpuinc"], ["-nogpulib", "-nogpuinc", "-I", shim_dir, "-include", shim_path]):
             res = subprocess.run(base_cmd + extra + [hip_path, "-o", out_s], text=True, capture_output=True)
             if res.returncode == 0 and os.path.isfile(out_s):
                 return True, eff_arch, ""
