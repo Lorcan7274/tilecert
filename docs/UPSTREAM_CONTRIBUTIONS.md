@@ -1,6 +1,6 @@
 # Upstream Contributions
 
-Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-16.
+Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-17.
 
 Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GPU hardware-model validation and upstream kernel benchmarks with compute credits!
 
@@ -16,6 +16,11 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
 | `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Approved | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
 | `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Approved | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
+| `triton-lang/triton` | [#13292](https://github.com/triton-lang/triton/pull/13292) | Approved | Use 32 effective LDS banks for `<=32-bit` ops on AMD CDNA4 (`gfx950`, `-80.0%` `SQ_LDS_BANK_CONFLICT` on `solve_tril`, 1.02x to 1.03x faster on MI350X) |
+| `NVIDIA/TensorRT-LLM` | [#24178](https://github.com/NVIDIA/TensorRT-LLM/pull/24178) | Approved | Clamp SMEM swizzle width for `tileK=32`/`tileN=32` in Mamba2 `selectiveScan` (`bmmchunk.h`/`chunkscan.h`) to eliminate `ldmatrix` bank conflicts (1.02x to 1.19x faster on H100, bit-exact) |
+| `ggml-org/llama.cpp` | [#34263](https://github.com/ggml-org/llama.cpp/pull/34263) | Approved | Pad `ssm_conv_long_token_f32` SMEM row stride to odd with conflict-free store order (eliminates load & store bank conflicts, 1.18x faster on H100 at `d_conv=9`) |
+| `ROCm/rocm-libraries` | [#18040](https://github.com/ROCm/rocm-libraries/pull/18040) | Open | Use padded transpose-load LDS descriptors in `ck_tile` universal GEMM on `gfx950` (-70.7% to -89.8% `SQ_LDS_BANK_CONFLICT`, +6.7% to +43.6% TFLOPS on MI350X, less LDS) |
+| `nerfstudio-project/gsplat` | [#1117](https://github.com/nerfstudio-project/gsplat/pull/1117) | Open | Pad SH SMEM stride (`48 -> 52`) with 2D staging in FP32 `assemble_proj_features_kernel` to eliminate 4-way bank conflicts (1.03x to 1.21x faster on H100, bit-exact) |
 | `openxla/xla` | [#55644](https://github.com/openxla/xla/pull/55644) | Open | Bitpack GPU `TopK` KV pairs (`uint32_t`/`uint64_t`), remove `union` shuffle padding, and unroll `MergeTopKs` across CUDA & ROCm (`30,918 -> 0` spills, `2,416 B -> 0 B` stack, `-40%` to `-90%` SASS size, **27x to 67.7x faster** on H100 `bf16` `K=16`, 9.6x on `K=8`, 4.8x on `f32/u16`, 2.96x on `PartialOrder`, 1.74x on `f32/u32`, 0 spills on ROCm `gfx942`/`gfx950`) |
 | `NVIDIA/TransformerEngine` | [#4108](https://github.com/NVIDIA/TransformerEngine/pull/4108) | Open | Guard `IVec staged[8]` with `sizeof(IType) < 4` in `group_block_scaled_2d_tma_kernel` to eliminate FP32 local-memory spills (`3.42M -> 0` sectors, +4.6% to +7.7% faster on H100, up to 2.90 TB/s) |
 | `NVIDIA/cuvs` | [#3180](https://github.com/NVIDIA/cuvs/pull/3180) | Open | Fix out-of-bounds SMEM read and shift UB in `compress_to_bits_kernel` and drop unused SMEM staging (1.2x to 7.25x faster on H100) |
@@ -57,7 +62,6 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `flashinfer-ai/flashinfer` | [#10422](https://github.com/flashinfer-ai/flashinfer/pull/10422) | Open | Fix SM100 FMHA idle-CTA scheduler, `correction_empty` sync, and MLA `split_kv` bound |
 | `flashinfer-ai/flashinfer` | [#10423](https://github.com/flashinfer-ai/flashinfer/pull/10423) | Open | Fix `sm_120` NVFP4 causal tail mask, `store_zero` LSE guard, and MoE release barrier |
 | `flashinfer-ai/flashinfer` | [#10453](https://github.com/flashinfer-ai/flashinfer/pull/10453) | Open | Replace invalid `cute.make_swizzle(4, 3, 3)` calls in `sm_103a` `cake_mxfp4_situ_moe` |
-| `ggml-org/llama.cpp` | [#34263](https://github.com/ggml-org/llama.cpp/pull/34263) | Open | Pad `ssm_conv_long_token_f32` SMEM row stride to odd (97.7% fewer load conflicts, 1.18x faster on H100) |
 | `deepseek-ai/FlashMLA` | [#263](https://github.com/deepseek-ai/FlashMLA/pull/263) | Open | Fix 2-way SMEM bank conflict in SM100 sparse head64 `o_accum_buf` (1.33x faster on B200, saves 1 KiB SMEM) |
 | `deepseek-ai/FlashMLA` | [#266](https://github.com/deepseek-ai/FlashMLA/pull/266) | Open | Replace 32B-strided SMEM permute loop with diagonal 16B traversal in `permute_wv_proj_kernel` to eliminate `LDS.128`/`STS.128` bank conflicts (1.06x to 1.39x faster on H100, 0 extra regs/SMEM, bit-exact) |
 | `Dao-AILab/flash-attention` | [#3309](https://github.com/Dao-AILab/flash-attention/pull/3309) | Open | Fix Ampere SMEM swizzle parameters for FP32 bank conflicts and FP8 misaligned address faults |
