@@ -621,6 +621,35 @@ def _clang_candidates() -> Tuple[str, ...]:
     return ("clang++", "clang++-19", "clang++-18", "clang++-17", "/opt/rocm/llvm/bin/clang++")
 
 
+_DARWIN_SDK_FLAGS_CACHE: Optional[List[str]] = None
+
+
+def _darwin_sdk_flags() -> List[str]:
+    """Return ['-isysroot', sdk_path] on macOS so Homebrew LLVM finds C SDK headers during HIP/CUDA device compiles."""
+    global _DARWIN_SDK_FLAGS_CACHE
+    if _DARWIN_SDK_FLAGS_CACHE is not None:
+        return list(_DARWIN_SDK_FLAGS_CACHE)
+    if sys.platform != "darwin":
+        _DARWIN_SDK_FLAGS_CACHE = []
+        return []
+    sdk = os.environ.get("SDKROOT", "").strip()
+    if not sdk or not os.path.isdir(sdk):
+        try:
+            r = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and os.path.isdir(r.stdout.strip()):
+                sdk = r.stdout.strip()
+        except Exception:
+            sdk = ""
+    flags: List[str] = []
+    if sdk:
+        flags.extend(["-isysroot", sdk])
+        usr_inc = os.path.join(sdk, "usr", "include")
+        if os.path.isdir(usr_inc):
+            flags.extend(["-idirafter", usr_inc])
+    _DARWIN_SDK_FLAGS_CACHE = flags
+    return list(_DARWIN_SDK_FLAGS_CACHE)
+
+
 _AUTO_TORCH_INC_CACHE: Optional[List[str]] = None
 
 
@@ -729,13 +758,14 @@ def compile_cu_to_ptx(
         Path(os.path.join(shim_dir, hdr)).write_text("#pragma once\n")
     arch_cands = [clang_arch] + ([clang_arch[:-1]] if clang_arch.endswith("a") else [])
     clang_x_flags = [f for f in x_flags if not f.startswith("--expt-")]
+    sdk_flags = [] if "-isysroot" in clang_x_flags else _darwin_sdk_flags()
     last_err = ""
     try:
         for ca in arch_cands:
             base_cmd = [
                 clang_bin, "-x", "cuda", "--cuda-device-only", "-S", "-O2",
                 "-gline-tables-only", f"-std={std}", f"--cuda-gpu-arch={ca}",
-            ] + inc_flags + def_flags + clang_x_flags
+            ] + sdk_flags + inc_flags + def_flags + clang_x_flags
             for extra in ([], ["-nocudalib", "-nocudainc", "-I", shim_dir, "-include", shim_path]):
                 res = subprocess.run(base_cmd + extra + [cu_path, "-o", out_ptx], text=True, capture_output=True)
                 if res.returncode == 0 and os.path.isfile(out_ptx):
@@ -890,12 +920,13 @@ def compile_hip_to_asm(
         hdr_path = Path(os.path.join(shim_dir, hdr))
         hdr_path.parent.mkdir(parents=True, exist_ok=True)
         hdr_path.write_text("#pragma once\n")
+    sdk_flags = [] if "-isysroot" in x_flags else _darwin_sdk_flags()
     last_err = ""
     try:
         base_cmd = [
             clang_bin, "-x", "hip", "--cuda-device-only", "-S", "-O2",
             "-gline-tables-only", f"-std={std}", f"--offload-arch={eff_arch}",
-        ] + inc_flags + def_flags + x_flags
+        ] + sdk_flags + inc_flags + def_flags + x_flags
         for extra in ([], ["-nogpulib", "-nogpuinc"], ["-nogpulib", "-nogpuinc", "-I", shim_dir, "-include", shim_path]):
             res = subprocess.run(base_cmd + extra + [hip_path, "-o", out_s], text=True, capture_output=True)
             if res.returncode == 0 and os.path.isfile(out_s):
