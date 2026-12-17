@@ -103,6 +103,11 @@ _MINIMAL_CUDA_SHIM = (
 #if defined(__CUDA_ARCH__)
 #undef __FLOAT128__
 #undef __SIZEOF_FLOAT128__
+#if !defined(__aarch64__) && defined(__linux__)
+typedef float __SVFloat32_t;
+typedef double __SVFloat64_t;
+typedef bool __SVBool_t;
+#endif
 #endif
 #include <cstddef>
 #include <cstdint>
@@ -201,6 +206,11 @@ _MINIMAL_HIP_SHIM = (
 #if defined(__HIP_DEVICE_COMPILE__)
 #undef __FLOAT128__
 #undef __SIZEOF_FLOAT128__
+#if !defined(__aarch64__) && defined(__linux__)
+typedef float __SVFloat32_t;
+typedef double __SVFloat64_t;
+typedef bool __SVBool_t;
+#endif
 #endif
 #include <cstddef>
 #include <cstdint>
@@ -659,7 +669,15 @@ def _clang_candidates() -> Tuple[str, ...]:
             "clang++-18",
             "clang++-17",
         )
-    return ("clang++", "clang++-19", "clang++-18", "clang++-17", "/opt/rocm/llvm/bin/clang++")
+    return (
+        "clang++-20",
+        "clang++-19",
+        "clang++-18",
+        "clang++-17",
+        "clang++-16",
+        "clang++",
+        "/opt/rocm/llvm/bin/clang++",
+    )
 
 
 _DARWIN_SDK_FLAGS_CACHE: Optional[List[str]] = None
@@ -798,6 +816,8 @@ def compile_cu_to_ptx(
     for hdr in _CUDA_STUB_HEADERS:
         Path(os.path.join(shim_dir, hdr)).write_text("#pragma once\n")
     arch_cands = [clang_arch] + ([clang_arch[:-1]] if clang_arch.endswith("a") else [])
+    if clang_arch not in ("sm_80", "sm_75", "sm_70"):
+        arch_cands.append("sm_80")
     clang_x_flags = [f for f in x_flags if not f.startswith("--expt-")]
     sdk_flags = [] if "-isysroot" in clang_x_flags else _darwin_sdk_flags()
     last_err = ""
@@ -807,11 +827,17 @@ def compile_cu_to_ptx(
                 clang_bin, "-x", "cuda", "--cuda-device-only", "-S", "-O2",
                 "-gline-tables-only", f"-std={std}", f"--cuda-gpu-arch={ca}",
             ] + sdk_flags + inc_flags + def_flags + clang_x_flags
+            unsupported_arch = False
             for extra in ([], ["-nocudalib", "-nocudainc", "-I", shim_dir, "-include", shim_path]):
                 res = subprocess.run(base_cmd + extra + [cu_path, "-o", out_ptx], text=True, capture_output=True)
                 if res.returncode == 0 and os.path.isfile(out_ptx):
                     return True, eff_arch, ""
                 last_err = (res.stderr or res.stdout).strip()
+                if "unsupported CUDA gpu architecture" in last_err:
+                    unsupported_arch = True
+                    break
+            if not unsupported_arch:
+                break
     finally:
         shutil.rmtree(shim_dir, ignore_errors=True)
     if nvcc_err:
@@ -962,17 +988,25 @@ def compile_hip_to_asm(
         hdr_path.parent.mkdir(parents=True, exist_ok=True)
         hdr_path.write_text("#pragma once\n")
     sdk_flags = [] if "-isysroot" in x_flags else _darwin_sdk_flags()
+    hip_arch_cands = [eff_arch] + (["gfx90a"] if eff_arch not in ("gfx90a", "gfx908") else [])
     last_err = ""
     try:
-        base_cmd = [
-            clang_bin, "-x", "hip", "--cuda-device-only", "-S", "-O2",
-            "-gline-tables-only", f"-std={std}", f"--offload-arch={eff_arch}",
-        ] + sdk_flags + inc_flags + def_flags + x_flags
-        for extra in ([], ["-nogpulib", "-nogpuinc"], ["-nogpulib", "-nogpuinc", "-I", shim_dir, "-include", shim_path]):
-            res = subprocess.run(base_cmd + extra + [hip_path, "-o", out_s], text=True, capture_output=True)
-            if res.returncode == 0 and os.path.isfile(out_s):
-                return True, eff_arch, ""
-            last_err = (res.stderr or res.stdout).strip()
+        for ha in hip_arch_cands:
+            base_cmd = [
+                clang_bin, "-x", "hip", "--cuda-device-only", "-S", "-O2",
+                "-gline-tables-only", f"-std={std}", f"--offload-arch={ha}",
+            ] + sdk_flags + inc_flags + def_flags + x_flags
+            unsupported_arch = False
+            for extra in ([], ["-nogpulib", "-nogpuinc"], ["-nogpulib", "-nogpuinc", "-I", shim_dir, "-include", shim_path]):
+                res = subprocess.run(base_cmd + extra + [hip_path, "-o", out_s], text=True, capture_output=True)
+                if res.returncode == 0 and os.path.isfile(out_s):
+                    return True, eff_arch, ""
+                last_err = (res.stderr or res.stdout).strip()
+                if "unsupported HIP gpu architecture" in last_err:
+                    unsupported_arch = True
+                    break
+            if not unsupported_arch:
+                break
     finally:
         shutil.rmtree(shim_dir, ignore_errors=True)
     if hipcc_err:
