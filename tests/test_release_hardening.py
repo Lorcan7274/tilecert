@@ -30,7 +30,7 @@ def _run_py_cli(*args: str) -> subprocess.CompletedProcess[str]:
 def test_versions_match_current() -> None:
     from tilecert import __version__
 
-    assert __version__ == "0.4.2"
+    assert __version__ == "0.4.3"
     r_py = _run_py_cli("--version")
     assert r_py.returncode == 0
     assert r_py.stdout.strip() == f"tilecert {__version__}"
