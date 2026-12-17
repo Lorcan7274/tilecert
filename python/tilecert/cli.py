@@ -128,6 +128,21 @@ enum cudaMemcpyKind {
 };
 struct cudaResourceDesc { int resType; };
 struct cudaTextureDesc { int addressMode[3]; int filterMode; int readMode; int normalizedCoords; };
+struct cudaDeviceProp {
+  char name[256];
+  size_t totalGlobalMem;
+  size_t sharedMemPerBlock;
+  size_t sharedMemPerMultiprocessor;
+  int warpSize;
+  int maxThreadsPerBlock;
+  int multiProcessorCount;
+  int maxThreadsPerMultiProcessor;
+  int clockRate;
+  int memoryClockRate;
+  int memoryBusWidth;
+  int major;
+  int minor;
+};
 extern "C" {
   unsigned __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = nullptr);
   int cudaConfigureCall(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, cudaStream_t stream = nullptr);
@@ -135,10 +150,17 @@ extern "C" {
   cudaError_t cudaFree(void*);
   cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind);
   cudaError_t cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t = nullptr);
+  cudaError_t cudaMemset(void*, int, size_t);
   cudaError_t cudaDeviceSynchronize(void);
+  cudaError_t cudaGetLastError(void);
+  const char* cudaGetErrorString(cudaError_t);
+  cudaError_t cudaGetDeviceProperties(cudaDeviceProp*, int);
+  cudaError_t cudaSetDevice(int);
   cudaError_t cudaCreateTextureObject(cudaTextureObject_t*, const cudaResourceDesc*, const cudaTextureDesc*, const void* = nullptr);
   cudaError_t cudaDestroyTextureObject(cudaTextureObject_t);
 }
+template <typename T>
+__host__ inline cudaError_t cudaMalloc(T** devPtr, size_t size) { return cudaMalloc(reinterpret_cast<void**>(devPtr), size); }
 template <typename T>
 __host__ inline cudaError_t cudaMemcpyToSymbol(const T&, const void*, size_t, size_t = 0, cudaMemcpyKind = cudaMemcpyHostToDevice) { return cudaSuccess; }
 template <typename T>
@@ -198,9 +220,18 @@ enum hipMemcpyKind {
 struct hipDeviceProp_t {
   char name[256];
   char gcnArchName[256];
-  int multiProcessorCount;
-  int warpSize;
   size_t totalGlobalMem;
+  size_t sharedMemPerBlock;
+  size_t sharedMemPerMultiprocessor;
+  int warpSize;
+  int maxThreadsPerBlock;
+  int multiProcessorCount;
+  int maxThreadsPerMultiProcessor;
+  int clockRate;
+  int memoryClockRate;
+  int memoryBusWidth;
+  int major;
+  int minor;
 };
 extern "C" {
   unsigned __hipPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem = 0, hipStream_t stream = nullptr);
@@ -221,6 +252,8 @@ extern "C" {
   hipError_t hipGetDeviceProperties(hipDeviceProp_t*, int);
   hipError_t hipSetDevice(int);
 }
+template <typename T>
+__host__ inline hipError_t hipMalloc(T** devPtr, size_t size) { return hipMalloc(reinterpret_cast<void**>(devPtr), size); }
 #define hipLaunchKernelGGL(kernelName, numblocks, numthreads, memperblock, streamId, ...) \
   kernelName<<<numblocks, numthreads, memperblock, streamId>>>(__VA_ARGS__)
 __device__ __forceinline__ unsigned int __tc_hip_bdx() { return __builtin_amdgcn_dispatch_ptr() ? *((const unsigned short*)((const char*)__builtin_amdgcn_dispatch_ptr() + 4)) : 64u; }
