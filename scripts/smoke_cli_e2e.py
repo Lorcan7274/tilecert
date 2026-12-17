@@ -282,7 +282,7 @@ def _check_full_cu_and_hip_compile(tilecert: str, td: Path, env: dict[str, str])
     )
     assert r_cu.returncode == 0, f"standalone .cu audit failed:\n{r_cu.stdout}\n{r_cu.stderr}"
     s_cu = _parse_summary(r_cu.stdout)
-    assert s_cu["compile_errors"] == 0, (s_cu, r_cu.stdout)
+    assert s_cu["compile_errors"] == 0, (s_cu, r_cu.stdout, r_cu.stderr)
     assert s_cu["conflicts"] >= 1, f"expected >=1 bank conflict in conflict.cu:\n{r_cu.stdout}"
     assert s_cu["verified_fixes"] >= 1, f"expected >=1 verified fix in conflict.cu:\n{r_cu.stdout}"
     print(
@@ -303,7 +303,7 @@ def _check_full_cu_and_hip_compile(tilecert: str, td: Path, env: dict[str, str])
     )
     assert r_hip.returncode in (0, 1), f"standalone .hip audit crashed:\n{r_hip.stdout}\n{r_hip.stderr}"
     s_hip = _parse_summary(r_hip.stdout)
-    assert s_hip["compile_errors"] == 0, (s_hip, r_hip.stdout)
+    assert s_hip["compile_errors"] == 0, (s_hip, r_hip.stdout, r_hip.stderr)
     assert s_hip["conflicts"] >= 1, f"expected >=1 LDS bank conflict in conflict.hip:\n{r_hip.stdout}"
     assert s_hip["verified_fixes"] >= 1, f"expected >=1 verified fix in conflict.hip:\n{r_hip.stdout}"
     print(

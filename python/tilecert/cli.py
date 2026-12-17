@@ -20,6 +20,7 @@ import io
 import json
 import mmap
 import os
+import platform
 import re
 import shutil
 import struct
@@ -97,16 +98,29 @@ __device__ __host__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned in
 template <typename T> __device__ __forceinline__ T __ldg(const T* p) { return *p; }
 """
 
-_MINIMAL_CUDA_SHIM = (
-    r"""
-#pragma once
-#if defined(__CUDA_ARCH__)
-#undef __FLOAT128__
-#undef __SIZEOF_FLOAT128__
+_AARCH64_LINUX_SVE_SHIM = r"""
+#if defined(__clang_major__) && __clang_major__ < 20
 typedef float __SVFloat32_t;
 typedef double __SVFloat64_t;
 typedef bool __SVBool_t;
 #endif
+"""
+
+
+def _device_arch_compat_preamble(guard_macro: str) -> str:
+    sve = _AARCH64_LINUX_SVE_SHIM if (sys.platform == "linux" and platform.machine() in ("aarch64", "arm64")) else ""
+    return (
+        f"#pragma once\n"
+        f"#if defined({guard_macro})\n"
+        f"#undef __FLOAT128__\n"
+        f"#undef __SIZEOF_FLOAT128__\n"
+        f"{sve}"
+        f"#endif\n"
+    )
+
+
+_MINIMAL_CUDA_SHIM = (
+    r"""
 #include <cstddef>
 #include <cstdint>
 #define CUDART_VERSION 12060
@@ -200,14 +214,6 @@ __device__ __forceinline__ void __syncwarp(unsigned int mask = 0xffffffffu) { as
 
 _MINIMAL_HIP_SHIM = (
     r"""
-#pragma once
-#if defined(__HIP_DEVICE_COMPILE__)
-#undef __FLOAT128__
-#undef __SIZEOF_FLOAT128__
-typedef float __SVFloat32_t;
-typedef double __SVFloat64_t;
-typedef bool __SVBool_t;
-#endif
 #include <cstddef>
 #include <cstdint>
 #define __global__ __attribute__((global))
@@ -808,7 +814,7 @@ def compile_cu_to_ptx(
     clang_arch = eff_arch if eff_arch.startswith("sm_") else "sm_90"
     shim_dir = tempfile.mkdtemp(prefix="tilecert_cuda_shim_")
     shim_path = os.path.join(shim_dir, "__tc_cuda_shim.h")
-    Path(shim_path).write_text(_MINIMAL_CUDA_SHIM)
+    Path(shim_path).write_text(_device_arch_compat_preamble("__CUDA_ARCH__") + _MINIMAL_CUDA_SHIM)
     for hdr in _CUDA_STUB_HEADERS:
         Path(os.path.join(shim_dir, hdr)).write_text("#pragma once\n")
     arch_cands = [clang_arch] + ([clang_arch[:-1]] if clang_arch.endswith("a") else [])
@@ -829,7 +835,7 @@ def compile_cu_to_ptx(
                 if res.returncode == 0 and os.path.isfile(out_ptx):
                     return True, eff_arch, ""
                 last_err = (res.stderr or res.stdout).strip()
-                if "unsupported CUDA gpu architecture" in last_err:
+                if "unsupported" in last_err and "gpu architecture" in last_err:
                     unsupported_arch = True
                     break
             if not unsupported_arch:
@@ -978,7 +984,7 @@ def compile_hip_to_asm(
 
     shim_dir = tempfile.mkdtemp(prefix="tilecert_hip_shim_")
     shim_path = os.path.join(shim_dir, "__tc_hip_shim.h")
-    Path(shim_path).write_text(_MINIMAL_HIP_SHIM)
+    Path(shim_path).write_text(_device_arch_compat_preamble("__HIP_DEVICE_COMPILE__") + _MINIMAL_HIP_SHIM)
     for hdr in _HIP_STUB_HEADERS:
         hdr_path = Path(os.path.join(shim_dir, hdr))
         hdr_path.parent.mkdir(parents=True, exist_ok=True)
@@ -998,7 +1004,7 @@ def compile_hip_to_asm(
                 if res.returncode == 0 and os.path.isfile(out_s):
                     return True, eff_arch, ""
                 last_err = (res.stderr or res.stdout).strip()
-                if "unsupported HIP gpu architecture" in last_err:
+                if "unsupported" in last_err and "gpu architecture" in last_err:
                     unsupported_arch = True
                     break
             if not unsupported_arch:
