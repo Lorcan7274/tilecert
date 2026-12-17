@@ -30,9 +30,9 @@ inputs:
     required: false
     default: 'false'
   version:
-    description: 'TileCert release version tag to download (e.g. v0.4.1 or latest)'
+    description: 'TileCert release version tag to download (e.g. v0.4.2 or latest)'
     required: false
-    default: 'v0.4.1'
+    default: 'v0.4.2'
   binary-path:
     description: 'Optional path to a prebuilt tilecert-lean executable (skips release download; useful for local/self-test)'
     required: false
@@ -118,20 +118,24 @@ runs:
         else
           OS_NAME="$(uname -s)"
           ARCH_NAME="$(uname -m)"
-          if [ "$OS_NAME" != "Linux" ] || [ "$ARCH_NAME" != "x86_64" ]; then
-            echo "::error::Prebuilt tilecert-lean release binaries currently support Linux x86_64 (detected ${OS_NAME}/${ARCH_NAME}). Run on ubuntu-latest or supply a local executable via binary-path."
-            exit 2
-          fi
+          case "${OS_NAME}/${ARCH_NAME}" in
+            Linux/x86_64)  ASSET="tilecert-lean-linux-x86_64.tar.gz" ;;
+            Linux/aarch64) ASSET="tilecert-lean-linux-aarch64.tar.gz" ;;
+            Darwin/arm64)  ASSET="tilecert-lean-darwin-arm64.tar.gz" ;;
+            *)
+              echo "::error::Prebuilt tilecert-lean release binaries support Linux x86_64, Linux aarch64, and macOS arm64 (detected ${OS_NAME}/${ARCH_NAME}). Supply a local executable via binary-path."
+              exit 2
+              ;;
+          esac
           REQ_VER="${INPUT_VERSION:-latest}"
           if [ "$REQ_VER" = "v0" ]; then
             REQ_VER="latest"
           fi
           if ! [[ "$REQ_VER" =~ ^(latest|v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?)$ ]]; then
-            echo "::error::Invalid TileCert version '${REQ_VER}' (expected 'latest' or semver tag like 'v0.4.1')."
+            echo "::error::Invalid TileCert version '${REQ_VER}' (expected 'latest' or semver tag like 'v0.4.2')."
             exit 2
           fi
           INSTALL_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/tilecert-lean-${REQ_VER}-XXXXXX")"
-          ASSET="tilecert-lean-linux-x86_64.tar.gz"
           if [ "$REQ_VER" = "latest" ]; then
             BASE_URL="https://github.com/djsaunde/tilecert/releases/latest/download"
           else
@@ -142,7 +146,19 @@ runs:
             -o "${INSTALL_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
           curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -fsSL \
             -o "${INSTALL_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
-          (cd "$INSTALL_DIR" && sha256sum -c SHA256SUMS.txt)
+          (
+            cd "$INSTALL_DIR"
+            SUM_LINE="$(grep -E "[[:space:]]${ASSET}$" SHA256SUMS.txt || true)"
+            if [ -z "$SUM_LINE" ]; then
+              echo "::error::Missing checksum entry for ${ASSET} in SHA256SUMS.txt"
+              exit 1
+            fi
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s\n' "$SUM_LINE" | sha256sum -c -
+            else
+              printf '%s\n' "$SUM_LINE" | shasum -a 256 -c -
+            fi
+          )
           tar -xzf "${INSTALL_DIR}/${ASSET}" -C "$INSTALL_DIR"
           TILECERT_BIN="${INSTALL_DIR}/tilecert-lean"
           chmod +x "$TILECERT_BIN"

@@ -22,7 +22,7 @@ tilecert audit kernel.ttgir --suggest-fix
 Or use the standalone binary directly:
 
 ```bash
-curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.4.1/tilecert-lean-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/djsaunde/tilecert/releases/download/v0.4.2/tilecert-lean-linux-x86_64.tar.gz
 tar -xzf tilecert-lean-linux-x86_64.tar.gz
 ./tilecert-lean audit-ptx kernel.ptx --arch sm_90a --suggest-fix --emit-cert Cert.lean
 ```
@@ -143,7 +143,7 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
   author  = {Saunders, Dan},
   title   = {{TileCert}: Static Analyzer and Lean 4 Verifier for GPU Memory Layouts},
   year    = {2026},
-  version = {0.4.1},
+  version = {0.4.2},
   url     = {https://github.com/djsaunde/tilecert}
 }
 ```
