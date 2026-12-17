@@ -103,11 +103,9 @@ _MINIMAL_CUDA_SHIM = (
 #if defined(__CUDA_ARCH__)
 #undef __FLOAT128__
 #undef __SIZEOF_FLOAT128__
-#if !defined(__aarch64__) && defined(__linux__)
 typedef float __SVFloat32_t;
 typedef double __SVFloat64_t;
 typedef bool __SVBool_t;
-#endif
 #endif
 #include <cstddef>
 #include <cstdint>
@@ -206,11 +204,9 @@ _MINIMAL_HIP_SHIM = (
 #if defined(__HIP_DEVICE_COMPILE__)
 #undef __FLOAT128__
 #undef __SIZEOF_FLOAT128__
-#if !defined(__aarch64__) && defined(__linux__)
 typedef float __SVFloat32_t;
 typedef double __SVFloat64_t;
 typedef bool __SVBool_t;
-#endif
 #endif
 #include <cstddef>
 #include <cstdint>

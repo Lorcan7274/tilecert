@@ -47,8 +47,8 @@ __constant__ float c_scale[4];
 __global__ void conflict_cu_k(const float* in, float* out, int n) {
   __shared__ float smem[32][32];
   int tid = threadIdx.x;
-  for (int k = 0; k < 4; ++k) {
-    smem[tid][k] = in[tid + k * 32];
+  for (int r = 0; r < 32; ++r) {
+    smem[r][tid] = in[r * 32 + tid];
   }
   __syncthreads();
   float acc = 0.0f;
@@ -88,8 +88,8 @@ CU_CLEAN_SRC = r"""
 __global__ void clean_cu_k(const float* in, float* out, int n) {
   __shared__ float smem[32][33];
   int tid = threadIdx.x;
-  for (int k = 0; k < 4; ++k) {
-    smem[tid][k] = in[tid + k * 32];
+  for (int r = 0; r < 32; ++r) {
+    smem[r][tid] = in[r * 32 + tid];
   }
   __syncthreads();
   float acc = 0.0f;
@@ -108,8 +108,8 @@ HIP_CONFLICT_SRC = r"""
 __global__ void conflict_hip_k(const float* in, float* out, int n) {
   __shared__ float smem[64][32];
   int tid = threadIdx.x;
-  for (int k = 0; k < 4; ++k) {
-    smem[tid][k] = in[tid + k * 64];
+  for (int r = 0; r < 64; ++r) {
+    if (tid < 32) smem[r][tid] = in[r * 32 + tid];
   }
   __syncthreads();
   float acc = 0.0f;
