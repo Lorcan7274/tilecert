@@ -1542,6 +1542,12 @@ def _print_lean_summary(
                             f"{g.get('distinct_cache_lines_64b')} cache lines (ideal {g.get('ideal_cache_lines_64b')})",
                             file=stream,
                         )
+        for w in k.get("warnings") or []:
+            if isinstance(w, str) and w.startswith((
+                "PATTERN-09", "GLOBAL-DEVEC", "NUMERIC-SLOWPATH",
+                "ACCIDENTAL-FP64", "HOT-INT-DIV", "FP16-DEVEC",
+            )):
+                print(f"  WARN: {w}", file=stream)
         for e in k_errs:
             print(f"  ERROR: {e}", file=stream)
     return n_err, n_conf, len(fixes)

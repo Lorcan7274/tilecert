@@ -525,8 +525,12 @@ structure SassPatternStats where
   mufuOps    : Nat := 0   -- PATTERN-12: MUFU slowpath ops
   localCalls : Nat := 0   -- PATTERN-26: local CALL instructions
   mmaOps     : Nat := 0   -- PATTERN-02/03/04: HMMA/QMMA/OMMA/WGMMA/UTC*MMA
-  tmaOps     : Nat := 0   -- SM90+/SM100+ TMA & bulk-copy ops (UTMALDG/UTMASTG/UBLKCP)
-  tmemOps    : Nat := 0   -- SM100+ Blackwell TMEM ops (LDTM/STTM/UTCCP)
+  tmaOps               : Nat := 0   -- SM90+/SM100+ TMA & bulk-copy ops (UTMALDG/UTMASTG/UBLKCP)
+  tmemOps              : Nat := 0   -- SM100+ Blackwell TMEM ops (LDTM/STTM/UTCCP)
+  hotNumericSlowpaths  : Nat := 0   -- hot-loop CALL slowpaths (IEEE div/transcendentals)
+  hotAccidentalFp64    : Nat := 0   -- hot-loop F32->F64->DALU->F32 accidental promotion ops
+  hotIntDivOps         : Nat := 0   -- hot-loop emulated int div/rem (I2F + MUFU.RCP + F2I)
+  hotFp16ScalarOps     : Nat := 0   -- hot-loop scalar HADD/HMUL/HFMA ops (with 0 packed H*2)
   deriving Repr
 
 /-- Complete audit report for one SASS function (`Function : <name>`). -/
@@ -3318,6 +3322,69 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
   else if stats.ldlSpills + stats.stlSpills > 0 then
     warnings := warnings.push s!"PATTERN-09: {stats.ldlSpills} `LDL` + {stats.stlSpills} `STL` local-memory register spill op(s)"
 
+  -- Static ISA numeric lowering guardrails (hot-loop only, zero-spec, low-noise)
+  let nameLo := name.toLower
+  let isLegitFp64Name :=
+    fastHasSub nameLo "double" || fastHasSub nameLo "fp64" || fastHasSub nameLo "f64" ||
+    fastHasSub nameLo "dgemm" || fastHasSub name "Pd" || fastHasSub name "PKd"
+  let mut hotCalls : Nat := 0
+  let mut hotF32ToF64 : Nat := 0
+  let mut hotFp64Alu : Nat := 0
+  let mut hotF64ToF32 : Nat := 0
+  let mut hotI2F : Nat := 0
+  let mut hotMufuRcp : Nat := 0
+  let mut hotMufuRcp64h : Nat := 0
+  let mut hotF2I : Nat := 0
+  let mut hotFp16Scalar : Nat := 0
+  let mut hotFp16Packed : Nat := 0
+  for blk in blocks do
+    for ins in blk do
+      let deadG := match ins.guard with | some (true, _, 7) => true | _ => false
+      if deadG || !pcInLoop loops ins.pc then continue
+      let b := ins.baseOp
+      let op := ins.opcode
+      if b == "CALL" then
+        hotCalls := hotCalls + 1
+      else if b == "F2F" then
+        if fastHasSub op ".F64.F32" then hotF32ToF64 := hotF32ToF64 + 1
+        else if fastHasSub op ".F32.F64" then hotF64ToF32 := hotF64ToF32 + 1
+      else if b == "DADD" || b == "DMUL" || b == "DFMA" || b == "DSETP" || b == "DMNMX" then
+        hotFp64Alu := hotFp64Alu + 1
+      else if b == "I2F" && (fastHasSub op ".RP" || fastHasSub op ".F64") then
+        hotI2F := hotI2F + 1
+      else if b == "MUFU" && fastHasSub op ".RCP64H" then
+        hotMufuRcp64h := hotMufuRcp64h + 1
+      else if b == "MUFU" && fastHasSub op ".RCP" then
+        hotMufuRcp := hotMufuRcp + 1
+      else if b == "F2I" && (fastHasSub op ".TRUNC" || fastHasSub op ".F64") then
+        hotF2I := hotF2I + 1
+      else if b == "HADD" || b == "HMUL" || b == "HFMA" then
+        hotFp16Scalar := hotFp16Scalar + 1
+      else if b == "HADD2" || b == "HMUL2" || b == "HFMA2" then
+        hotFp16Packed := hotFp16Packed + 1
+  if hotCalls > 0 then
+    warnings := warnings.push s!"NUMERIC-SLOWPATH (hot loop): {hotCalls}x `CALL` slowpath instruction(s) inside detected loop(s)"
+  let accFp64Cnt :=
+    if !isLegitFp64Name && hotF32ToF64 > 0 && hotFp64Alu > 0 && hotF64ToF32 > 0 then hotFp64Alu else 0
+  if accFp64Cnt > 0 then
+    warnings := warnings.push s!"ACCIDENTAL-FP64 (hot loop): {accFp64Cnt}x FP64 ALU op(s) with F32->F64->F32 round-trip ({hotF32ToF64} widen, {hotF64ToF32} narrow); check for untyped double literals or double math calls"
+  let hotIntDivCnt :=
+    if hotMufuRcp64h > 0 && hotI2F > 0 && hotF2I > 0 then hotMufuRcp64h
+    else if hotI2F > 0 && hotMufuRcp > 0 && hotF2I > 0 then hotMufuRcp
+    else 0
+  if hotIntDivCnt > 0 then
+    warnings := warnings.push s!"HOT-INT-DIV (hot loop): emulated integer div/rem sequence ({hotI2F} I2F, {hotMufuRcp64h + hotMufuRcp} MUFU.RCP*, {hotF2I} F2I) inside detected loop(s)"
+  let hotFp16DevecCnt :=
+    if hotFp16Scalar ≥ 4 && hotFp16Packed == 0 then hotFp16Scalar else 0
+  if hotFp16DevecCnt > 0 then
+    warnings := warnings.push s!"FP16-DEVEC (hot loop): {hotFp16DevecCnt}x scalar FP16 ALU ops (`HADD`/`HMUL`/`HFMA`) with 0 packed `H*2` ops"
+  stats := { stats with
+    hotNumericSlowpaths := hotCalls,
+    hotAccidentalFp64 := accFp64Cnt,
+    hotIntDivOps := hotIntDivCnt,
+    hotFp16ScalarOps := hotFp16DevecCnt
+  }
+
   return {
     name, arch, totalInstrs := instrs.size,
     sites, parametricSites, globalSites,
@@ -3658,7 +3725,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let resolvedTotal := resolvedConcrete + k.parametricSites.size
   let boundaryJson := jsonVerificationBoundary
     ["layout_bank_conflicts", "alignment", "write_race_idempotence", "known_bits_predicates", "tma_alignment", "wgmma_umma_descriptors", "tmem_bounds", "parametric_periodicity"]
-    ["hot_loop_ldl_stl_spills", "lds64_split_detection", "global_devectorization", "opcode_histograms"]
+    ["hot_loop_ldl_stl_spills", "lds64_split_detection", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization", "opcode_histograms"]
   let statsJson :=
     "{" ++
     s!"\"lds_32\":{st.lds32},\"lds_64\":{st.lds64},\"lds_128\":{st.lds128}," ++
@@ -3668,6 +3735,8 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"stg_narrow\":{st.stgNarrow},\"stg_32\":{st.stg32},\"stg_64\":{st.stg64},\"stg_128\":{st.stg128}," ++
     s!"\"global_devec_bursts\":{st.globalDevecBursts},\"global_devec_hot_bursts\":{st.globalDevecHotBursts}," ++
     s!"\"ldl_spills\":{st.ldlSpills},\"stl_spills\":{st.stlSpills},\"hot_spills\":{st.hotSpills}," ++
+    s!"\"hot_numeric_slowpaths\":{st.hotNumericSlowpaths},\"hot_accidental_fp64\":{st.hotAccidentalFp64}," ++
+    s!"\"hot_int_div\":{st.hotIntDivOps},\"hot_fp16_scalar_ops\":{st.hotFp16ScalarOps}," ++
     s!"\"mufu\":{st.mufuOps},\"local_calls\":{st.localCalls},\"mma\":{st.mmaOps},\"tma\":{st.tmaOps},\"tmem\":{st.tmemOps}" ++
     "}"
   let sitesArr := "[" ++ String.intercalate "," siteJsons ++ "]"

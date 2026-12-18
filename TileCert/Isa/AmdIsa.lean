@@ -1346,6 +1346,10 @@ structure AmdKernelResult where
   scratchHotOps        : Nat := 0
   globalDevecBursts    : Nat := 0
   globalDevecHotBursts : Nat := 0
+  hotNumericSlowpaths  : Nat := 0
+  hotAccidentalFp64    : Nat := 0
+  hotIntDivOps         : Nat := 0
+  hotFp16ScalarOps     : Nat := 0
   ldsSitesTotal        : Nat
   ldsSitesSliced       : Nat
   ldsSitesBcf          : Nat
@@ -4142,6 +4146,69 @@ private def detectAmdGlobalDevecBursts (instrs : Array AmdInstr) (depths : Array
   let (b', h', w') := flushAll gBursts bursts hotBursts warns
   return (b', h', w')
 
+/-- Detect hot-loop AMDGPU numeric lowering guardrails (static heuristic warnings, not proofs):
+    `NUMERIC-SLOWPATH` (`s_swappc_b64`/`s_call_b64`), `ACCIDENTAL-FP64` (F32->F64->DALU->F32 round-trip),
+    `HOT-INT-DIV` (emulated `v_cvt_f*_i/u32` + `v_rcp_f*` + `v_cvt_i/u32_f*`), and `FP16-DEVEC`. -/
+private def detectAmdNumericGuardrails (name : String) (lines : Array String) (depths : Array Nat) :
+    Nat × Nat × Nat × Nat × Array String := Id.run do
+  let nameLo := name.toLower
+  let hasSub (s sub : String) : Bool := (s.splitOn sub).length > 1
+  let isLegitFp64Name :=
+    hasSub nameLo "double" || hasSub nameLo "fp64" || hasSub nameLo "f64" ||
+    hasSub nameLo "dgemm" || hasSub name "Pd" || hasSub name "PKd"
+  let mut hotCalls : Nat := 0
+  let mut hotF32ToF64 : Nat := 0
+  let mut hotFp64Alu : Nat := 0
+  let mut hotF64ToF32 : Nat := 0
+  let mut hotI2F : Nat := 0
+  let mut hotRcp : Nat := 0
+  let mut hotF2I : Nat := 0
+  let mut hotFp16Scalar : Nat := 0
+  let mut hotFp16Packed : Nat := 0
+  for pc in [0:lines.size] do
+    if (depths.getD pc 0) == 0 then continue
+    let raw := (stripInlineComment lines[pc]!).trimAscii.toString
+    if raw.isEmpty || raw.startsWith "." || raw.endsWith ":" then continue
+    let mn := ((raw.splitOn " ").headD "").splitOn "\t" |>.headD "" |>.toLower
+    if mn == "s_swappc_b64" || mn == "s_call_b64" then
+      hotCalls := hotCalls + 1
+    else if mn.startsWith "v_cvt_f64_f32" then
+      hotF32ToF64 := hotF32ToF64 + 1
+    else if mn.startsWith "v_cvt_f32_f64" then
+      hotF64ToF32 := hotF64ToF32 + 1
+    else if mn.startsWith "v_add_f64" || mn.startsWith "v_mul_f64" || mn.startsWith "v_fma_f64" ||
+            mn.startsWith "v_div_scale_f64" || mn.startsWith "v_rcp_f64" || mn.startsWith "v_rsq_f64" then
+      hotFp64Alu := hotFp64Alu + 1
+    else if mn.startsWith "v_cvt_f32_u32" || mn.startsWith "v_cvt_f32_i32" ||
+            mn.startsWith "v_cvt_f64_u32" || mn.startsWith "v_cvt_f64_i32" then
+      hotI2F := hotI2F + 1
+    else if mn.startsWith "v_rcp_iflag_f32" then
+      hotRcp := hotRcp + 1
+    else if mn.startsWith "v_cvt_u32_f32" || mn.startsWith "v_cvt_i32_f32" ||
+            mn.startsWith "v_cvt_u32_f64" || mn.startsWith "v_cvt_i32_f64" then
+      hotF2I := hotF2I + 1
+    else if mn.startsWith "v_add_f16" || mn.startsWith "v_mul_f16" ||
+            mn.startsWith "v_fma_f16" || mn.startsWith "v_mac_f16" || mn.startsWith "v_fmac_f16" then
+      hotFp16Scalar := hotFp16Scalar + 1
+    else if mn.startsWith "v_pk_add_f16" || mn.startsWith "v_pk_mul_f16" || mn.startsWith "v_pk_fma_f16" then
+      hotFp16Packed := hotFp16Packed + 1
+  let mut warns : Array String := #[]
+  if hotCalls > 0 then
+    warns := warns.push s!"NUMERIC-SLOWPATH (hot loop): {hotCalls}x `s_swappc_b64`/`s_call_b64` slowpath call(s) inside detected loop(s)"
+  let accFp64Cnt :=
+    if !isLegitFp64Name && hotF32ToF64 > 0 && hotFp64Alu > 0 && hotF64ToF32 > 0 then hotFp64Alu else 0
+  if accFp64Cnt > 0 then
+    warns := warns.push s!"ACCIDENTAL-FP64 (hot loop): {accFp64Cnt}x FP64 ALU op(s) with F32->F64->F32 round-trip ({hotF32ToF64} widen, {hotF64ToF32} narrow); check for untyped double literals or double math calls"
+  let hotIntDivCnt :=
+    if hotI2F > 0 && hotRcp > 0 && hotF2I > 0 then hotRcp else 0
+  if hotIntDivCnt > 0 then
+    warns := warns.push s!"HOT-INT-DIV (hot loop): emulated integer div/rem sequence ({hotI2F} cvt-to-fp, {hotRcp} rcp, {hotF2I} cvt-to-int) inside detected loop(s)"
+  let hotFp16DevecCnt :=
+    if hotFp16Scalar ≥ 4 && hotFp16Packed == 0 then hotFp16Scalar else 0
+  if hotFp16DevecCnt > 0 then
+    warns := warns.push s!"FP16-DEVEC (hot loop): {hotFp16DevecCnt}x scalar FP16 ALU ops (`v_*_f16`) with 0 packed `v_pk_*_f16` ops"
+  return (hotCalls, accFp64Cnt, hotIntDivCnt, hotFp16DevecCnt, warns)
+
 /-- Fast array-backed runtime audit of a single AMDGPU kernel (exact parity with `stepAmdInstr`
     and `fastMaskedAmdLdsStats`), with wave-specialization live-wavefront probing (`waveIdx = 0..7`),
     static LDS bounds, cross-`s_barrier` read-before-write, direct-to-LDS DMA, CDNA4 transpose,
@@ -4154,11 +4221,16 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
   let instrs := lines.map parseAmdLine
   let loopInfo := computeLoopAnalysis instrs lines
   let (gDevecB, gDevecHotB, gDevecWarns) := detectAmdGlobalDevecBursts instrs loopInfo.depths
+  let (numSlow, accFp64, intDiv, fp16Devec, numWarns) := detectAmdNumericGuardrails name lines loopInfo.depths
   let (res0Raw, sawWaveSkip) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 0
   let res0 := { res0Raw with
     globalDevecBursts := gDevecB,
     globalDevecHotBursts := gDevecHotB,
-    warnings := res0Raw.warnings ++ gDevecWarns
+    hotNumericSlowpaths := numSlow,
+    hotAccidentalFp64 := accFp64,
+    hotIntDivOps := intDiv,
+    hotFp16ScalarOps := fp16Devec,
+    warnings := res0Raw.warnings ++ gDevecWarns ++ numWarns
   }
   let hasDeadSite := res0.sites.any (fun s => s.activeLanes == 0)
   if !sawWaveSkip && !hasDeadSite then
@@ -4547,7 +4619,7 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
   let resolvedTotal := k.ldsSitesSliced + k.parametricSites.size
   let boundaryJson := jsonVerificationBoundary
     ["cdna3_cdna4_lds_bank_conflicts", "alignment", "bounds", "exec_mask_pruning", "parametric_periodicity"]
-    ["hot_loop_scratch_spills", "global_devectorization"]
+    ["hot_loop_scratch_spills", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization"]
   "{" ++ String.intercalate "," [
     s!"\"name\":{jsonStr k.name}",
     s!"\"arch\":{jsonStr (amdArchStr k.arch)}",
@@ -4558,6 +4630,10 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     s!"\"hot_conflicts\":{k.ldsSitesHotConf}",
     s!"\"hot_spills\":{k.scratchHotOps}",
     s!"\"global_devec_bursts\":{k.globalDevecBursts}",
+    s!"\"hot_numeric_slowpaths\":{k.hotNumericSlowpaths}",
+    s!"\"hot_accidental_fp64\":{k.hotAccidentalFp64}",
+    s!"\"hot_int_div\":{k.hotIntDivOps}",
+    s!"\"hot_fp16_scalar_ops\":{k.hotFp16ScalarOps}",
     s!"\"verification_boundary\":{boundaryJson}",
     s!"\"isa_lines\":{k.isaLines}",
     s!"\"static_lds_bytes\":{k.staticLdsBytes}",

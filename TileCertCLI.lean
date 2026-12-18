@@ -1605,8 +1605,15 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
       if k.scratchHotOps > 0 then
         findings := findings ++ [{ ruleId := "tilecert/hot-loop-spills", level := "warning", message := s!"{k.name}: {k.scratchHotOps} hot-loop scratch/spill op(s) ({k.scratchLoadOps} loads, {k.scratchStoreOps} stores, {k.scratchBytes}B private segment)", uri := defaultUri, line := 1 }]
       for w in k.warnings do
-        if w.startsWith "GLOBAL-DEVEC" then
-          findings := findings ++ [{ ruleId := "tilecert/global-devectorization", level := "warning", message := s!"{k.name}: {w}", uri := defaultUri, line := 1 }]
+        let rule? : Option String :=
+          if w.startsWith "GLOBAL-DEVEC" then some "tilecert/global-devectorization"
+          else if w.startsWith "NUMERIC-SLOWPATH" then some "tilecert/numeric-slowpath"
+          else if w.startsWith "ACCIDENTAL-FP64" then some "tilecert/accidental-fp64"
+          else if w.startsWith "HOT-INT-DIV" then some "tilecert/hot-int-div"
+          else if w.startsWith "FP16-DEVEC" then some "tilecert/fp16-devectorization"
+          else none
+        if let some rid := rule? then
+          findings := findings ++ [{ ruleId := rid, level := "warning", message := s!"{k.name}: {w}", uri := defaultUri, line := 1 }]
     IO.println (emitSarifJson findings)
   else if o.jsonMode then
     let baseJson := auditAmdResultsToJson kernels
@@ -1769,6 +1776,13 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
       for e in k.errors do
         let rid := if (e.splitOn "TMEM").length > 1 || (e.splitOn "tmem").length > 1 || (e.splitOn "cta_group").length > 1 then "tilecert/tmem-error" else "tilecert/bounds-violation"
         findings := findings ++ [{ ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
+      for w in k.warnings do
+        let rule? : Option String :=
+          if w.startsWith "ACCIDENTAL-FP64" then some "tilecert/accidental-fp64"
+          else if w.startsWith "HOT-INT-DIV" then some "tilecert/hot-int-div"
+          else none
+        if let some rid := rule? then
+          findings := findings ++ [{ ruleId := rid, level := "warning", message := s!"{k.name}: {w}", uri := defaultUri, line := 1 }]
     IO.println (emitSarifJson findings)
   else if o.jsonMode then
     let baseJson := auditPtxResultsToJson kernels
@@ -1960,6 +1974,10 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
         let (ruleId, lvl) :=
           if w.startsWith "GLOBAL-DEVEC" then ("tilecert/global-devectorization", "warning")
           else if w.startsWith "PATTERN-09" then ("tilecert/hot-loop-spills", "warning")
+          else if w.startsWith "NUMERIC-SLOWPATH" then ("tilecert/numeric-slowpath", "warning")
+          else if w.startsWith "ACCIDENTAL-FP64" then ("tilecert/accidental-fp64", "warning")
+          else if w.startsWith "HOT-INT-DIV" then ("tilecert/hot-int-div", "warning")
+          else if w.startsWith "FP16-DEVEC" then ("tilecert/fp16-devectorization", "warning")
           else ("tilecert/sass-pattern", "note")
         findings := findings ++ [{ ruleId, level := lvl, message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
     IO.println (emitSarifJson findings)
