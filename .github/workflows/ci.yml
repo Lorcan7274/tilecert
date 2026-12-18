@@ -83,10 +83,10 @@ jobs:
 
       - name: Run CLI smoke checks
         run: |
-          tilecert check --layout "ComposedLayout(Swizzle<3,4,3>, 0, Layout<(8,128),(128,1)>)" --arch sm90 --width b128
-          tilecert check --tma SW128_32B --base 1024 --arch sm100
-          tilecert check --2d fi128 --rows 64 --cols 16
-          tilecert check --sf nvfp4 --mn 128 --k 256
+          tilecert layout --layout "ComposedLayout(Swizzle<3,4,3>, 0, Layout<(8,128),(128,1)>)" --arch sm90 --width b128
+          tilecert layout --tma SW128_32B --base 1024 --arch sm100
+          tilecert layout --2d fi128 --rows 64 --cols 16
+          tilecert layout --sf nvfp4 --mn 128 --k 256
           tilecert optimize --layout "Layout<(8,128),(128,1)>" --arch sm90 --width b128
           tilecert optimize --rows 64 --cols 64 --elem-bytes 2 --arch gfx950 --width b128
           python3 scripts/smoke_cli_e2e.py --tilecert tilecert --mode full
