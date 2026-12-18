@@ -559,6 +559,7 @@ def test_compare_flags_parametric_regression(tmp_path: Path):
     assert r_md.returncode == 1
     assert "| Kernel | Status | Wavefronts |" in r_md.stdout
     assert "| `k_param` |" in r_md.stdout
+    assert "- [PARAMETRIC REGRESSION]" in r_md.stdout
 
 
 def test_real_clang_compiled_cuda_and_hip_dynamic_kernels(tmp_path: Path):

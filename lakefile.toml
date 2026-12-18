@@ -1,5 +1,5 @@
 name = "TileCert"
-version = "0.4.3"
+version = "0.4.4"
 defaultTargets = ["TileCert", "tilecert-oracle", "tilecert-lean"]
 
 [[lean_lib]]

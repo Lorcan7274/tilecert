@@ -702,15 +702,18 @@ def test_stripped_binary_and_cdna4_triton_lowering_attribution(tmp_path: Path) -
                 "arch": "cdna4",
                 "lds_site_reports": [
                     {"pc": 10, "opcode": "ds_read_b32", "bank_conflict_free": False, "max_way": 2},
+                    {"pc": 15, "opcode": "ds_read2st64_b32", "bank_conflict_free": False, "max_way": 2},
                     {"pc": 20, "opcode": "ds_read_b128", "bank_conflict_free": False, "max_way": 2},
                 ],
             }
         ]
     }
     tc_cli._annotate_ownership("audit-amdgpu", cdna4_doc, artifact_provenance="triton-binary-lowering")
-    r0, r1 = cdna4_doc["kernels"][0]["lds_site_reports"]
+    r0, r_st64, r1 = cdna4_doc["kernels"][0]["lds_site_reports"]
     assert r0["ownership"] == "compiler-lowered"
     assert r0["ownership_reason"] == "triton-cdna4-32bank-lowering"
+    assert r_st64["ownership"] == "compiler-lowered"
+    assert r_st64["ownership_reason"] == "triton-cdna4-32bank-lowering"
     assert r1["ownership"] == "compiler-lowered"
     assert r1["ownership_reason"] == "triton-binary-lowering"
 

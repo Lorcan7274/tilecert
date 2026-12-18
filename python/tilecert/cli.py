@@ -1147,7 +1147,7 @@ _TRITON_KERNEL_PREFIXES = (
     "__triton_",
 )
 _CDNA4_NARROW_LDS_RE = re.compile(
-    r"^ds_(?:read|write)2?_(?:b32|u16|i16|b16|u8|i8|b8)(?:_d16(?:_hi)?)?$"
+    r"^ds_(?:read|write)(?:2(?:st64)?)?_(?:b32|u16|i16|b16|u8|i8|b8)(?:_d16(?:_hi)?)?$"
 )
 _TRITON_DWARF_PY_RE = re.compile(r'\.file\s+\d+[^\n"]*?"[^"\n]+\.py"')
 _TRITON_META_RE = re.compile(r"(?:triton_(?:poi|red|per|tem|unk)_|triton/language/|triton_version)", re.I)
@@ -2069,7 +2069,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
     grid_files = _discover_grid_files(args.targets)
     grid_set = {os.path.realpath(gf) for gf in grid_files}
     expanded = [f for f in _expand_targets(args.targets) if os.path.realpath(f) not in grid_set]
-    header_files = [f for f in expanded if f.lower().endswith((".cuh", ".hpp", ".h"))]
+    header_files = [f for f in expanded if f.lower().endswith((".cuh", ".hpp", ".h", ".py"))]
     header_set = {os.path.realpath(hf) for hf in header_files}
     files = [f for f in expanded if os.path.realpath(f) not in header_set]
     bad_explicit = [f for f in files if not _is_auditable_filename(os.path.basename(f), include_bins=True)]
@@ -2225,7 +2225,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                 if not args.quiet and cert_out and os.path.isfile(cert_out):
                     print(f"  EMITTED_CERT={cert_out}")
 
-    # Explicit CuTe / C++ headers passed directly to `tilecert audit`
+    # Explicit CuTe / C++ / Python headers passed directly to `tilecert audit`
     for hf in header_files:
         scan_cmd = [lean_cli, "scan", hf]
         if args.arch != "auto":
@@ -2236,6 +2236,14 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                 print(rs.stdout.strip())
             if rs.stderr.strip():
                 print(rs.stderr.strip(), file=sys.stderr)
+        all_json.append({"source": hf, "kind": "header-scan", "ok": rs.returncode == 0})
+        if args.sarif:
+            rs_s = subprocess.run(scan_cmd + ["--format", "sarif"], text=True, capture_output=True)
+            try:
+                if rs_s.stdout.strip():
+                    sarif_docs.append((json.loads(rs_s.stdout), hf))
+            except json.JSONDecodeError:
+                pass
         if rs.returncode != 0:
             total_err += 1
 
@@ -2593,6 +2601,7 @@ def cmd_audit_triton(argv: List[str]) -> int:
     p = argparse.ArgumentParser(
         prog="tilecert triton",
         description="Trace, offline-compile, or audit Triton kernels (.ttgir + lowered PTX/AMDGPU).",
+        epilog="Example: tilecert triton -- python my_triton_kernel.py",
     )
     g_src = p.add_argument_group("Input / Compilation")
     g_src.add_argument("--dir", default=None, help="Directory of pre-dumped Triton .ttgir/.amdgcn/.ptx artifacts")
@@ -2611,15 +2620,15 @@ def cmd_audit_triton(argv: List[str]) -> int:
 
     g_ana = p.add_argument_group("Analysis & Output")
     g_ana.add_argument("--arch", default="auto", help="Target arch (auto, sm_90a, sm_100a, gfx942, gfx950)")
-    g_ana.add_argument("--suggest-fix", dest="suggest_fix", action="store_true", default=True)
-    g_ana.add_argument("--no-suggest-fix", dest="suggest_fix", action="store_false")
-    g_ana.add_argument("--strict", action="store_true")
-    g_ana.add_argument("--hot-only", action="store_true")
-    g_ana.add_argument("--user-only", action="store_true")
-    g_ana.add_argument("--emit-cert", default=None)
-    g_ana.add_argument("--json", default=None)
-    g_ana.add_argument("--sarif", default=None)
-    g_ana.add_argument("--fail-on-conflict", action="store_true")
+    g_ana.add_argument("--suggest-fix", dest="suggest_fix", action="store_true", default=True, help="Synthesize verified fixes (default: on)")
+    g_ana.add_argument("--no-suggest-fix", dest="suggest_fix", action="store_false", help="Disable fix synthesis")
+    g_ana.add_argument("--strict", action="store_true", help="Fail on unverified/opaque memory sites")
+    g_ana.add_argument("--hot-only", action="store_true", help="Report only loop-hot bank conflicts")
+    g_ana.add_argument("--user-only", action="store_true", help="Omit compiler-lowered conflicts from counts and reports")
+    g_ana.add_argument("--emit-cert", default=None, help="Output .lean certificate file or directory")
+    g_ana.add_argument("--json", default=None, help="Write JSON audit report to path")
+    g_ana.add_argument("--sarif", default=None, help="Write SARIF 2.1.0 report to path")
+    g_ana.add_argument("--fail-on-conflict", action="store_true", help="Exit 1 on bank conflicts in addition to hard errors")
     args = p.parse_args(opt_argv)
 
     if not args.offline and not args.dir and not cmd_args:
@@ -3335,7 +3344,15 @@ compare_audit_reports = compare_ptx_reports
 
 
 def _audit_single_for_compare(
-    fpath: str, arch: str, lean_cli: str, tmpdir: str, tag: str, *, first_party_only: bool = False
+    fpath: str,
+    arch: str,
+    lean_cli: str,
+    tmpdir: str,
+    tag: str,
+    *,
+    first_party_only: bool = False,
+    includes: Optional[List[str]] = None,
+    defines: Optional[List[str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not os.path.isfile(fpath):
         return None, f"file not found: {fpath}"
@@ -3357,13 +3374,17 @@ def _audit_single_for_compare(
     sass_ops: Optional[Dict[str, Dict[str, int]]] = None
     if low.endswith(".cu"):
         artifact = os.path.join(tmpdir, f"{tag}_{Path(fpath).stem}.ptx")
-        ok, eff_arch, err = compile_cu_to_ptx(fpath, artifact, arch=arch)
+        ok, eff_arch, err = compile_cu_to_ptx(
+            fpath, artifact, arch=arch, includes=includes or [], defines=defines or []
+        )
         if not ok:
             return None, f"CUDA->PTX failed for {fpath}: {err}"
     elif low.endswith(".hip"):
         subcmd = "audit-amdgpu"
         artifact = os.path.join(tmpdir, f"{tag}_{Path(fpath).stem}.s")
-        ok, eff_arch, err = compile_hip_to_asm(fpath, artifact, arch=arch)
+        ok, eff_arch, err = compile_hip_to_asm(
+            fpath, artifact, arch=arch, includes=includes or [], defines=defines or []
+        )
         if not ok:
             return None, f"HIP->AMDGPU failed for {fpath}: {err}"
     elif low.endswith(".sass"):
@@ -3383,7 +3404,7 @@ def _audit_single_for_compare(
         if eff_arch == "auto":
             eff_arch = _detect_ptx_arch(Path(fpath).read_text(errors="replace"))
     else:
-        return None, f"unsupported file type for compare: {fpath}"
+        return None, f"unsupported file type for diff: {fpath}"
 
     rc, j_obj, _, stderr_txt = _run_lean_audit(
         lean_cli, subcmd, artifact,
@@ -3410,9 +3431,12 @@ def cmd_diff(argv: List[str]) -> int:
     p.add_argument("before", help="Baseline .ptx, .s, .ttgir, .cu, .hip, .cubin, .hsaco, or audit JSON")
     p.add_argument("after", help="Patched .ptx, .s, .ttgir, .cu, .hip, .cubin, .hsaco, or audit JSON")
     p.add_argument("--arch", default="auto", help="Target arch (auto, sm_80, sm_90a, sm_100a, sm_120, gfx942, gfx950)")
+    p.add_argument("-I", "--include", action="append", default=[], help="Include directory for .cu/.hip compilation")
+    p.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for .cu/.hip compilation")
     p.add_argument("--first-party-only", action="store_true", help="Skip third-party library headers (CUB/Thrust/rocPRIM) during audit")
-    p.add_argument("--json", dest="json_out", action="store_true", help="Print comparison report as JSON")
-    p.add_argument("--markdown", action="store_true", help="Print comparison report as a Markdown table")
+    g_fmt = p.add_mutually_exclusive_group()
+    g_fmt.add_argument("--json", dest="json_out", action="store_true", help="Print comparison report as JSON")
+    g_fmt.add_argument("--markdown", action="store_true", help="Print comparison report as a Markdown table")
     args = p.parse_args(argv)
 
     lean_cli = _find_lean_cli()
@@ -3422,13 +3446,15 @@ def cmd_diff(argv: List[str]) -> int:
 
     with tempfile.TemporaryDirectory(prefix="tilecert_cmp_") as tmpdir:
         b_doc, b_err = _audit_single_for_compare(
-            args.before, args.arch, lean_cli or "", tmpdir, "before", first_party_only=args.first_party_only
+            args.before, args.arch, lean_cli or "", tmpdir, "before",
+            first_party_only=args.first_party_only, includes=args.include, defines=args.define,
         )
         if b_doc is None:
             print(f"ERROR: {b_err}", file=sys.stderr)
             return 2
         a_doc, a_err = _audit_single_for_compare(
-            args.after, args.arch, lean_cli or "", tmpdir, "after", first_party_only=args.first_party_only
+            args.after, args.arch, lean_cli or "", tmpdir, "after",
+            first_party_only=args.first_party_only, includes=args.include, defines=args.define,
         )
         if a_doc is None:
             print(f"ERROR: {a_err}", file=sys.stderr)
@@ -3450,6 +3476,8 @@ def cmd_diff(argv: List[str]) -> int:
                 f"| `{k['kernel']}` | {k['status']} | {k['before_wavefronts']}→{k['after_wavefronts']} ({k['wavefront_delta']:+d}) "
                 f"| {rd} | {wr} | {sp} | {ops} |"
             )
+        for reg in report.get("regressions") or []:
+            print(f"\n- {reg}")
     else:
         for k in report["kernels"]:
             bo = k["before_ops"]

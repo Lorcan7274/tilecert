@@ -149,6 +149,7 @@ def test_unified_tilecert_layout_cli(tmp_path: Path):
     ptx_f.write_text(".version 8.7\n.target sm_100a\n.address_size 64\n.visible .entry ok_k(.param .u32 p0) { ret; }\n")
     hdr_f = tmp_path / "cute_tile.cuh"
     hdr_f.write_text("using Sw = Swizzle<3, 4, 3>;\n")
+    hdr_sarif = tmp_path / "hdr.sarif"
     cmds = [
         (["layout", "--layout", "ComposedLayout(Swizzle<3,4,3>, 0, Layout<(8,128),(128,1)>)", "--arch", "sm90", "--width", "b128"], 0),
         (["layout", "--tma", "SW128_32B", "--base", "1024", "--arch", "sm100"], 0),
@@ -164,7 +165,7 @@ def test_unified_tilecert_layout_cli(tmp_path: Path):
         (["layout", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "92", "--buf-bytes", "23040"], 1),
         (["layout", "--parametric", "--stride-param", "stride", "--arch", "sm90", "--width", "b128", "--json"], 0),
         (["layout", str(ptx_f)], 2),
-        (["audit", str(hdr_f)], 0),
+        (["audit", str(hdr_f), "--sarif", str(hdr_sarif)], 0),
     ]
     for args, exp_rc in cmds:
         r = subprocess.run([sys.executable, "-m", "tilecert.cli"] + args, cwd=REPO_ROOT, text=True, capture_output=True)
