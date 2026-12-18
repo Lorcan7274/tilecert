@@ -37,9 +37,9 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
         if sr == "SR_TID.Y" then hasTidY := true
         else if sr == "SR_WARPID" then hasWarpId := true
       instrs := instrs.push ins
-  let loops := detectSassLoops instrs labelToPc
   let (blocks, pcToBlk) := buildSassBlocks instrs labelToPc
   let numBlks := blocks.size
+  let blkInLoop := computeSassLoopBlocks blocks pcToBlk labelToPc
   -- Forward DAG dataflow tables: feasible incoming states + structural fallback + BRX switch join.
   let mut feasIn   : Array (Option SassState) := Array.replicate numBlks none
   let mut structIn : Array (Option SassState) := Array.replicate numBlks none
@@ -84,7 +84,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
         | some (true, _, 7) => true
         | _ => false
       if deadGuard then continue
-      let inLoop := pcInLoop loops ins.pc
+      let inLoop := blkInLoop.getD bi false
       let b := ins.baseOp
       let op := ins.opcode
       if b == "BRA" || b == "ELECT" || b == "BSSY" || b == "BSYNC" then
@@ -443,7 +443,9 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
     | none => none
   let mut gDevecBursts : Nat := 0
   let mut gDevecHotBursts : Nat := 0
-  for blk in blocks do
+  for bi in [0:numBlks] do
+    let blk := blocks[bi]!
+    let bHot := blkInLoop.getD bi false
     let mut gBursts : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) := {}
     let flushEntries (entries : Array (Bool × Nat × Nat × Array (Int × Bool)))
         (bCnt hCnt : Nat) (warns : Array String) : Nat × Nat × Array String := Id.run do
@@ -471,7 +473,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
             if let some (rIdx, off) := parseGlobalBaseOff? addrTok then
               let key := (isSt, bpl, rIdx)
               let prev := gBursts.getD key #[]
-              gBursts := gBursts.insert key (prev.push (off, pcInLoop loops ins.pc))
+              gBursts := gBursts.insert key (prev.push (off, bHot))
       -- Flush any burst whose base register (or 64-bit pair high register) is overwritten
       if !isNonRegWriteOp b then
         let offP := skipPredPrefix ins.operands 0
@@ -515,10 +517,12 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
   let mut hotF2I : Nat := 0
   let mut hotFp16Scalar : Nat := 0
   let mut hotFp16Packed : Nat := 0
-  for blk in blocks do
+  for bi in [0:numBlks] do
+    if !blkInLoop.getD bi false then continue
+    let blk := blocks[bi]!
     for ins in blk do
       let deadG := match ins.guard with | some (true, _, 7) => true | _ => false
-      if deadG || !pcInLoop loops ins.pc then continue
+      if deadG then continue
       let b := ins.baseOp
       let op := ins.opcode
       if b == "CALL" then

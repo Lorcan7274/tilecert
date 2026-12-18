@@ -766,10 +766,12 @@ def isBackwardRelBranch (tgt : String) : Bool :=
   | none => false
 
 def computeLoopAnalysis (instrs : Array AmdInstr) (lines : Array String) : LoopAnalysis := Id.run do
+  let n := instrs.size
+  if n == 0 then return { depths := #[], loopTails := {}, regIvs := #[], m0Ivs := #[] }
   let mut lblPc : Std.HashMap String Nat := {}
   let mut addrToPc : Std.HashMap Nat Nat := {}
-  let mut pcToAddr : Array (Option Nat) := Array.replicate instrs.size none
-  for pc in [0:instrs.size] do
+  let mut pcToAddr : Array (Option Nat) := Array.replicate n none
+  for pc in [0:n] do
     match instrs[pc]! with
     | .label nm => lblPc := lblPc.insert nm pc
     | _ => pure ()
@@ -777,41 +779,97 @@ def computeLoopAnalysis (instrs : Array AmdInstr) (lines : Array String) : LoopA
       if let some bAddr := parseObjdumpByteAddr? lines[pc]! then
         addrToPc := addrToPc.insert bAddr pc
         pcToAddr := pcToAddr.set! pc (some bAddr)
-  let mut loopTails : Std.HashMap Nat Nat := {}
-  for pc in [0:instrs.size] do
+  let resolveAmdBranchTgt? (pc : Nat) (tgt : String) : Option Nat :=
+    match lblPc[tgt]? with
+    | some tpc => some tpc
+    | none =>
+        match parseRelBranchSimm16? tgt with
+        | some simm =>
+            match pcToAddr[pc]! with
+            | some curAddr =>
+                let tgtAddr : Int := Int.ofNat curAddr + 4 + 4 * simm
+                if tgtAddr ≥ 0 then addrToPc[tgtAddr.toNat]? else none
+            | none =>
+                if simm < 0 then
+                  let backSteps := (-simm).toNat
+                  some (if backSteps ≤ pc then pc - backSteps else 0)
+                else
+                  let fwd := pc + 1 + simm.toNat
+                  if fwd < n then some fwd else none
+        | none => none
+  let isAmdEndLine (pc : Nat) : Bool :=
+    if pc < lines.size then fastHasSub lines[pc]!.toLower "s_endpgm" else false
+  let isAmdCondBranch (pc : Nat) : Bool :=
+    if pc < lines.size then fastHasSub lines[pc]!.toLower "s_cbranch" else true
+  -- Build AMDGPU basic-block CFG for exact dominator natural-loop detection
+  let mut isLeader := Array.replicate n false
+  isLeader := isLeader.set! 0 true
+  for pc in [0:n] do
     match instrs[pc]! with
+    | .label _ => isLeader := isLeader.set! pc true
     | .branch tgt =>
-        let tpc? : Option Nat :=
-          match lblPc[tgt]? with
-          | some tpc => some tpc
-          | none =>
-              match parseRelBranchSimm16? tgt with
-              | some simm =>
-                  if simm < 0 then
-                    match pcToAddr[pc]! with
-                    | some curAddr =>
-                        let tgtAddr : Int := Int.ofNat curAddr + 4 + 4 * simm
-                        if tgtAddr ≥ 0 then addrToPc[tgtAddr.toNat]? else none
-                    | none =>
-                        let backSteps := (-simm).toNat
-                        some (if backSteps ≤ pc then pc - backSteps else 0)
-                  else none
-              | none => none
-        match tpc? with
-        | some tpc =>
-            if tpc ≤ pc then
-              let prev := loopTails.getD tpc pc
-              loopTails := loopTails.insert tpc (max prev pc)
-        | none => pure ()
-    | _ => pure ()
+        if let some tpc := resolveAmdBranchTgt? pc tgt then
+          if tpc < n then isLeader := isLeader.set! tpc true
+        if pc + 1 < n then isLeader := isLeader.set! (pc + 1) true
+    | _ =>
+        if isAmdEndLine pc && pc + 1 < n then
+          isLeader := isLeader.set! (pc + 1) true
+  let mut blkStart : Array Nat := #[]
+  let mut blkEnd : Array Nat := #[]
+  let mut pcToBb := Array.replicate n 0
+  let mut curStart := 0
+  for pc in [0:n] do
+    if pc > curStart && isLeader[pc]! then
+      let bIdx := blkStart.size
+      blkStart := blkStart.push curStart
+      blkEnd := blkEnd.push pc
+      for p in [curStart:pc] do pcToBb := pcToBb.set! p bIdx
+      curStart := pc
+  let lastIdx := blkStart.size
+  blkStart := blkStart.push curStart
+  blkEnd := blkEnd.push n
+  for p in [curStart:n] do pcToBb := pcToBb.set! p lastIdx
+  let numBbs := blkStart.size
+  let mut succs : Array (Array Nat) := Array.replicate numBbs #[]
+  for bi in [0:numBbs] do
+    let en := blkEnd[bi]!
+    let mut s : Array Nat := #[]
+    if en > blkStart[bi]! then
+      let lastPc := en - 1
+      match instrs[lastPc]! with
+      | .branch tgt =>
+          if let some tpc := resolveAmdBranchTgt? lastPc tgt then
+            if tpc < n then
+              let tbb := pcToBb[tpc]!
+              if !s.contains tbb then s := s.push tbb
+          if isAmdCondBranch lastPc && bi + 1 < numBbs then
+            if !s.contains (bi + 1) then s := s.push (bi + 1)
+      | _ =>
+          if !isAmdEndLine lastPc && bi + 1 < numBbs then
+            s := s.push (bi + 1)
+    succs := succs.set! bi s
+  let (_, loopHdrs, bbLoopDepth) := computeNaturalLoops succs
+  let mut depths := Array.replicate n 0
+  for pc in [0:n] do
+    let bb := pcToBb[pc]!
+    if bb < bbLoopDepth.size then
+      depths := depths.set! pc bbLoopDepth[bb]!
+  let mut loopTails : Std.HashMap Nat Nat := {}
+  for (hdrBb, backBbs) in loopHdrs.toList do
+    if hdrBb < numBbs then
+      let hdrPc := blkStart[hdrBb]!
+      let mut maxTail := hdrPc
+      for bb in backBbs do
+        if bb < numBbs && blkEnd[bb]! > 0 then
+          maxTail := max maxTail (blkEnd[bb]! - 1)
+      loopTails := loopTails.insert hdrPc maxTail
   let loops := loopTails.toList
-  let mut depths := Array.replicate instrs.size 0
   let mut regIvs : Array (Nat × Nat × Nat × Nat) := #[]
   let mut m0Ivs : Array (Nat × Nat × Nat) := #[]
   for (hdr, tail) in loops do
-    let hi := min (tail + 1) instrs.size
+    let hi := min (tail + 1) n
     for j in [hdr : hi] do
-      depths := depths.set! j (depths[j]! + 1)
+      if depths[j]! == 0 then continue
       match instrs[j]! with
       | .binOp .add dst a b =>
           match a, b with

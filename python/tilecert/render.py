@@ -494,5 +494,6 @@ def _print_lean_summary(
             )):
                 print(f"  WARN [LINT]: {w}", file=stream)
         for e in k_errs:
-            print(f"  ERROR [PROVED]: {e}", file=stream)
+            tag = "STATIC" if "Uninitialized" in str(e) else "PROVED"
+            print(f"  ERROR [{tag}]: {e}", file=stream)
     return n_err, n_conf, len(fixes)

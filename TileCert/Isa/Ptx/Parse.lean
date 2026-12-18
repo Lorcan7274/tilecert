@@ -342,6 +342,32 @@ structure ParsedPtxKernel where
   smemDecls    : Std.HashMap String PtxSmemDecl
   staticSmem   : Nat
   minLargeAlign : Option Nat
+  ntidX?       : Option Nat := none
+  ntidY?       : Option Nat := none
+
+/-- Parse `.reqntid X[, Y[, Z]]` or `.maxntid X[, Y[, Z]]` directive into `(isReq, x, y)`. -/
+def parsePtxNtidDirective? (stmt : String) : Option (Bool × Nat × Nat) := Id.run do
+  let s := trimS stmt
+  let (isReq, rest?) : (Bool × Option String) :=
+    if s.startsWith ".reqntid" then (true, some (trimS (fastSlice s 8 s.utf8ByteSize)))
+    else if s.startsWith ".maxntid" then (false, some (trimS (fastSlice s 8 s.utf8ByteSize)))
+    else (false, none)
+  let some rest := rest? | return none
+  let parts := rest.splitOn ","
+  let parseDim (raw : String) : Option Nat :=
+    let t := trimS raw
+    let (tok, _) := splitFirstWsPtx t
+    tok.toNat?
+  match parts with
+  | xStr :: yStr :: _ =>
+      if let some x := parseDim xStr then
+        return some (isReq, x, (parseDim yStr).getD 1)
+      return none
+  | xStr :: [] =>
+      if let some x := parseDim xStr then
+        return some (isReq, x, 1)
+      return none
+  | [] => return none
 
 def resolvePtxLabel? (k : ParsedPtxKernel) (fromPc : Nat) (lbl : String) : Option Nat :=
   let sc := if fromPc < k.insts.size then k.insts[fromPc]!.scopeId else 0
@@ -372,6 +398,9 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
 
   let mut localStaticSmem : Nat := 0
   let mut minLargeAlign : Option Nat := none
+  let mut ntidX? : Option Nat := none
+  let mut ntidY? : Option Nat := none
+  let mut hasReqNtid : Bool := false
   let mut fileTable := fileTable0
   let mut isLibCache : Std.HashMap Nat Bool := {}
   for (fid, fpath) in fileTable0.toList do
@@ -392,7 +421,8 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     -- Fast skip for `.reg`/`.param`/`.local`/`.pragma`/`.align` declarations (huge in mega-PTX)
     if fastByteAt stripped 0 == 46 && !fastHasSub stripped ";" then
       let b1 := fastByteAt stripped 1
-      if b1 != 108 && b1 != 102 && b1 != 115 && b1 != 101 && b1 != 118 && b1 != 119 && b1 != 99 then
+      if b1 != 108 && b1 != 102 && b1 != 115 && b1 != 101 && b1 != 118 && b1 != 119 && b1 != 99 &&
+         b1 != 114 && b1 != 109 then
         continue
     if fastByteAt stripped 0 == 46 then
       if stripped.startsWith ".reg" || stripped.startsWith ".param" ||
@@ -427,6 +457,13 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
           stmt := rest
           if stmt.isEmpty then continue
         if fastByteAt stmt 0 == 46 then
+          if stmt.startsWith ".reqntid" || stmt.startsWith ".maxntid" then
+            if let some (isReq, nx, ny) := parsePtxNtidDirective? stmt then
+              if isReq || !hasReqNtid then
+                ntidX? := some nx
+                ntidY? := some ny
+                if isReq then hasReqNtid := true
+            continue
           if stmt.startsWith ".file" then
             if let some (fid, fpath) := parsePtxFileDirective? stmt then
               fileTable := fileTable.insert fid fpath
@@ -511,7 +548,8 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   return {
     name := name, rawLines := rawLines, insts := insts, labels := labels,
     scopedLabels := scopedLabels,
-    smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign
+    smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign,
+    ntidX? := ntidX?, ntidY? := ntidY?
   }
 
 /-- Fast single-pass scan extracting raw `(kernelName, bodyLines)` spans plus module-level
@@ -553,6 +591,20 @@ def scanPtxRawEntries (ptx : String) :
           i := hdrIdx + 1
           continue
         let mut body : Array String := #[]
+        -- Preserve `.reqntid` / `.maxntid` directives appearing in the `.entry` header before `{`
+        for hi in [i : hdrIdx + 1] do
+          let hl := lines[hi]!
+          let hPrefix :=
+            if hi == hdrIdx then
+              match hl.splitOn "{" with
+              | pre :: _ => pre
+              | [] => hl
+            else hl
+          for kw in [".reqntid", ".maxntid"] do
+            if fastHasSub hPrefix kw then
+              match hPrefix.splitOn kw with
+              | _ :: tail :: _ => body := body.push (kw ++ tail)
+              | _ => pure ()
         let mut depth : Int := Int.ofNat (fastCountByte hLine 123) - Int.ofNat (fastCountByte hLine 125)
         match hLine.splitOn "{" with
         | _ :: restParts =>

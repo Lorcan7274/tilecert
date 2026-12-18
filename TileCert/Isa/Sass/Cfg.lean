@@ -271,12 +271,37 @@ def buildSassBlocks (instrs : Array SassInstr) (labelToPc : Std.HashMap String N
     blocks := blocks.push cur
   return (blocks, pcToBlk)
 
+/-- Compute exact per-basic-block CFG natural-loop membership for SASS using dominator back-edges
+    (`h` dominates `u`), avoiding false positives from cold upward jumps to shared merge blocks. -/
+def computeSassLoopBlocks (blocks : Array (Array SassInstr)) (pcToBlk : Std.HashMap Nat Nat)
+    (labelToPc : Std.HashMap String Nat := {}) : Array Bool := Id.run do
+  let numBlks := blocks.size
+  if numBlks == 0 then return #[]
+  let mut succs : Array (Array Nat) := Array.replicate numBlks #[]
+  for bi in [0:numBlks] do
+    let blk := blocks[bi]!
+    let mut s : Array Nat := #[]
+    let term? := if blk.isEmpty then none else analyzeTerminator labelToPc blk[blk.size - 1]!
+    match term? with
+    | none =>
+        if bi + 1 < numBlks then s := s.push (bi + 1)
+    | some (tgt?, falls, _, _) =>
+        if let some tpc := tgt? then
+          if let some dst := pcToBlk.get? tpc then
+            if !s.contains dst then s := s.push dst
+        if falls && bi + 1 < numBlks then
+          if !s.contains (bi + 1) then s := s.push (bi + 1)
+    succs := succs.set! bi s
+  let (_, _, bbDepth) := computeNaturalLoops succs
+  return bbDepth.map (· > 0)
+
 /-- Resolve a `SassVal` to concrete 32-lane addresses `(addrsU32, isUniformAddr)` when either
     concrete or uniform-coefficient affine (uniform constant-bank base offset). -/
 def resolveConcreteAddr? (mask : Nat) (aval : SassVal) : Option (Array UInt32 × Bool) :=
   match aval with
   | .unif v _ => some (Array.replicate 32 v, true)
-  | .vec a _  => if a.size == 32 then some (a, SassVal.uniformOnMask mask a) else none
+  | .vec a _ dm =>
+      if a.size == 32 && (mask &&& dm) == mask then some (a, SassVal.uniformOnMask mask a) else none
   | .affine _ base coeff _ =>
       if base.size == 32 && coeff.size == 32 && SassVal.uniformOnMask mask coeff then
         some (base, SassVal.uniformOnMask mask base)

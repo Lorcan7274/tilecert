@@ -30,7 +30,17 @@ def _run_py_cli(*args: str) -> subprocess.CompletedProcess[str]:
 def test_versions_match_current() -> None:
     from tilecert import __version__
 
-    assert __version__ == "0.5.0"
+    canonical = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    assert __version__ == canonical
+    r_sync = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "sync_version.py"), "--check"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert r_sync.returncode == 0, r_sync.stdout + r_sync.stderr
+
     r_py = _run_py_cli("--version")
     assert r_py.returncode == 0
     assert r_py.stdout.strip() == f"tilecert {__version__}"

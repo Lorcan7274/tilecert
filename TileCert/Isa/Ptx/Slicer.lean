@@ -605,23 +605,27 @@ def extractPtxSymPathsCached (k : ParsedPtxKernel) (cfg : PtxCfg)
     (out, stOut.defMemo)
 
 /-- Trace the backward address slice of `instIdx` to identify a unique static `.shared` symbol
-    (for per-symbol SMEM bounds checking) and detect multi-warp thread/CTA coordinate usage. -/
+    (for per-symbol SMEM bounds checking) and detect multi-warp thread/CTA coordinate usage.
+    Returns `(symDecl?, multiWarp, tidXWarp, usesUnmaskedTidX)`. -/
 def findSmemSymAndMultiWarp (k : ParsedPtxKernel) (cfg : PtxCfg)
-    (allDefs : Std.HashMap String (Array Nat)) (instIdx : Nat) : (Option PtxSmemDecl × Bool × Bool) := Id.run do
+    (allDefs : Std.HashMap String (Array Nat)) (instIdx : Nat) :
+    (Option PtxSmemDecl × Bool × Bool × Bool) := Id.run do
   let ins0 := k.insts[instIdx]!
-  if ins0.srcs.isEmpty then return (none, false, false)
+  if ins0.srcs.isEmpty then return (none, false, false, false)
   let (reg0, _) := parseAddrBracket ins0.srcs[0]!
-  let mut work : Array (String × Nat × Bool) := #[(reg0, instIdx, false)]
-  let mut visitedStates : Std.HashSet (Nat × Bool) := {}
+  -- Worklist entries: `(tokRaw, atPc, underShift, underMask31)`
+  let mut work : Array (String × Nat × Bool × Bool) := #[(reg0, instIdx, false, false)]
+  let mut visitedStates : Std.HashSet (Nat × Bool × Bool) := {}
   let mut foundSym? : Option PtxSmemDecl := none
   let mut sawExtern := false
   let mut ambiguous := false
   let mut multiWarp := false
   let mut tidXWarp := false
+  let mut unmaskedTidX := false
   let mut steps := 0
   while !work.isEmpty && steps < 96 do
     steps := steps + 1
-    let (tokRaw, atPc, underShift) := work[work.size - 1]!
+    let (tokRaw, atPc, underShift, underMask31) := work[work.size - 1]!
     work := work.pop
     let tok := trimS tokRaw
     if tok == "%warpid" || tok == "%tid.y" || tok == "%tid.z" ||
@@ -637,15 +641,16 @@ def findSmemSymAndMultiWarp (k : ParsedPtxKernel) (cfg : PtxCfg)
       continue
     if tok.startsWith "[" && tok.endsWith "]" then
       let (r2, _) := parseAddrBracket tok
-      work := work.push (r2, atPc, underShift)
+      work := work.push (r2, atPc, underShift, underMask31)
       continue
     if tok == "%tid.x" then
       if underShift then tidXWarp := true
+      if !underMask31 then unmaskedTidX := true
       continue
     if (parseIntConst? tok).isSome || tok == "%laneid" then continue
     for dPc in reachingDefs allDefs cfg tok atPc do
-      if visitedStates.contains (dPc, underShift) then continue
-      visitedStates := visitedStates.insert (dPc, underShift)
+      if visitedStates.contains (dPc, underShift, underMask31) then continue
+      visitedStates := visitedStates.insert (dPc, underShift, underMask31)
       let d := k.insts[dPc]!
       let dop := d.opcode
       let bop := fastBeforeDot dop
@@ -660,9 +665,24 @@ def findSmemSymAndMultiWarp (k : ParsedPtxKernel) (cfg : PtxCfg)
                    else if isDefaultPrmt dop then min 3 d.srcs.size
                    else d.srcs.size
         -- Detect warp-ID extraction from `%tid.x` (`shr.u32 %r, %tid.x, 3/4/5`, `div`, `bfe` of bits ≥ 5),
-        -- resetting `underShift` if `%tid.x` was masked down to lane bits (`and _, 31` or `rem _, 32`).
+        -- resetting `underShift` and setting `underMask31` if `%tid.x` was masked to lane bits (`& 31` / `% 32`).
+        let isLaneMasked : Bool :=
+          if bop == "and" && d.srcs.size ≥ 2 then
+            let m0 := parseIntConst? (trimS d.srcs[0]!)
+            let m1 := parseIntConst? (trimS d.srcs[1]!)
+            match m0, m1 with
+            | some m, _ => m ≥ 0 && m ≤ 31
+            | _, some m => m ≥ 0 && m ≤ 31
+            | _, _ => false
+          else if bop == "rem" && d.srcs.size ≥ 2 then
+            match parseIntConst? (trimS d.srcs[1]!) with
+            | some m => m > 0 && m ≤ 32
+            | none => false
+          else false
+        let childMask31 : Bool := underMask31 || isLaneMasked
         let childShift : Bool :=
-          if bop == "shr" && d.srcs.size ≥ 2 then
+          if isLaneMasked then false
+          else if bop == "shr" && d.srcs.size ≥ 2 then
             match parseIntConst? (trimS d.srcs[1]!) with
             | some sh => if sh ≥ 1 then true else underShift
             | none => true
@@ -674,22 +694,12 @@ def findSmemSymAndMultiWarp (k : ParsedPtxKernel) (cfg : PtxCfg)
             match parseIntConst? (trimS d.srcs[1]!), parseIntConst? (trimS d.srcs[2]!) with
             | some pos, some len => if pos + len > 5 then true else underShift
             | _, _ => true
-          else if bop == "and" && d.srcs.size ≥ 2 then
-            let m0 := parseIntConst? (trimS d.srcs[0]!)
-            let m1 := parseIntConst? (trimS d.srcs[1]!)
-            match m0, m1 with
-            | some m, _ => if m ≥ 0 && m ≤ 31 then false else underShift
-            | _, some m => if m ≥ 0 && m ≤ 31 then false else underShift
-            | _, _ => underShift
-          else if bop == "rem" && d.srcs.size ≥ 2 then
-            match parseIntConst? (trimS d.srcs[1]!) with
-            | some m => if m > 0 && m ≤ 32 then false else underShift
-            | none => underShift
           else underShift
         for si in [0:lim] do
           let sShift := if (bop == "shr" || bop == "div" || bop == "bfe") && si > 0 then underShift else childShift
-          work := work.push (d.srcs[si]!, dPc, sShift)
-  return (if !sawExtern && !ambiguous then foundSym? else none, multiWarp, tidXWarp)
+          let sMask31 := if (bop == "shr" || bop == "div" || bop == "bfe" || bop == "rem") && si > 0 then underMask31 else childMask31
+          work := work.push (d.srcs[si]!, dPc, sShift, sMask31)
+  return (if !sawExtern && !ambiguous then foundSym? else none, multiWarp, tidXWarp, unmaskedTidX)
 
 /-- Resolved state space for a generic-space PTX memory instruction (`ld.*`/`st.*`/`atom.*`/`red.*`). -/
 inductive GenericSpace where
@@ -1013,21 +1023,6 @@ partial def evalPtxPredMask (k : ParsedPtxKernel) (cfg : PtxCfg)
     if defNegDual then mask := fullWarpMask32 ^^^ (mask &&& fullWarpMask32)
     return some mask
   return none
-
-def bbDominates (bbIdom : Array Int) (a b : Nat) : Bool := Id.run do
-  if a == b then return true
-  if b ≥ bbIdom.size then return false
-  let mut cur := b
-  let mut steps := 0
-  while cur != 0 && steps < bbIdom.size do
-    steps := steps + 1
-    let id := bbIdom[cur]!
-    if id < 0 then return false
-    let next := id.toNat
-    if next == a then return true
-    if next == cur then return false
-    cur := next
-  return a == 0
 
 /-- Collect dominating conditional branch guards `(brPc, predStr, isTakenEdge)` along the
     immediate-dominator chain above basic block `bbStart`. -/

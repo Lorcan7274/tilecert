@@ -533,7 +533,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     for pcI in [0:k.insts.size] do
       let ins := k.insts[pcI]!
       if !ins.isLabel && ins.opcode.startsWith "cp.async.bulk.tensor" then
-        let (sym?, _, _) := findSmemSymAndMultiWarp k cfg allDefs pcI
+        let (sym?, _, _, _) := findSmemSymAndMultiWarp k cfg allDefs pcI
         if let some d := sym? then
           resolvedAnyTmaBuf := true
           if d.alignBytes < 16 then
@@ -568,11 +568,20 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
             hasAnySmemStore := true
             break
 
+  let explicitWarpsX? : Option Nat :=
+    match (lookupConstArg? constArgs "%ntid.x").orElse (fun _ => k.ntidX?) with
+    | some nx => if nx > 0 then some (max 1 (min 32 ((nx + 31) / 32))) else none
+    | none => none
+
   let trackUninit : Bool :=
     (!hasAsyncDma) && hasAnySmemStore && k.staticSmem > 0 &&
     totalLayoutBytes > 0 && totalLayoutBytes ≤ 65536
-  let mut writtenBytes : Array Bool :=
-    if trackUninit then Array.replicate totalLayoutBytes false else #[]
+  -- Per-byte minimum warp index (`0..31`) that writes each SMEM byte (`999` = never written).
+  -- Tracking `writtenMinWarp` lets us intersect store warp-bounds with load warp-bounds when
+  -- `ntid.x` is unspecified (handling fully unrolled multi-warp stores with zero ad-hoc heuristics).
+  let mut writtenMinWarp : Array Nat :=
+    if trackUninit then Array.replicate totalLayoutBytes 999 else #[]
+  let mut maxLegalWarps : Nat := explicitWarpsX?.getD 32
   let mut unknownStoreSeen := false
   let mut seenStore := false
   let mut seenBarrierAfterStore := false
@@ -666,10 +675,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     let (paths, nextDefMemo) :=
       extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder sliceDefMemo pcI 4 2048 siteWarpIdx
     sliceDefMemo := nextDefMemo
-    let (symDecl?, usesMultiWarp, usesTidXWarp) :=
+    let (symDecl?, usesMultiWarp, usesTidXWarp, usesUnmaskedTidX) :=
       if k.staticSmem > 0 || trackUninit then
         findSmemSymAndMultiWarp k cfg allDefs pcI
-      else (none, false, false)
+      else (none, false, false, false)
     let (ab, w) : (Nat × AccessWidth) :=
       if isCpAsync then cpAsyncAccessInfo op ins.srcs
       else (ptxAccessBytes op, ptxAccessWidth op)
@@ -859,22 +868,108 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
             let stK2? := if !hasK2 then some 1 else loopTripBoundForSlot? cfg loopIvs pcI 1
             match stK?, stK2? with
             | some tk, some tk2 =>
-                for kv in [0:min tk 256] do
-                  for k2v in [0:min tk2 64] do
+                let tkLim := min tk 256
+                let tk2Lim := min tk2 64
+                for kv in [0:tkLim] do
+                  for k2v in [0:tk2Lim] do
                     for stv in [0:nStage] do
                       for li in [0:laneLimit] do
                         if hli : li < 32 then
                           let l : Fin 32 := ⟨li, hli⟩
                           if laneActive32 activeMask l then
                             let a := exprNorm.eval li kv k2v stv
-                            if a < writtenBytes.size then
-                              let hi := min (a + ab) writtenBytes.size
+                            if a < writtenMinWarp.size then
+                              let hi := min (a + ab) writtenMinWarp.size
                               for bi in [a:hi] do
-                                writtenBytes := writtenBytes.set! bi true
+                                if siteWarpIdx < writtenMinWarp[bi]! then
+                                  writtenMinWarp := writtenMinWarp.set! bi siteWarpIdx
+                -- Multi-warp SMEM write union across warps `wi ∈ [0, maxLegalWarps)`:
+                -- when `st.shared` indexes by unmasked `%tid.x`, warps 1..N-1 also populate
+                -- `writtenMinWarp` before `bar.sync`, stopping at the declared buffer boundary.
+                if usesUnmaskedTidX && maxLegalWarps > 1 then
+                  let boundedByDecl := explicitWarpsX?.isNone
+                  let wLo := loBound
+                  let wHi := if hiBound > loBound then hiBound else writtenMinWarp.size
+                  let mut inBoundsWarps : Nat := max (siteWarpIdx + 1) 1
+                  for wi in [0:maxLegalWarps] do
+                    if wi == siteWarpIdx then continue
+                    let (wMask, bbcW) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs wi
+                    bbMaskCache := bbcW
+                    if wMask == 0 then
+                      if boundedByDecl then break else continue
+                    let (wPaths, _) :=
+                      extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder {} pcI 4 2048 wi
+                    let mut stopWarps := false
+                    for wExprRaw in wPaths do
+                      let wExprNorm := normalizeRingStage wExprRaw
+                      if !wExprNorm.onlyLK then continue
+                      if boundedByDecl then
+                        let maxKv := if tkLim > 0 then tkLim - 1 else 0
+                        let maxK2v := if tk2Lim > 0 then tk2Lim - 1 else 0
+                        let mut anyInBounds := false
+                        let mut anyOob := false
+                        for li in [0:laneLimit] do
+                          if hli : li < 32 then
+                            let l : Fin 32 := ⟨li, hli⟩
+                            if laneActive32 wMask l then
+                              let a0 := wExprNorm.eval li 0 0 0
+                              let aMax := wExprNorm.eval li maxKv maxK2v 0
+                              if a0 ≥ wLo && a0 + ab ≤ wHi && aMax ≥ wLo && aMax + ab ≤ wHi then
+                                anyInBounds := true
+                              else
+                                anyOob := true
+                        if !anyInBounds || anyOob then
+                          stopWarps := true
+                          break
+                      inBoundsWarps := max inBoundsWarps (wi + 1)
+                      for kv in [0:tkLim] do
+                        for k2v in [0:tk2Lim] do
+                          for stv in [0:nStage] do
+                            for li in [0:laneLimit] do
+                              if hli : li < 32 then
+                                let l : Fin 32 := ⟨li, hli⟩
+                                if laneActive32 wMask l then
+                                  let a := wExprNorm.eval li kv k2v stv
+                                  if a < writtenMinWarp.size then
+                                    let hi := min (a + ab) writtenMinWarp.size
+                                    for bi in [a:hi] do
+                                      if wi < writtenMinWarp[bi]! then
+                                        writtenMinWarp := writtenMinWarp.set! bi wi
+                    if stopWarps then break
+                  if boundedByDecl then
+                    maxLegalWarps := min maxLegalWarps inBoundsWarps
             | _, _ =>
                 unknownStoreSeen := true
         else
           if !unknownStoreSeen && exprNorm.onlyLK && !usesMultiWarp && (seenBarrierAfterStore || !seenStore) then
+            -- Tighten `maxLegalWarps` using this load's own declared buffer bounds when `ntid.x` is unspecified
+            if explicitWarpsX?.isNone && usesUnmaskedTidX && maxLegalWarps > 1 then
+              let wLo := loBound
+              let wHi := if hiBound > loBound then hiBound else writtenMinWarp.size
+              let mut loadOkWarps : Nat := max (siteWarpIdx + 1) 1
+              for wi in [1:maxLegalWarps] do
+                let (wMask, bbcW) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs wi
+                bbMaskCache := bbcW
+                if wMask == 0 then
+                  -- Inactive warps never go OOB on this load; keep checking larger warps only if needed
+                  loadOkWarps := max loadOkWarps (wi + 1)
+                  continue
+                let (wPaths, _) :=
+                  extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder {} pcI 4 2048 wi
+                let mut oobHere := false
+                for wExprRaw in wPaths do
+                  let wExprNorm := normalizeRingStage wExprRaw
+                  if !wExprNorm.onlyLK then continue
+                  for li in [0:laneLimit] do
+                    if hli : li < 32 then
+                      let l : Fin 32 := ⟨li, hli⟩
+                      if laneActive32 wMask l then
+                        let a0 := wExprNorm.eval li 0 0 0
+                        if a0 < wLo || a0 + ab > wHi then
+                          oobHere := true
+                if oobHere then break
+                loadOkWarps := max loadOkWarps (wi + 1)
+              maxLegalWarps := min maxLegalWarps loadOkWarps
             let mut firstUninit? : Option Nat := none
             for stv in [0:nStage] do
               for li in [0:laneLimit] do
@@ -882,9 +977,9 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   let l : Fin 32 := ⟨li, hli⟩
                   if laneActive32 activeMask l then
                     let a := exprNorm.eval li 0 0 stv
-                    if a < writtenBytes.size && a + ab ≤ writtenBytes.size then
+                    if a < writtenMinWarp.size && a + ab ≤ writtenMinWarp.size then
                       for bi in [a : a + ab] do
-                        if !writtenBytes[bi]! then
+                        if writtenMinWarp[bi]! ≥ maxLegalWarps then
                           uninitRead := true
                           if firstUninit?.isNone then firstUninit? := some bi
             if uninitRead then

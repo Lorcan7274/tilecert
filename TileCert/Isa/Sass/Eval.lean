@@ -15,7 +15,7 @@ open TileCert.Hardware
     on a constant-bank runtime parameter `c[0x0][off]`. -/
 inductive SassVal where
   | unif (v : UInt32) (paramBase : Bool := false)
-  | vec (vals : Array UInt32) (paramBase : Bool := false)
+  | vec (vals : Array UInt32) (paramBase : Bool := false) (defMask : Nat := fullWarpMask32)
   | affine (paramName : String) (base : Array UInt32) (coeff : Array UInt32) (paramBase : Bool := true)
   | unknown
   deriving Repr, BEq
@@ -23,8 +23,13 @@ inductive SassVal where
 namespace SassVal
 
 @[inline] def isParamBase : SassVal → Bool
-  | .unif _ pb | .vec _ pb | .affine _ _ _ pb => pb
+  | .unif _ pb | .vec _ pb _ | .affine _ _ _ pb => pb
   | .unknown => false
+
+@[inline] def defMaskOf : SassVal → Nat
+  | .unif _ _ | .affine _ _ _ _ => fullWarpMask32
+  | .vec _ _ dm => dm
+  | .unknown => 0
 
 /-- Return `some v` if all 32 elements of `a` equal `v`. -/
 def uniformElem? (a : Array UInt32) : Option UInt32 := Id.run do
@@ -52,31 +57,40 @@ def zip32 (f : UInt32 → UInt32 → UInt32) (a b : Array UInt32) : Array UInt32
 
 def toVec32 : SassVal → Option (Array UInt32)
   | .unif v _ => some (Array.replicate 32 v)
-  | .vec a _  => if a.size == 32 then some a else none
+  | .vec a _ dm => if a.size == 32 && dm == fullWarpMask32 then some a else none
+  | .affine _ _ _ _ | .unknown => none
+
+def toVec32Partial : SassVal → Option (Array UInt32 × Nat)
+  | .unif v _ => some (Array.replicate 32 v, fullWarpMask32)
+  | .vec a _ dm => if a.size == 32 && dm != 0 then some (a, dm) else none
   | .affine _ _ _ _ | .unknown => none
 
 def mapUnary (f : UInt32 → UInt32) : SassVal → SassVal
   | .unif v pb => .unif (f v) pb
-  | .vec a pb  => .vec (a.map f) pb
+  | .vec a pb dm => .vec (a.map f) pb dm
   | .affine _ _ _ _ | .unknown => .unknown
 
 def mapBinary (f : UInt32 → UInt32 → UInt32) : SassVal → SassVal → SassVal
   | .unif a pa, .unif b pb => .unif (f a b) (pa || pb)
-  | .unif a pa, .vec bs pb => .vec (bs.map (fun b => f a b)) (pa || pb)
-  | .vec as pa, .unif b pb => .vec (as.map (fun a => f a b)) (pa || pb)
-  | .vec as pa, .vec bs pb =>
-      if as.size == 32 && bs.size == 32 then .vec (zip32 f as bs) (pa || pb) else .unknown
+  | .unif a pa, .vec bs pb dm => .vec (bs.map (fun b => f a b)) (pa || pb) dm
+  | .vec as pa dm, .unif b pb => .vec (as.map (fun a => f a b)) (pa || pb) dm
+  | .vec as pa dm1, .vec bs pb dm2 =>
+      let dm := dm1 &&& dm2
+      if as.size == 32 && bs.size == 32 && dm != 0 then .vec (zip32 f as bs) (pa || pb) dm else .unknown
   | _, _ => .unknown
 
 def mapTernary (f : UInt32 → UInt32 → UInt32 → UInt32) (x y z : SassVal) : SassVal :=
   match x, y, z with
   | .unif a pa, .unif b pb, .unif c pc => .unif (f a b c) (pa || pb || pc)
   | _, _, _ =>
-      match x.toVec32, y.toVec32, z.toVec32 with
-      | some ax, some ay, some az => Id.run do
-          let mut out := Array.mkEmpty 32
-          for i in [0:32] do out := out.push (f ax[i]! ay[i]! az[i]!)
-          return .vec out (x.isParamBase || y.isParamBase || z.isParamBase)
+      match x.toVec32Partial, y.toVec32Partial, z.toVec32Partial with
+      | some (ax, dmx), some (ay, dmy), some (az, dmz) =>
+          let dm := dmx &&& dmy &&& dmz
+          if dm == 0 then .unknown
+          else Id.run do
+            let mut out := Array.mkEmpty 32
+            for i in [0:32] do out := out.push (f ax[i]! ay[i]! az[i]!)
+            return .vec out (x.isParamBase || y.isParamBase || z.isParamBase) dm
       | _, _, _ => .unknown
 
 /-- Exact negation preserving 1-parameter affine form. -/
@@ -190,17 +204,40 @@ def evalUrKbOperand (st : SassState) (raw : String) : KnownBits32 :=
     ⟨inner.mask, (~~~inner.val) &&& inner.mask⟩
   else st.evalUrKbAtom s0
 
+/-- Project a `SassVal` to a warp-uniform scalar for hardware uniform registers (`UR0..UR63`),
+    reading the lowest active defined lane in `mask` (matching NVIDIA `R2UR` hardware semantics). -/
+def projectUniformVal (v : SassVal) (mask : Nat) : SassVal := Id.run do
+  match v with
+  | .unif _ _ | .unknown => return v
+  | .vec a pb dm =>
+      if a.size != 32 then return .unknown
+      let eff := mask &&& dm
+      for i in [0:32] do
+        if eff.testBit i then
+          return .unif a[i]! pb
+      return .unknown
+  | .affine pn baseA coeffA pb =>
+      if baseA.size != 32 || coeffA.size != 32 then return .unknown
+      for i in [0:32] do
+        if mask.testBit i then
+          return .affine pn (Array.replicate 32 baseA[i]!) (Array.replicate 32 coeffA[i]!) pb
+      return .unknown
+
 def setReg (st : SassState) (reg : SassReg) (v : SassVal) : SassState :=
   match reg with
   | .rz | .urz => st
   | .r idx     => { st with rRegs := st.rRegs.insert idx v }
   | .ur idx    =>
-      let kb := match v with | .unif c false => KnownBits32.const c | _ => KnownBits32.top
-      let st1 := { st with urRegs := st.urRegs.insert idx v }
+      -- Hardware `UR0..UR63` are physically scalar across all 32 lanes; never store a lane-varying `.vec`.
+      let uv := projectUniformVal v st.activeWarpMask
+      let kb := match uv with | .unif c false => KnownBits32.const c | _ => KnownBits32.top
+      let st1 := { st with urRegs := st.urRegs.insert idx uv }
       st1.setUrKb idx kb
 
 /-- Write a register with exact per-lane SASS predication semantics:
-    on active lanes (`mask.testBit i`) store `v[i]`; on inactive lanes keep `old[i]` (or `0` if uninit). -/
+    on active lanes (`mask.testBit i`) store `v[i]`; on inactive lanes preserve `old[i]`.
+    Per-lane definedness is tracked in `defMask` so inactive lanes of a previously-`.unknown`
+    register are never read as fabricated `0` addresses. -/
 def setRegMasked (st : SassState) (reg : SassReg) (mask : Nat) (v : SassVal) : SassState :=
   if mask == 0 then st
   else if mask == fullWarpMask32 then st.setReg reg v
@@ -208,19 +245,32 @@ def setRegMasked (st : SassState) (reg : SassReg) (mask : Nat) (v : SassVal) : S
     match reg with
     | .rz | .urz => st
     | .ur idx =>
-        -- Uniform register write under non-zero mask
-        st.setReg (.ur idx) v
+        -- Uniform register write under non-zero mask projects from lowest active lane in `mask`.
+        let uv := projectUniformVal v (st.activeWarpMask &&& mask)
+        let kb := match uv with | .unif c false => KnownBits32.const c | _ => KnownBits32.top
+        let st1 := { st with urRegs := st.urRegs.insert idx uv }
+        st1.setUrKb idx kb
     | .r idx =>
-        match v.toVec32 with
-        | some nv =>
-            let oldv := (st.getReg reg).toVec32.getD (Array.replicate 32 0)
-            let merged := Id.run do
-              let mut out := Array.mkEmpty 32
-              for i in [0:32] do
-                out := out.push (if mask.testBit i then nv[i]! else oldv[i]!)
-              return out
-            { st with rRegs := st.rRegs.insert idx (.vec merged (v.isParamBase || (st.getReg reg).isParamBase)) }
-        | none => { st with rRegs := st.rRegs.insert idx .unknown }
+        let oldReg := st.getReg reg
+        let (oldv, oldDm) : (Array UInt32 × Nat) :=
+          match oldReg.toVec32Partial with
+          | some p => p
+          | none => (Array.replicate 32 0, 0)
+        match v.toVec32Partial with
+        | some (nv, newDm) =>
+            let outDm := (oldDm &&& (fullWarpMask32 ^^^ mask)) ||| (newDm &&& mask)
+            if outDm == 0 then { st with rRegs := st.rRegs.insert idx .unknown }
+            else
+              let merged := Id.run do
+                let mut out := Array.mkEmpty 32
+                for i in [0:32] do
+                  out := out.push (if mask.testBit i then nv[i]! else oldv[i]!)
+                return out
+              { st with rRegs := st.rRegs.insert idx (.vec merged (v.isParamBase || oldReg.isParamBase) outDm) }
+        | none =>
+            let outDm := oldDm &&& (fullWarpMask32 ^^^ mask)
+            if outDm == 0 then { st with rRegs := st.rRegs.insert idx .unknown }
+            else { st with rRegs := st.rRegs.insert idx (.vec oldv oldReg.isParamBase outDm) }
 
 /-- Extract optional `.X4` / `.X8` / `.X16` addressing scale factor from a SASS register token. -/
 def regScaleFactor (tok : String) : UInt32 :=
@@ -554,7 +604,7 @@ def evalLocalSlot? (st : SassState) (raw : String) : Option Nat :=
     | some _ => st
   match evalMemAddr stWithSp raw with
   | .unif off _ => some off.toNat
-  | .vec a _ => (SassVal.uniformElem? a).map UInt32.toNat
+  | .vec a _ dm => if dm == fullWarpMask32 then (SassVal.uniformElem? a).map UInt32.toNat else none
   | .affine _ base coeff _ =>
       if SassVal.uniformElem? coeff == some 1 then
         (SassVal.uniformElem? base).map UInt32.toNat
@@ -695,7 +745,7 @@ def stepBflySym (pre post : SassState) (ins : SassInstr) : SassState := Id.run d
         let addrsOpt : Option (Array UInt32) :=
           match aval with
           | .unif v _ => some (Array.replicate 32 v)
-          | .vec vs _ => if vs.size == 32 then some vs else none
+          | .vec vs _ dm => if vs.size == 32 && dm == fullWarpMask32 then some vs else none
           | _ => none
         if let some addrsU32 := addrsOpt then
           let mut m : Nat := 0
@@ -931,11 +981,17 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
         let res : SassVal :=
           match srcV with
           | .unif v pb => .unif v pb
-          | .vec a pb =>
+          | .vec a pb dm =>
               match laneMap? with
               | some (_, lanes) =>
                   if a.size == 32 then
-                    .vec (Array.ofFn fun (i : Fin 32) => a[lanes[i.val]!]!) pb
+                    let outDm := Id.run do
+                      let mut m : Nat := 0
+                      for i in [0:32] do
+                        if dm.testBit lanes[i]! then m := m ||| (1 <<< i)
+                      return m
+                    if outDm == 0 then .unknown
+                    else .vec (Array.ofFn fun (i : Fin 32) => a[lanes[i.val]!]!) pb outDm
                   else .unknown
               | none => .unknown
           | .affine pn baseA coeffA pb =>
@@ -1208,22 +1264,28 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
                 if kb.mask != 0 then return s1.setUrKb idx kb
           return s1
     return st
-  -- SEL / USEL: `SEL Rd, Ra, Rb, P0`
+  -- SEL / USEL: `SEL Rd, Ra, Rb, P0` (soundly drops to `.unknown` on indeterminate predicate when `va != vb`)
   if base == "SEL" || base == "USEL" then
     if ops.size ≥ 4 then
       if let some dst := parseSassReg ops[0]! then
         let va := st.evalOperand ops[1]!
         let vb := st.evalOperand ops[2]!
-        let pMask := st.guardMask (parsePredToken ops[3]!)
-        match va.toVec32, vb.toVec32 with
-        | some aa, some bb =>
-            let merged := Id.run do
-              let mut out := Array.mkEmpty 32
-              for i in [0:32] do
-                out := out.push (if pMask.testBit i then aa[i]! else bb[i]!)
-              return out
-            return setDst st dst (.vec merged (va.isParamBase || vb.isParamBase))
-        | _, _ => return setDst st dst .unknown
+        match st.evalGuardMask (parsePredToken ops[3]!) with
+        | some pMask =>
+            match va.toVec32Partial, vb.toVec32Partial with
+            | some (aa, dma), some (bb, dmb) =>
+                let outDm := (dma &&& pMask) ||| (dmb &&& (fullWarpMask32 ^^^ pMask))
+                if outDm == 0 then return setDst st dst .unknown
+                let merged := Id.run do
+                  let mut out := Array.mkEmpty 32
+                  for i in [0:32] do
+                    out := out.push (if pMask.testBit i then aa[i]! else bb[i]!)
+                  return out
+                return setDst st dst (.vec merged (va.isParamBase || vb.isParamBase) outDm)
+            | _, _ => return setDst st dst .unknown
+        | none =>
+            if va == vb then return setDst st dst va
+            else return setDst st dst .unknown
     return st
   -- STL / LDL: local-memory stack-slot forwarding for spilled 32/64/128-bit registers (`[R1+off]`)
   if base == "STL" then

@@ -1,3 +1,4 @@
+import Std.Data.HashMap
 import Std.Data.HashSet
 
 /-!
@@ -461,5 +462,126 @@ def parallelMapBalanced {α β : Type} (xs : Array α) (weight : α → Nat)
     for opt in slots do
       if let some v := opt then out := out.push v
     return out
+
+/-- Return `true` iff basic block `a` dominates reachable basic block `b` under immediate
+    dominator array `bbIdom` (`-1` = unreachable, `0` = entry). -/
+def bbDominates (bbIdom : Array Int) (a b : Nat) : Bool := Id.run do
+  let n := bbIdom.size
+  if a ≥ n || b ≥ n then return false
+  if bbIdom[b]! < 0 then return false
+  let mut cur := b
+  let mut guard := 0
+  while cur != a && guard < n + 2 do
+    guard := guard + 1
+    let p := bbIdom[cur]!
+    if p < 0 || p.toNat == cur then return false
+    cur := p.toNat
+  return cur == a
+
+/-- Exact Cooper-Harvey-Kennedy dominator tree and CFG natural-loop detection over a basic-block
+    successor graph rooted at entry block `0`.
+    Returns `(bbIdom, loopHeaders, bbLoopDepth)` where:
+    - `bbIdom[b]` is the immediate dominator of `b` (`-1` if unreachable from entry `0`);
+    - `loopHeaders[h]` lists all back-edge latch blocks `u` with edge `u → h` where `h` dominates `u`;
+    - `bbLoopDepth[b]` is the number of natural loops containing `b` (0 for straight-line / preheader /
+      cold merge blocks even if a cold upward jump skips over them in linear PC order). -/
+def computeNaturalLoops (succs : Array (Array Nat)) :
+    Array Int × Std.HashMap Nat (Array Nat) × Array Nat := Id.run do
+  let numBbs := succs.size
+  if numBbs == 0 then return (#[], {}, #[])
+  let mut preds : Array (Array Nat) := Array.replicate numBbs #[]
+  for u in [0:numBbs] do
+    for v in succs[u]! do
+      if v < numBbs && !(preds[v]!.contains u) then
+        preds := preds.set! v (preds[v]!.push u)
+  -- Reverse-postorder DFS from entry block 0
+  let mut visitedRpo := Array.replicate numBbs false
+  let mut postorder : Array Nat := Array.mkEmpty numBbs
+  let mut dfsStack : Array (Nat × Nat) := #[(0, 0)]
+  visitedRpo := visitedRpo.set! 0 true
+  while !dfsStack.isEmpty do
+    let (u, sIdx) := dfsStack[dfsStack.size - 1]!
+    let uSuccs := succs[u]!
+    if sIdx < uSuccs.size then
+      dfsStack := dfsStack.set! (dfsStack.size - 1) (u, sIdx + 1)
+      let v := uSuccs[sIdx]!
+      if v < numBbs && !visitedRpo[v]! then
+        visitedRpo := visitedRpo.set! v true
+        dfsStack := dfsStack.push (v, 0)
+    else
+      dfsStack := dfsStack.pop
+      postorder := postorder.push u
+  let rpo := postorder.reverse
+  let mut rpoRank := Array.replicate numBbs numBbs
+  for idx in [0:rpo.size] do
+    rpoRank := rpoRank.set! rpo[idx]! idx
+  let mut bbIdom : Array Int := Array.replicate numBbs (-1)
+  bbIdom := bbIdom.set! 0 0
+  let intersect (idom : Array Int) (b1 b2 : Nat) : Nat := Id.run do
+    let mut f1 := b1
+    let mut f2 := b2
+    let mut guard := 0
+    while f1 != f2 && guard < numBbs + 2 do
+      guard := guard + 1
+      while rpoRank[f1]! > rpoRank[f2]! && guard < numBbs + 2 do
+        guard := guard + 1
+        let d1 := idom[f1]!
+        if d1 < 0 then break
+        f1 := d1.toNat
+      while rpoRank[f2]! > rpoRank[f1]! && guard < numBbs + 2 do
+        guard := guard + 1
+        let d2 := idom[f2]!
+        if d2 < 0 then break
+        f2 := d2.toNat
+    return f1
+  let mut changed := true
+  let mut domIter := 0
+  while changed && domIter < 64 do
+    changed := false
+    domIter := domIter + 1
+    for idx in [1:rpo.size] do
+      let b := rpo[idx]!
+      let mut newIdom : Int := -1
+      for p in preds[b]! do
+        if p < numBbs && bbIdom[p]! ≥ 0 then
+          if newIdom < 0 then
+            newIdom := Int.ofNat p
+          else
+            newIdom := Int.ofNat (intersect bbIdom p newIdom.toNat)
+      if newIdom ≥ 0 && bbIdom[b]! != newIdom then
+        bbIdom := bbIdom.set! b newIdom
+        changed := true
+  -- Identify true dominator back-edges `u → h` (where `h` dominates reachable `u`)
+  let mut loopHdrs : Std.HashMap Nat (Array Nat) := {}
+  for u in [0:numBbs] do
+    if bbIdom[u]! < 0 then continue
+    for h in succs[u]! do
+      if h < numBbs && bbDominates bbIdom h u then
+        let cur := loopHdrs.getD h #[]
+        if !cur.contains u then
+          loopHdrs := loopHdrs.insert h (cur.push u)
+  -- Exact natural loop body for each header via reverse BFS from latches stopping at header
+  let mut bbLoopDepth : Array Nat := Array.replicate numBbs 0
+  for (hdrBb, backBbs) in loopHdrs.toList do
+    let mut inLoop : Std.HashSet Nat := ({} : Std.HashSet Nat).insert hdrBb
+    let mut bodyBbs : Array Nat := #[hdrBb]
+    let mut work : Array Nat := #[]
+    for b in backBbs do
+      if !inLoop.contains b then
+        inLoop := inLoop.insert b
+        bodyBbs := bodyBbs.push b
+        work := work.push b
+    while !work.isEmpty do
+      let cur := work[work.size - 1]!
+      work := work.pop
+      if cur < numBbs then
+        for p in preds[cur]! do
+          if p < numBbs && bbIdom[p]! ≥ 0 && !inLoop.contains p then
+            inLoop := inLoop.insert p
+            bodyBbs := bodyBbs.push p
+            work := work.push p
+    for b in bodyBbs do
+      bbLoopDepth := bbLoopDepth.set! b (bbLoopDepth[b]! + 1)
+  return (bbIdom, loopHdrs, bbLoopDepth)
 
 end TileCert.Isa

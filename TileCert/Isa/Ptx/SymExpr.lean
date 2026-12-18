@@ -57,8 +57,6 @@ def buildPtxCfg (k : ParsedPtxKernel) : PtxCfg := Id.run do
     for pc in [st:en] do
       pcToBb := pcToBb.set! pc idx
 
-  let mut loopHdrs : Std.HashMap Nat (Array Nat) := {}
-  let mut loopPcs := Array.replicate n false
   for idx in [0:blocks.size] do
     let bb := blocks[idx]!
     if bb.startPc < bb.endPc then
@@ -73,12 +71,6 @@ def buildPtxCfg (k : ParsedPtxKernel) : PtxCfg := Id.run do
             if tpc < n then
               let tbb := pcToBb[tpc]!
               succs := succs.push tbb
-              if tbb ≤ idx then
-                let cur := loopHdrs.getD tbb #[]
-                loopHdrs := loopHdrs.insert tbb (cur.push idx)
-              if tpc ≤ lastPc then
-                for p in [tpc : lastPc + 1] do
-                  loopPcs := loopPcs.set! p true
         if last.pred.isSome && idx + 1 < blocks.size then
           if !succs.contains (idx + 1) then succs := succs.push (idx + 1)
       else if idx + 1 < blocks.size then
@@ -93,95 +85,15 @@ def buildPtxCfg (k : ParsedPtxKernel) : PtxCfg := Id.run do
         if !sb.preds.contains idx then
           blocks := blocks.set! s { sb with preds := sb.preds.push idx }
 
-  -- Compute per-basic-block natural loop nesting depth (0 = straight-line, 1 = single loop, 2+ = nested)
-  let mut bbLoopDepth := Array.replicate blocks.size 0
-  for (hdrBb, backBbs) in loopHdrs.toList do
-    let mut inLoop : Std.HashSet Nat := ({} : Std.HashSet Nat).insert hdrBb
-    let mut bodyBbs : Array Nat := #[hdrBb]
-    let mut work : Array Nat := #[]
-    for b in backBbs do
-      if !inLoop.contains b then
-        inLoop := inLoop.insert b
-        bodyBbs := bodyBbs.push b
-        work := work.push b
-    while !work.isEmpty do
-      let cur := work[work.size - 1]!
-      work := work.pop
-      if cur < blocks.size then
-        for p in blocks[cur]!.preds do
-          if !inLoop.contains p && p ≥ hdrBb then
-            inLoop := inLoop.insert p
-            bodyBbs := bodyBbs.push p
-            work := work.push p
-    for b in bodyBbs do
-      if b < bbLoopDepth.size then
-        bbLoopDepth := bbLoopDepth.set! b (bbLoopDepth[b]! + 1)
-
+  -- Compute exact Cooper-Harvey-Kennedy dominators & true CFG natural loops
+  -- (dominator back-edges `u → h` where `h` dominates `u`, avoiding false positives
+  -- from cold upward jumps to shared merge blocks).
+  let (bbIdom, loopHdrs, bbLoopDepth) := computeNaturalLoops (blocks.map (·.succs))
+  let mut loopPcs := Array.replicate n false
   for pc in [0:n] do
     let bb := pcToBb[pc]!
     if bb < bbLoopDepth.size && bbLoopDepth[bb]! > 0 then
       loopPcs := loopPcs.set! pc true
-
-  -- Compute immediate dominators (`bbIdom : Array Int`, `-1` unreachable, `0` entry)
-  -- via Cooper-Harvey-Kennedy over reverse-postorder from entry block 0.
-  let numBbs := blocks.size
-  let mut bbIdom : Array Int := Array.replicate numBbs (-1)
-  if numBbs > 0 then
-    let mut visitedRpo := Array.replicate numBbs false
-    let mut postorder : Array Nat := #[]
-    let mut dfsStack : Array (Nat × Nat) := #[(0, 0)]
-    visitedRpo := visitedRpo.set! 0 true
-    while !dfsStack.isEmpty do
-      let (u, sIdx) := dfsStack[dfsStack.size - 1]!
-      let uSuccs := blocks[u]!.succs
-      if sIdx < uSuccs.size then
-        dfsStack := dfsStack.set! (dfsStack.size - 1) (u, sIdx + 1)
-        let v := uSuccs[sIdx]!
-        if v < numBbs && !visitedRpo[v]! then
-          visitedRpo := visitedRpo.set! v true
-          dfsStack := dfsStack.push (v, 0)
-      else
-        dfsStack := dfsStack.pop
-        postorder := postorder.push u
-    let rpo := postorder.reverse
-    let mut rpoRank := Array.replicate numBbs numBbs
-    for idx in [0:rpo.size] do
-      rpoRank := rpoRank.set! rpo[idx]! idx
-    bbIdom := bbIdom.set! 0 0
-    let intersect (idom : Array Int) (b1 b2 : Nat) : Nat := Id.run do
-      let mut f1 := b1
-      let mut f2 := b2
-      let mut guard := 0
-      while f1 != f2 && guard < numBbs + 2 do
-        guard := guard + 1
-        while rpoRank[f1]! > rpoRank[f2]! && guard < numBbs + 2 do
-          guard := guard + 1
-          let d1 := idom[f1]!
-          if d1 < 0 then break
-          f1 := d1.toNat
-        while rpoRank[f2]! > rpoRank[f1]! && guard < numBbs + 2 do
-          guard := guard + 1
-          let d2 := idom[f2]!
-          if d2 < 0 then break
-          f2 := d2.toNat
-      return f1
-    let mut changed := true
-    let mut domIter := 0
-    while changed && domIter < 64 do
-      changed := false
-      domIter := domIter + 1
-      for idx in [1:rpo.size] do
-        let b := rpo[idx]!
-        let mut newIdom : Int := -1
-        for p in blocks[b]!.preds do
-          if p < numBbs && bbIdom[p]! ≥ 0 then
-            if newIdom < 0 then
-              newIdom := Int.ofNat p
-            else
-              newIdom := Int.ofNat (intersect bbIdom p newIdom.toNat)
-        if newIdom ≥ 0 && bbIdom[b]! != newIdom then
-          bbIdom := bbIdom.set! b newIdom
-          changed := true
 
   let mut loopSpans : Array (Nat × Nat × Nat × Nat) := #[]
   for (hdrBb, backBbs) in loopHdrs.toList do

@@ -17,6 +17,7 @@ test-fast:
 lint:
 	$(RUFF) check python/tilecert tests scripts
 	$(PYTHON) scripts/check_lean_hygiene.py
+	$(PYTHON) scripts/sync_version.py --check
 	bash -n scripts/tilecert-nvcc scripts/tilecert-hipcc
 
 oracles:

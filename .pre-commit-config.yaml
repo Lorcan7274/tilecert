@@ -26,6 +26,12 @@ repos:
         entry: python3 scripts/check_lean_hygiene.py
         language: system
         files: ^(TileCert/.*|TileCert|TileCertCLI|Main)\.lean$
+      - id: version-sync
+        name: Single-source version sync (VERSION vs mirrors)
+        entry: python3 scripts/sync_version.py --check
+        language: system
+        pass_filenames: false
+        files: ^(VERSION|pyproject\.toml|python/tilecert/__init__\.py|lakefile\.toml|TileCertCLI\.lean|action\.yml|README\.md)$
       - id: shell-syntax
         name: Shell wrapper syntax check (bash -n)
         entry: bash -n
