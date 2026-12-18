@@ -319,6 +319,8 @@ def _cuda_tool_candidates(tool: str, pip_pkg: str) -> Tuple[str, ...]:
     ])
     cands.extend(sorted(glob.glob(os.path.join(sys.prefix, f"lib/python*/site-packages/nvidia/{pip_pkg}/bin/{tool}"))))
     cands.extend(sorted(glob.glob(os.path.join(REPO_ROOT, f".venv/lib/python*/site-packages/nvidia/{pip_pkg}/bin/{tool}"))))
+    cands.extend(sorted(glob.glob(os.path.join(sys.prefix, f"lib/python*/site-packages/triton/backends/nvidia/bin/{tool}"))))
+    cands.extend(sorted(glob.glob(os.path.join(REPO_ROOT, f".venv/lib/python*/site-packages/triton/backends/nvidia/bin/{tool}"))))
     return tuple(cands)
 
 

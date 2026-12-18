@@ -999,9 +999,13 @@ partial def evalPtxPredMask (k : ParsedPtxKernel) (cfg : PtxCfg)
         if op.startsWith "or." then return some (m0 ||| m1)
         return some (m0 ^^^ m1)
     | some m0, none =>
-        if op.startsWith "and." && popcount32 m0 ≤ 1 then return some m0 else return none
+        if op.startsWith "and." && popcount32 m0 ≤ 1 then return some m0
+        else if op.startsWith "or." && (m0 &&& fullWarpMask32) == fullWarpMask32 then return some fullWarpMask32
+        else return none
     | none, some m1 =>
-        if op.startsWith "and." && popcount32 m1 ≤ 1 then return some m1 else return none
+        if op.startsWith "and." && popcount32 m1 ≤ 1 then return some m1
+        else if op.startsWith "or." && (m1 &&& fullWarpMask32) == fullWarpMask32 then return some fullWarpMask32
+        else return none
     | none, none => return none
   if op.startsWith "setp." && ins.srcs.size ≥ 2 then
     let parts := op.splitOn "."

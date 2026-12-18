@@ -433,6 +433,31 @@ void clean_tile_64x64_2warp(const float* __restrict__ in, float* __restrict__ ou
 }
 
 __global__
+void clean_chunk_mask_and_invert_64(
+    const float* __restrict__ A, float* __restrict__ out, int batch) {
+    constexpr int C = 64;
+    int b = blockIdx.x;
+    int j = threadIdx.x;
+    if (b >= batch || j >= C) return;
+    __shared__ float sh_A[C * C];
+    __shared__ float sh_T[C * C];
+    for (int i = 0; i < C; ++i) {
+        sh_A[i * C + j] = A[i * C + j];
+        sh_T[i * C + j] = (j == i) ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+    for (int i = 1; i < C; ++i) {
+        if (j < i) {
+            float acc = 0.0f;
+            for (int m = j; m < i; ++m) acc += sh_A[i * C + m] * sh_T[m * C + j];
+            sh_T[i * C + j] = -acc;
+        }
+        __syncthreads();
+    }
+    out[j] = sh_T[63 * C + j];
+}
+
+__global__
 void clean_scalar_bcast(const float* __restrict__ in, float* __restrict__ out, int n) {
     __shared__ float s_bcast;
     int tid = threadIdx.x;
@@ -456,7 +481,7 @@ void clean_scalar_bcast(const float* __restrict__ in, float* __restrict__ out, i
     assert rc == 0, f"expected clean pass on real nvcc multi-warp kernels (rc={rc})"
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     kernels = [k for fdoc in doc.get("files", []) for k in fdoc.get("kernels", [])]
-    assert len(kernels) == 5, f"expected 5 compiled kernels, got {len(kernels)}"
+    assert len(kernels) == 6, f"expected 6 compiled kernels, got {len(kernels)}"
     for k in kernels:
         assert k.get("errors", []) == [], f"false error in {k['name']}: {k['errors']}"
         assert k.get("smem_uninit_reads", 0) == 0, f"false uninit in {k['name']}: {k}"

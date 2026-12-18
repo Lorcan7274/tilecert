@@ -943,7 +943,9 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         else
           if !unknownStoreSeen && exprNorm.onlyLK && !usesMultiWarp && (seenBarrierAfterStore || !seenStore) then
             -- Tighten `maxLegalWarps` using this load's own declared buffer bounds when `ntid.x` is unspecified
-            if explicitWarpsX?.isNone && usesUnmaskedTidX && maxLegalWarps > 1 then
+            -- and the load is unguarded (guarded loads like `if (j < i)` only execute on a subset of lanes).
+            if explicitWarpsX?.isNone && usesUnmaskedTidX && maxLegalWarps > 1 &&
+               !hasUnresolvedPtxGuard k cfg pcI activeMask then
               let wLo := loBound
               let wHi := if hiBound > loBound then hiBound else writtenMinWarp.size
               let mut loadOkWarps : Nat := max (siteWarpIdx + 1) 1
