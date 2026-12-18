@@ -4155,7 +4155,8 @@ private def detectAmdNumericGuardrails (name : String) (lines : Array String) (d
   let hasSub (s sub : String) : Bool := (s.splitOn sub).length > 1
   let isLegitFp64Name :=
     hasSub nameLo "double" || hasSub nameLo "fp64" || hasSub nameLo "f64" ||
-    hasSub nameLo "dgemm" || hasSub name "Pd" || hasSub name "PKd"
+    hasSub nameLo "dgemm" || hasSub name "Pd" || hasSub name "PKd" ||
+    hasSub name "IdE"
   let mut hotCalls : Nat := 0
   let mut hotF32ToF64 : Nat := 0
   let mut hotFp64Alu : Nat := 0
@@ -4176,8 +4177,10 @@ private def detectAmdNumericGuardrails (name : String) (lines : Array String) (d
       hotF32ToF64 := hotF32ToF64 + 1
     else if mn.startsWith "v_cvt_f32_f64" then
       hotF64ToF32 := hotF64ToF32 + 1
-    else if mn.startsWith "v_add_f64" || mn.startsWith "v_mul_f64" || mn.startsWith "v_fma_f64" ||
-            mn.startsWith "v_div_scale_f64" || mn.startsWith "v_rcp_f64" || mn.startsWith "v_rsq_f64" then
+    else if mn.startsWith "v_add_f64" || mn.startsWith "v_sub_f64" || mn.startsWith "v_subrev_f64" ||
+            mn.startsWith "v_mul_f64" || mn.startsWith "v_fma_f64" || mn.startsWith "v_fmac_f64" ||
+            mn.startsWith "v_mac_f64" || mn.startsWith "v_div_scale_f64" ||
+            mn.startsWith "v_rcp_f64" || mn.startsWith "v_rsq_f64" then
       hotFp64Alu := hotFp64Alu + 1
     else if mn.startsWith "v_cvt_f32_u32" || mn.startsWith "v_cvt_f32_i32" ||
             mn.startsWith "v_cvt_f64_u32" || mn.startsWith "v_cvt_f64_i32" then
@@ -4187,10 +4190,13 @@ private def detectAmdNumericGuardrails (name : String) (lines : Array String) (d
     else if mn.startsWith "v_cvt_u32_f32" || mn.startsWith "v_cvt_i32_f32" ||
             mn.startsWith "v_cvt_u32_f64" || mn.startsWith "v_cvt_i32_f64" then
       hotF2I := hotF2I + 1
-    else if mn.startsWith "v_add_f16" || mn.startsWith "v_mul_f16" ||
-            mn.startsWith "v_fma_f16" || mn.startsWith "v_mac_f16" || mn.startsWith "v_fmac_f16" then
+    else if mn.startsWith "v_add_f16" || mn.startsWith "v_sub_f16" || mn.startsWith "v_subrev_f16" ||
+            mn.startsWith "v_mul_f16" || mn.startsWith "v_fma_f16" || mn.startsWith "v_mac_f16" ||
+            mn.startsWith "v_fmac_f16" || mn.startsWith "v_fmamk_f16" || mn.startsWith "v_fmaak_f16" then
       hotFp16Scalar := hotFp16Scalar + 1
-    else if mn.startsWith "v_pk_add_f16" || mn.startsWith "v_pk_mul_f16" || mn.startsWith "v_pk_fma_f16" then
+    else if mn.startsWith "v_pk_add_f16" || mn.startsWith "v_pk_sub_f16" ||
+            mn.startsWith "v_pk_mul_f16" || mn.startsWith "v_pk_fma_f16" ||
+            mn.startsWith "v_pk_fmac_f16" then
       hotFp16Packed := hotFp16Packed + 1
   let mut warns : Array String := #[]
   if hotCalls > 0 then

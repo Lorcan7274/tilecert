@@ -1780,6 +1780,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
         let rule? : Option String :=
           if w.startsWith "ACCIDENTAL-FP64" then some "tilecert/accidental-fp64"
           else if w.startsWith "HOT-INT-DIV" then some "tilecert/hot-int-div"
+          else if w.startsWith "FP16-DEVEC" then some "tilecert/fp16-devectorization"
           else none
         if let some rid := rule? then
           findings := findings ++ [{ ruleId := rid, level := "warning", message := s!"{k.name}: {w}", uri := defaultUri, line := 1 }]

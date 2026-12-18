@@ -3326,7 +3326,8 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
   let nameLo := name.toLower
   let isLegitFp64Name :=
     fastHasSub nameLo "double" || fastHasSub nameLo "fp64" || fastHasSub nameLo "f64" ||
-    fastHasSub nameLo "dgemm" || fastHasSub name "Pd" || fastHasSub name "PKd"
+    fastHasSub nameLo "dgemm" || fastHasSub name "Pd" || fastHasSub name "PKd" ||
+    fastHasSub name "IdE"
   let mut hotCalls : Nat := 0
   let mut hotF32ToF64 : Nat := 0
   let mut hotFp64Alu : Nat := 0
@@ -3361,7 +3362,22 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
       else if b == "HADD" || b == "HMUL" || b == "HFMA" then
         hotFp16Scalar := hotFp16Scalar + 1
       else if b == "HADD2" || b == "HMUL2" || b == "HFMA2" then
-        hotFp16Packed := hotFp16Packed + 1
+        -- On SM70+ SASS, both scalar FP16/BF16 and packed FP16x2/BF16x2 use HADD2/HMUL2/HFMA2.
+        -- Scalar ops broadcast every non-RZ register source with `.H0_H0`/`.H1_H1` (e.g. `R18.H0_H0`);
+        -- zeroing idioms (`-RZ, RZ, 0, 0`) have no `R<digit>` sources and are ignored.
+        let mut hasRegSrc := false
+        let mut allRegBroadcast := true
+        for oi in [1:ins.operands.size] do
+          let tok := (trimStr ins.operands[oi]!).replace "-" "" |>.replace "|" ""
+          if tok.startsWith "R" && tok.length ≥ 2 && !tok.startsWith "RZ" then
+            let c1 := (tok.toList.getD 1 ' ')
+            if c1.isDigit then
+              hasRegSrc := true
+              if !(fastHasSub tok ".H0_H0" || fastHasSub tok ".H1_H1") then
+                allRegBroadcast := false
+        if hasRegSrc then
+          if allRegBroadcast then hotFp16Scalar := hotFp16Scalar + 1
+          else hotFp16Packed := hotFp16Packed + 1
   if hotCalls > 0 then
     warnings := warnings.push s!"NUMERIC-SLOWPATH (hot loop): {hotCalls}x `CALL` slowpath instruction(s) inside detected loop(s)"
   let accFp64Cnt :=
@@ -3749,6 +3765,10 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"conflicts\":{k.conflictSites}," ++
     s!"\"hot_conflicts\":{hotConflicts}," ++
     s!"\"hot_spills\":{st.hotSpills}," ++
+    s!"\"hot_numeric_slowpaths\":{st.hotNumericSlowpaths}," ++
+    s!"\"hot_accidental_fp64\":{st.hotAccidentalFp64}," ++
+    s!"\"hot_int_div\":{st.hotIntDivOps}," ++
+    s!"\"hot_fp16_scalar_ops\":{st.hotFp16ScalarOps}," ++
     s!"\"global_devec_bursts\":{st.globalDevecBursts}," ++
     s!"\"verification_boundary\":{boundaryJson}," ++
     s!"\"conflict_sites\":{k.conflictSites}," ++

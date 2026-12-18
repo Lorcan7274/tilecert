@@ -3099,6 +3099,35 @@ def _is_ttgir_doc(doc: Dict[str, Any]) -> bool:
     return doc.get("isa") == "ttgir" or ("shared_allocs" in doc and "kernels" not in doc)
 
 
+_NUMERIC_GUARDRAIL_KEYS = (
+    ("hot_numeric_slowpaths", "slowpath"),
+    ("hot_accidental_fp64", "fp64"),
+    ("hot_int_div", "int_div"),
+    ("hot_fp16_scalar_ops", "fp16_devec"),
+)
+
+
+def _extract_numeric_guardrails(k: Dict[str, Any]) -> Dict[str, int]:
+    """Extract hot-loop numeric lowering guardrail counters across PTX, SASS, and AMDGPU JSON."""
+    st = k.get("stats") if isinstance(k.get("stats"), dict) else {}
+    out: Dict[str, int] = {}
+    for key, _label in _NUMERIC_GUARDRAIL_KEYS:
+        val = k.get(key)
+        if val is None:
+            val = st.get(key, 0)
+        out[key] = int(val or 0)
+    return out
+
+
+def _fmt_numeric_delta(b_num: Dict[str, int], a_num: Dict[str, int]) -> str:
+    parts = []
+    for key, label in _NUMERIC_GUARDRAIL_KEYS:
+        bv, av = b_num.get(key, 0), a_num.get(key, 0)
+        if bv or av:
+            parts.append(f"{label} {bv}->{av}")
+    return ", ".join(parts)
+
+
 def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -> Dict[str, Any]:
     """Compare two TileCert JSON reports (PTX, AMDGPU, or TTGIR) before vs after a kernel patch
     for separate load/store bank-conflict regressions, vectorization splits, register spills,
@@ -3177,6 +3206,15 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
         a_vec = a_b64 + a_b128
         b_spills = int(bk.get("local_spill_ops") or bk.get("scratch_ops") or 0)
         a_spills = int(ak.get("local_spill_ops") or ak.get("scratch_ops") or 0)
+        b_num = _extract_numeric_guardrails(bk)
+        a_num = _extract_numeric_guardrails(ak)
+        num_reg_fields = [
+            (label, b_num[key], a_num[key])
+            for key, label in _NUMERIC_GUARDRAIL_KEYS
+            if a_num[key] > b_num[key]
+        ]
+        num_reg = bool(num_reg_fields)
+        num_improved = any(a_num[key] < b_num[key] for key, _ in _NUMERIC_GUARDRAIL_KEYS)
 
         # Also check SASS histograms when available on both reports
         b_sass = bk.get("sass_smem_ops") or bk.get("stats")
@@ -3266,6 +3304,8 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
             )
         if spill_reg:
             regressions.append(f"[SPILL REGRESSION] {nm}: local spill ops {b_spills}->{a_spills}")
+        for label, bv, av in num_reg_fields:
+            regressions.append(f"[NUMERIC REGRESSION] {nm}: {label} {bv}->{av}")
         for e in new_errs:
             regressions.append(f"[NEW ERROR] {nm}: {e}")
         if wf_regressed and not (vec_regressed or rd_reg or wr_reg):
@@ -3293,6 +3333,9 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
         elif spill_reg:
             status = "SPILL_REGRESSION"
             any_regression = True
+        elif num_reg:
+            status = "NUMERIC_REGRESSION"
+            any_regression = True
         elif new_errs:
             status = "ERROR_REGRESSION"
             any_regression = True
@@ -3305,7 +3348,7 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
         elif conf_regressed:
             status = "CONFLICT_REGRESSION"
             any_regression = True
-        elif a_wf < b_wf or a_conf < b_conf or rd_improved or wr_improved or param_improved:
+        elif a_wf < b_wf or a_conf < b_conf or rd_improved or wr_improved or param_improved or num_improved:
             status = "IMPROVED"
         else:
             status = "UNCHANGED"
@@ -3328,6 +3371,8 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
             "after_wr": {"max_way": am["wr_max_way"], "excess": am["wr_excess"], "hot": am["wr_hot"], "conflicts": am["wr_conflicts"]},
             "before_spills": b_spills,
             "after_spills": a_spills,
+            "before_numeric": b_num,
+            "after_numeric": a_num,
             "new_errors": new_errs,
             "vectorization_regression": vec_regressed,
             "global_devectorization_regression": global_devec_reg,
@@ -3335,6 +3380,7 @@ def compare_ptx_reports(before_doc: Dict[str, Any], after_doc: Dict[str, Any]) -
             "load_regression": rd_reg,
             "store_regression": wr_reg,
             "spill_regression": spill_reg,
+            "numeric_regression": num_reg,
             "parametric_regression": param_reg,
         })
 
@@ -3470,18 +3516,33 @@ def cmd_diff(argv: List[str]) -> int:
     if args.json_out:
         print(json.dumps(report, indent=2))
     elif args.markdown:
-        print("| Kernel | Status | Wavefronts | RD Conflicts | WR Conflicts | Spills | Ops (`b32/b64/b128`) |")
-        print("|---|---|---:|---:|---:|---:|---|")
+        has_numeric = any(
+            any((k.get("before_numeric") or {}).values()) or any((k.get("after_numeric") or {}).values())
+            for k in report["kernels"]
+        )
+        if has_numeric:
+            print("| Kernel | Status | Wavefronts | RD Conflicts | WR Conflicts | Spills | Numeric | Ops (`b32/b64/b128`) |")
+            print("|---|---|---:|---:|---:|---:|---|---|")
+        else:
+            print("| Kernel | Status | Wavefronts | RD Conflicts | WR Conflicts | Spills | Ops (`b32/b64/b128`) |")
+            print("|---|---|---:|---:|---:|---:|---|")
         for k in report["kernels"]:
             bo, ao = k["before_ops"], k["after_ops"]
             rd = f"{k['before_rd']['max_way']}w→{k['after_rd']['max_way']}w" if "before_rd" in k else "—"
             wr = f"{k['before_wr']['max_way']}w→{k['after_wr']['max_way']}w" if "before_wr" in k else "—"
             sp = f"{k.get('before_spills', 0)}→{k.get('after_spills', 0)}"
             ops = f"`{bo['b32']}/{bo['b64']}/{bo['b128']}` → `{ao['b32']}/{ao['b64']}/{ao['b128']}`"
-            print(
-                f"| `{k['kernel']}` | {k['status']} | {k['before_wavefronts']}→{k['after_wavefronts']} ({k['wavefront_delta']:+d}) "
-                f"| {rd} | {wr} | {sp} | {ops} |"
-            )
+            if has_numeric:
+                num_col = _fmt_numeric_delta(k.get("before_numeric") or {}, k.get("after_numeric") or {}) or "—"
+                print(
+                    f"| `{k['kernel']}` | {k['status']} | {k['before_wavefronts']}→{k['after_wavefronts']} ({k['wavefront_delta']:+d}) "
+                    f"| {rd} | {wr} | {sp} | {num_col} | {ops} |"
+                )
+            else:
+                print(
+                    f"| `{k['kernel']}` | {k['status']} | {k['before_wavefronts']}→{k['after_wavefronts']} ({k['wavefront_delta']:+d}) "
+                    f"| {rd} | {wr} | {sp} | {ops} |"
+                )
         for reg in report.get("regressions") or []:
             print(f"\n- {reg}")
     else:
@@ -3499,10 +3560,12 @@ def cmd_diff(argv: List[str]) -> int:
             spill_sfx = ""
             if k.get("before_spills") or k.get("after_spills"):
                 spill_sfx = f" spills {k['before_spills']}->{k['after_spills']}"
+            num_delta = _fmt_numeric_delta(k.get("before_numeric") or {}, k.get("after_numeric") or {})
+            num_sfx = f" numeric({num_delta})" if num_delta else ""
             print(
                 f"[{k['status']}] {k['kernel']}: "
                 f"wavefronts {k['before_wavefronts']}->{k['after_wavefronts']} ({k['wavefront_delta']:+d}) "
-                f"conflicts {k['before_conflicts']}->{k['after_conflicts']}{rw_sfx}{spill_sfx} "
+                f"conflicts {k['before_conflicts']}->{k['after_conflicts']}{rw_sfx}{spill_sfx}{num_sfx} "
                 f"ops(b32/b64/b128) {bo['b32']}/{bo['b64']}/{bo['b128']} -> {ao['b32']}/{ao['b64']}/{ao['b128']}"
             )
         for reg in report.get("regressions") or []:
@@ -3533,11 +3596,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"tilecert {__version__}")
         return 0
     if not argv or argv[0] in ("-h", "--help"):
-        print(f"TileCert v{__version__} — Lean 4 GPU memory-layout, bank-conflict & spill verifier")
+        print(f"TileCert v{__version__} — Lean 4 GPU memory-layout, bank-conflict, spill & numeric verifier")
         print("\nUsage: tilecert <command> [options]")
         print("\nCore:")
         print("  audit     <files|dirs...>   Audit kernels, binaries & headers (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin, .so, .hsaco, .cuh)")
-        print("  diff      <before> <after>  Compare two kernels or binaries for bank-conflict, spill & vectorization regressions")
+        print("  diff      <before> <after>  Compare two kernels or binaries for bank-conflict, spill, vectorization & numeric regressions")
         print("  layout    <flags>           Verify CuTe layouts, TMA/SF descriptors & parametric swizzles")
         print("  optimize  <flags>           Synthesize & prove bank-conflict-free swizzle/padding layouts + C++20 headers")
         print("\nIntegrations:")

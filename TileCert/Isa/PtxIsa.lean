@@ -4728,6 +4728,9 @@ structure PtxKernelResult where
   tmemMaxColEnd        : Nat := 0
   smemAtomicOps        : Nat := 0
   smemAtomicContention : Nat := 0
+  hotAccidentalFp64    : Nat := 0
+  hotIntDivOps         : Nat := 0
+  hotFp16ScalarOps     : Nat := 0
   smemLayoutConflicts  : Nat := 0
   unresolvedGenericMemOps : Nat := 0
   globalSitesTotal     : Nat := 0
@@ -5114,16 +5117,19 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
 
   -- CFG-aware SMEM symbolic slicing + Lean MaskedBankConflictFree + Bounds + Uninit-Read verification
   let cfg := buildPtxCfg k
-  -- Static PTX numeric lowering guardrails (hot-loop only): ACCIDENTAL-FP64 and HOT-INT-DIV
+  -- Static PTX numeric lowering guardrails (hot-loop only): ACCIDENTAL-FP64, HOT-INT-DIV, FP16-DEVEC
   let ptxNameLo := k.name.toLower
   let hasSubPtx (s sub : String) : Bool := (s.splitOn sub).length > 1
   let mut hasGlobalFp64 :=
     hasSubPtx ptxNameLo "double" || hasSubPtx ptxNameLo "fp64" || hasSubPtx ptxNameLo "f64" ||
-    hasSubPtx ptxNameLo "dgemm" || hasSubPtx k.name "Pd" || hasSubPtx k.name "PKd"
+    hasSubPtx ptxNameLo "dgemm" || hasSubPtx k.name "Pd" || hasSubPtx k.name "PKd" ||
+    hasSubPtx k.name "IdE"
   let mut hotPtxF32ToF64 : Nat := 0
   let mut hotPtxFp64Alu : Nat := 0
   let mut hotPtxF64ToF32 : Nat := 0
   let mut hotPtxIntDiv : Nat := 0
+  let mut hotPtxFp16Scalar : Nat := 0
+  let mut hotPtxFp16Packed : Nat := 0
   for pc in [0:k.insts.size] do
     let ins := k.insts[pc]!
     if ins.isLabel then continue
@@ -5142,10 +5148,22 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     else if (op.startsWith "div." || op.startsWith "rem.") &&
             (op.endsWith ".s32" || op.endsWith ".u32" || op.endsWith ".s64" || op.endsWith ".u64") then
       hotPtxIntDiv := hotPtxIntDiv + 1
-  if !hasGlobalFp64 && hotPtxF32ToF64 > 0 && hotPtxFp64Alu > 0 && hotPtxF64ToF32 > 0 then
-    warnings := warnings.push s!"ACCIDENTAL-FP64 (hot loop): {hotPtxFp64Alu}x FP64 ALU op(s) with F32->F64->F32 round-trip ({hotPtxF32ToF64} widen, {hotPtxF64ToF32} narrow); check for untyped double literals or double math calls"
+    else if (op.startsWith "add." || op.startsWith "sub." || op.startsWith "mul." || op.startsWith "fma.") &&
+            (op.endsWith ".f16" || op.endsWith ".bf16") then
+      hotPtxFp16Scalar := hotPtxFp16Scalar + 1
+    else if (op.startsWith "add." || op.startsWith "sub." || op.startsWith "mul." || op.startsWith "fma.") &&
+            (op.endsWith ".f16x2" || op.endsWith ".bf16x2") then
+      hotPtxFp16Packed := hotPtxFp16Packed + 1
+  let ptxAccFp64Cnt :=
+    if !hasGlobalFp64 && hotPtxF32ToF64 > 0 && hotPtxFp64Alu > 0 && hotPtxF64ToF32 > 0 then hotPtxFp64Alu else 0
+  if ptxAccFp64Cnt > 0 then
+    warnings := warnings.push s!"ACCIDENTAL-FP64 (hot loop): {ptxAccFp64Cnt}x FP64 ALU op(s) with F32->F64->F32 round-trip ({hotPtxF32ToF64} widen, {hotPtxF64ToF32} narrow); check for untyped double literals or double math calls"
   if hotPtxIntDiv > 0 then
     warnings := warnings.push s!"HOT-INT-DIV (hot loop): {hotPtxIntDiv}x integer `div`/`rem` instruction(s) inside detected loop(s)"
+  let ptxFp16DevecCnt :=
+    if hotPtxFp16Scalar ≥ 4 && hotPtxFp16Packed == 0 then hotPtxFp16Scalar else 0
+  if ptxFp16DevecCnt > 0 then
+    warnings := warnings.push s!"FP16-DEVEC (hot loop): {ptxFp16DevecCnt}x scalar FP16/BF16 ALU ops (`.f16`/`.bf16`) with 0 packed `.f16x2`/`.bf16x2` ops"
   let loopIvs := detectLoopIvs k cfg
   let mut allDefs : Std.HashMap String (Array Nat) := {}
   for pc in [0:k.insts.size] do
@@ -6179,6 +6197,9 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     tmemMaxColEnd := maxEndCol,
     smemAtomicOps := smemAtomicOps,
     smemAtomicContention := smemAtomicContention,
+    hotAccidentalFp64 := ptxAccFp64Cnt,
+    hotIntDivOps := hotPtxIntDiv,
+    hotFp16ScalarOps := ptxFp16DevecCnt,
     smemLayoutConflicts := smemLayoutConflicts,
     unresolvedGenericMemOps := unresolvedGenericMemOps,
     globalSitesTotal := globalSitesTotal,
@@ -6329,7 +6350,7 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
   let resolvedTotal := k.smemSitesSliced + k.parametricSites.size
   let boundaryJson := jsonVerificationBoundary
     ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity"]
-    ["generic_mem_warnings", "ptxas_fusion_heuristics", "accidental_fp64", "hot_int_div"]
+    ["generic_mem_warnings", "ptxas_fusion_heuristics", "accidental_fp64", "hot_int_div", "fp16_devectorization"]
   "{" ++ String.intercalate "," [
     s!"\"name\":{ptxJsonStr k.name}",
     s!"\"arch\":{ptxJsonStr k.arch}",
@@ -6338,6 +6359,10 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     s!"\"conflicts\":{k.smemSitesConf}",
     s!"\"hot_conflicts\":{k.smemSitesHotConf}",
     s!"\"hot_spills\":0",
+    s!"\"hot_numeric_slowpaths\":0",
+    s!"\"hot_accidental_fp64\":{k.hotAccidentalFp64}",
+    s!"\"hot_int_div\":{k.hotIntDivOps}",
+    s!"\"hot_fp16_scalar_ops\":{k.hotFp16ScalarOps}",
     s!"\"verification_boundary\":{boundaryJson}",
     s!"\"ptx_lines\":{k.ptxLines}",
     s!"\"static_smem_bytes\":{k.staticSmemBytes}",
