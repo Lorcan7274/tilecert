@@ -753,11 +753,11 @@ def test_python_cli_sass_mode_cu_ptx_binary_and_wrap_nvcc(tmp_path: Path):
     assert r3.returncode == 0, r3.stdout + r3.stderr
     assert json.loads(j_so.read_text())["files"][0]["kernels"][0]["name"] == "cli_sass_mode_kernel"
 
-    # 4. `wrap-nvcc --sass` writes SASS audit report
+    # 4. `wrap nvcc --sass` writes SASS audit report
     rep_dir = tmp_path / "wrap_reps"
     obj_out = tmp_path / "k.o"
     r4 = subprocess.run(
-        [*TILECERT_CLI, "wrap-nvcc", "--sass", "--report-dir", str(rep_dir), "--", "-c", str(cu_f), "-o", str(obj_out)],
+        [*TILECERT_CLI, "wrap", "nvcc", "--sass", "--report-dir", str(rep_dir), "--", "-c", str(cu_f), "-o", str(obj_out)],
         env=env, capture_output=True, text=True,
     )
     assert r4.returncode == 0, r4.stdout + r4.stderr

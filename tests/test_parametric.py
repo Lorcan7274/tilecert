@@ -232,7 +232,8 @@ def test_layer3_optimize_parametric_pad_and_swizzle_certs_and_cpp20(tmp_path: Pa
     pad_cert = tmp_path / "pad_sm90_b128.lean"
     pad_hpp = tmp_path / "pad_sm90_b128.hpp"
     r_pad = _run_py_cli([
-        "optimize-parametric",
+        "optimize",
+        "--parametric",
         "--kind", "pad",
         "--arch", "sm90",
         "--width", "b128",
@@ -554,6 +555,10 @@ def test_compare_flags_parametric_regression(tmp_path: Path):
     rep = json.loads(r.stdout)
     assert rep["passed"] is False
     assert any("PARAMETRIC REGRESSION" in msg for msg in rep["regressions"])
+    r_md = _run_py_cli(["compare", str(good), str(bad), "--arch", "sm_90a", "--markdown"])
+    assert r_md.returncode == 1
+    assert "| Kernel | Status | Wavefronts |" in r_md.stdout
+    assert "| `k_param` |" in r_md.stdout
 
 
 def test_real_clang_compiled_cuda_and_hip_dynamic_kernels(tmp_path: Path):
@@ -581,7 +586,7 @@ __global__ void dyn_two_param(float* out, int stride, int base_off) {
 }
 """)
     cu_json = tmp_path / "cu_audit.json"
-    rc = _run_py_cli(["audit-cuda", str(cu), "--arch", "sm_90a", "--json", str(cu_json)])
+    rc = _run_py_cli(["audit", str(cu), "--arch", "sm_90a", "--json", str(cu_json)])
     assert rc.returncode == 0, rc.stderr
     cu_doc = json.loads(cu_json.read_text())
     cu_kernels = {k["name"]: k for f in cu_doc.get("files", [cu_doc]) for k in f.get("kernels", [])}
@@ -620,7 +625,7 @@ __global__ void hip_dyn_col_f4(float4* out, int stride_f4) {
 }
 """)
     hip_json = tmp_path / "hip_audit.json"
-    rh = _run_py_cli(["audit-hip", str(hip), "--arch", "gfx942", "--json", str(hip_json)])
+    rh = _run_py_cli(["audit", str(hip), "--arch", "gfx942", "--json", str(hip_json)])
     assert rh.returncode == 0, rh.stderr
     hip_doc = json.loads(hip_json.read_text())
     hip_kernels = {k["name"]: k for f in hip_doc.get("files", [hip_doc]) for k in f.get("kernels", [])}

@@ -288,11 +288,12 @@ def test_compile_commands_loader_and_audit_cuda_hip_help(tmp_path: Path) -> None
 
     assert main(["--help"]) == 0
     with pytest.raises(SystemExit) as exc1:
-        main(["audit-cuda", "--help"])
+        main(["audit", "--help"])
     assert exc1.value.code == 0
-    with pytest.raises(SystemExit) as exc2:
-        main(["audit-hip", "--help"])
-    assert exc2.value.code == 0
+    assert main(["wrap", "--help"]) == 0
+    # Removed redundant legacy subcommands must fail cleanly with exit 2
+    for removed in ("audit-cuda", "audit-hip", "audit-binary", "audit-triton", "wrap-nvcc", "check-parametric", "optimize-parametric"):
+        assert main([removed]) == 2
 
 
 def test_ptx_16bit_rs_arithmetic_and_deep_stmatrix_chain(tmp_path: Path):

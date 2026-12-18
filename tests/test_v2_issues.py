@@ -456,7 +456,7 @@ HOT_LOOP:
     # Check SARIF propagates file:line and impactTier
     sarif_path = tmp_path / "dwarf.sarif"
     r_cli = subprocess.run(
-        TILECERT_CMD + ["check", str(ptx_dwarf), "--arch", "sm_90a", "--sarif", str(sarif_path), "--quiet"],
+        TILECERT_CMD + ["audit", str(ptx_dwarf), "--arch", "sm_90a", "--sarif", str(sarif_path), "--quiet"],
         text=True, capture_output=True, cwd=str(REPO_ROOT),
     )
     assert r_cli.returncode in (0, 1)
@@ -532,7 +532,7 @@ def test_issue17_native_and_python_baseline_gating(tmp_path):
 
     sarif_clean = tmp_path / "clean_diff.sarif"
     r_same_py = subprocess.run(
-        TILECERT_CMD + ["check", str(legacy_ptx), "--arch", "sm_90a", "--baseline", str(base_json), "--sarif", str(sarif_clean)],
+        TILECERT_CMD + ["audit", str(legacy_ptx), "--arch", "sm_90a", "--baseline", str(base_json), "--sarif", str(sarif_clean)],
         text=True, capture_output=True, cwd=str(REPO_ROOT),
     )
     assert r_same_py.returncode == 0, f"{r_same_py.stdout}\n{r_same_py.stderr}"
@@ -547,7 +547,7 @@ def test_issue17_native_and_python_baseline_gating(tmp_path):
 
     sarif_reg = tmp_path / "reg_diff.sarif"
     r_reg_py = subprocess.run(
-        TILECERT_CMD + ["check", str(regressed_ptx), "--arch", "sm_90a", "--baseline", str(base_json), "--sarif", str(sarif_reg)],
+        TILECERT_CMD + ["audit", str(regressed_ptx), "--arch", "sm_90a", "--baseline", str(base_json), "--sarif", str(sarif_reg)],
         text=True, capture_output=True, cwd=str(REPO_ROOT),
     )
     assert r_reg_py.returncode == 1, f"expected regression fail:\n{r_reg_py.stdout}\n{r_reg_py.stderr}"

@@ -212,7 +212,7 @@ EOF
     env["TILECERT_LLVM_OBJDUMP"] = str(fake_objdump)
     out_json = tmp_path / "c4.json"
     r = subprocess.run(
-        [*TILECERT_CLI, "audit-binary", str(hsaco), "--json", str(out_json)],
+        [*TILECERT_CLI, "audit", str(hsaco), "--json", str(out_json)],
         capture_output=True,
         text=True,
         env=env,

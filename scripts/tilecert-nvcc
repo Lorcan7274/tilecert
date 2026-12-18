@@ -17,4 +17,4 @@ PY="${TILECERT_PYTHON:-${REPO_ROOT}/.venv/bin/python}"
 if ! command -v "${PY}" >/dev/null 2>&1; then
   PY="python3"
 fi
-exec "${PY}" -m tilecert.cli wrap-nvcc -- "$@"
+exec "${PY}" -m tilecert.cli wrap nvcc -- "$@"

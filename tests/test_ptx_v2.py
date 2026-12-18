@@ -62,21 +62,21 @@ def test_cli_audit_ptx_audit_binary_and_wrap_nvcc(tmp_path: Path):
     ptx_good.write_text(good_ptx)
     ptx_bad.write_text(bad_ptx)
 
-    # 1. `tilecert audit-ptx` with `--json`, `--sarif`
+    # 1. `tilecert audit` with `--json`, `--sarif`
     json_out = tmp_path / "audit.json"
     sarif_out = tmp_path / "audit.sarif"
     r1 = subprocess.run(
-        [sys.executable, "-m", "tilecert.cli", "audit-ptx", str(ptx_good), "--json", str(json_out), "--sarif", str(sarif_out)],
+        [sys.executable, "-m", "tilecert.cli", "audit", str(ptx_good), "--json", str(json_out), "--sarif", str(sarif_out)],
         cwd=REPO_ROOT, text=True, capture_output=True,
     )
     assert r1.returncode == 0, r1.stdout + r1.stderr
-    jdata = json.loads(json_out.read_text())
+    jdata = json.loads(json_out.read_text())["files"][0]["kernels"]
     assert len(jdata) == 1 and jdata[0]["ok"] and jdata[0]["smem_sites_verified_bcf"] == 1
     assert jdata[0]["smem_site_reports"][0]["lean_verified"] is True
     sdata = json.loads(sarif_out.read_text())
     assert sdata["version"] == "2.1.0" and sdata["runs"][0]["results"] == []
 
-    # 2. `tilecert audit-binary` via mock `cuobjdump --dump-ptx`
+    # 2. `tilecert audit` on binary via mock `cuobjdump --dump-ptx`
     mock_cuobjdump = tmp_path / "mock_cuobjdump"
     mock_cuobjdump.write_text(
         f"""#!/usr/bin/env bash
@@ -94,7 +94,7 @@ cat "{ptx_bad}"
     sarif_bin = tmp_path / "bin.sarif"
     env = dict(os.environ, TILECERT_CUOBJDUMP=str(mock_cuobjdump))
     r2 = subprocess.run(
-        [sys.executable, "-m", "tilecert.cli", "audit-binary", str(fake_so), "--sarif", str(sarif_bin)],
+        [sys.executable, "-m", "tilecert.cli", "audit", str(fake_so), "--sarif", str(sarif_bin)],
         cwd=REPO_ROOT, env=env, text=True, capture_output=True,
     )
     assert r2.returncode == 1
@@ -103,7 +103,7 @@ cat "{ptx_bad}"
     assert len(sbin["runs"][0]["results"]) >= 1
     assert sbin["runs"][0]["results"][0]["level"] == "error"
 
-    # 3. `tilecert wrap-nvcc`
+    # 3. `tilecert wrap nvcc`
     mock_nvcc = tmp_path / "mock_nvcc"
     mock_nvcc.write_text(
         f"""#!/usr/bin/env bash
@@ -133,12 +133,12 @@ fi
     bad_cu.write_text("// bad\n")
 
     r_ok = subprocess.run(
-        [sys.executable, "-m", "tilecert.cli", "wrap-nvcc", "--real-nvcc", str(mock_nvcc), "--report-dir", str(rep_dir), "--strict", "--", "-c", str(good_cu), "-o", str(tmp_path / "good.o")],
+        [sys.executable, "-m", "tilecert.cli", "wrap", "nvcc", "--real-nvcc", str(mock_nvcc), "--report-dir", str(rep_dir), "--strict", "--", "-c", str(good_cu), "-o", str(tmp_path / "good.o")],
         cwd=REPO_ROOT, text=True, capture_output=True,
     )
     assert r_ok.returncode == 0, r_ok.stderr
     r_bad = subprocess.run(
-        [sys.executable, "-m", "tilecert.cli", "wrap-nvcc", "--real-nvcc", str(mock_nvcc), "--report-dir", str(rep_dir), "--strict", "--", "-c", str(bad_cu), "-o", str(tmp_path / "bad.o")],
+        [sys.executable, "-m", "tilecert.cli", "wrap", "nvcc", "--real-nvcc", str(mock_nvcc), "--report-dir", str(rep_dir), "--strict", "--", "-c", str(bad_cu), "-o", str(tmp_path / "bad.o")],
         cwd=REPO_ROOT, text=True, capture_output=True,
     )
     assert r_bad.returncode == 1
@@ -160,7 +160,8 @@ def test_unified_tilecert_check_cli(tmp_path: Path):
         (["check", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "90"], 1),
         (["check", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "92", "--buf-bytes", "23552"], 0),
         (["check", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "92", "--buf-bytes", "23040"], 1),
-        (["check", str(ptx_f)], 0),
+        (["check", "--parametric", "--stride-param", "stride", "--arch", "sm90", "--width", "b128", "--json"], 0),
+        (["check", str(ptx_f)], 2),
     ]
     for args, exp_rc in cmds:
         r = subprocess.run([sys.executable, "-m", "tilecert.cli"] + args, cwd=REPO_ROOT, text=True, capture_output=True)
@@ -206,7 +207,7 @@ def test_tilecert_optimize_end_to_end(tmp_path: Path, verify_lean_cert):
 }
 """)
     r3 = subprocess.run(
-        [sys.executable, "-m", "tilecert.cli", "optimize", str(conf_ptx), "--arch", "sm_90a"],
+        [sys.executable, "-m", "tilecert.cli", "audit", str(conf_ptx), "--arch", "sm_90a"],
         cwd=REPO_ROOT, text=True, capture_output=True,
     )
     assert r3.returncode == 0 and "verified_fixes=1" in r3.stdout and "Swizzle<3,4,3>" in r3.stdout

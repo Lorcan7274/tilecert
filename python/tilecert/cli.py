@@ -5,7 +5,7 @@ Python handles only outer-loop developer ergonomics:
   - `.cu` / `.hip` compilation with DWARF `-lineinfo` (`nvcc`/`hipcc`/`clang++`)
   - Binary unpacking (`cuobjdump --dump-ptx`, `llvm-objdump -d`) for `.cubin`/`.so`/`.o`/`.hsaco`
   - Triton `.ttgir` capture (`TRITON_DUMP_DIR` / `TRITON_CACHE_DIR`)
-  - Drop-in `nvcc` / `hipcc` build wrappers (`wrap-nvcc`, `wrap-hipcc`)
+  - Drop-in `nvcc` / `hipcc` build wrapper (`tilecert wrap <nvcc|hipcc>`)
   - Multi-file SARIF 2.1.0 merging & diff-only baseline gating (`tilecert.baseline`)
 """
 
@@ -1178,7 +1178,7 @@ def _detect_triton_artifact_provenance(
     low_src = source_path.lower()
     if low_src.endswith((".cu", ".cuh", ".hip", ".cpp", ".cc", ".cxx", ".h", ".hpp")):
         return None
-    if prog == "tilecert audit-triton":
+    if prog == "tilecert triton":
         return "triton-binary-lowering"
     try:
         sp = Path(source_path)
@@ -2010,34 +2010,41 @@ def _unpack_binary(
     return out, None
 
 
-def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: bool = False) -> int:
+def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
     p = argparse.ArgumentParser(
         prog=prog,
-        description="Native Lean 4 GPU kernel audit (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin/.so/.hsaco, or dirs).",
+        description="Audit GPU kernels and binaries (.cu, .hip, .ptx, .sass, .s, .amdgcn, .ttgir, .cubin, .so, .hsaco, or dirs).",
     )
     p.add_argument("targets", nargs="+", help="Files, globs, or directories")
-    p.add_argument("--arch", default="auto", help="Target arch (auto, sm_80, sm_90a, sm_100a, sm_120, gfx942, gfx950)")
-    p.add_argument("--compiler", default="auto", choices=["auto", "nvcc", "clang", "hipcc"])
-    p.add_argument("--std", default="c++20")
-    p.add_argument("-I", "--include", action="append", default=[])
-    p.add_argument("-D", "--define", action="append", default=[])
-    p.add_argument("--compile-commands", default=None, help="Path to CMake compile_commands.json for per-file -I/-D flags")
-    p.add_argument("--suggest-fix", dest="suggest_fix", action="store_true", default=True, help="Synthesize verified swizzle/padding fixes (default: on)")
-    p.add_argument("--no-suggest-fix", dest="suggest_fix", action="store_false", help="Disable fix synthesis")
-    p.add_argument("--hot-only", action="store_true", help="Report only loop-hot bank conflicts")
-    p.add_argument("--first-party-only", action="store_true", help="Omit vendor CUB/Thrust/rocPRIM template kernels")
-    p.add_argument("--user-only", action="store_true", help="Omit compiler-lowered Triton/Inductor scratch conflicts from counts and reports")
-    p.add_argument("--check-global", action="store_true", help="Report uncoalesced global memory accesses")
-    p.add_argument("--sass", action="store_true", help="Audit compiled NVIDIA SASS (compile .cu/.ptx via nvcc/ptxas or force SASS on .cubin/.so)")
-    p.add_argument("--strict", action="store_true", help="Fail on unverified/opaque memory sites")
-    p.add_argument("--lean", action="store_true", help="(always enabled; kept for CLI compatibility)")
-    p.add_argument("--assume", action="append", default=[], help="Symbolic assumption: name=val or name%%mod=0")
-    p.add_argument("--emit-cert", default=None, help="Output .lean certificate file or directory")
-    p.add_argument("--json", default=None, help="Write JSON audit report to path")
-    p.add_argument("--sarif", default=None, help="Write SARIF 2.1.0 report to path")
-    p.add_argument("--baseline", default=None, help="Diff-only baseline JSON (exit 1 only on new findings)")
-    p.add_argument("--quiet", "-q", action="store_true", help="Suppress per-kernel stdout summaries")
-    p.add_argument("--fail-on-conflict", action="store_true", help="Exit 1 on bank conflicts in addition to hard errors")
+
+    g_comp = p.add_argument_group("Compilation")
+    g_comp.add_argument("--arch", default="auto", help="Target arch (auto, sm_80, sm_90a, sm_100a, sm_120, gfx942, gfx950)")
+    g_comp.add_argument("--compiler", default="auto", choices=["auto", "nvcc", "clang", "hipcc"])
+    g_comp.add_argument("--std", default="c++20")
+    g_comp.add_argument("-I", "--include", action="append", default=[])
+    g_comp.add_argument("-D", "--define", action="append", default=[])
+    g_comp.add_argument("--compile-commands", default=None, help="Path to CMake compile_commands.json for per-file -I/-D flags")
+    g_comp.add_argument("--sass", action="store_true", help="Audit compiled NVIDIA SASS (compile .cu/.ptx via nvcc/ptxas or force SASS on .cubin/.so)")
+
+    g_filt = p.add_argument_group("Filtering")
+    g_filt.add_argument("--hot-only", action="store_true", help="Report only loop-hot bank conflicts")
+    g_filt.add_argument("--first-party-only", action="store_true", help="Omit vendor CUB/Thrust/rocPRIM template kernels")
+    g_filt.add_argument("--user-only", action="store_true", help="Omit compiler-lowered Triton/Inductor conflicts from counts and reports")
+
+    g_ana = p.add_argument_group("Analysis")
+    g_ana.add_argument("--suggest-fix", dest="suggest_fix", action="store_true", default=True, help="Synthesize verified swizzle/padding fixes (default: on)")
+    g_ana.add_argument("--no-suggest-fix", dest="suggest_fix", action="store_false", help="Disable fix synthesis")
+    g_ana.add_argument("--check-global", action="store_true", help="Report uncoalesced global memory accesses")
+    g_ana.add_argument("--strict", action="store_true", help="Fail on unverified/opaque memory sites")
+    g_ana.add_argument("--assume", action="append", default=[], help="Symbolic assumption: name=val or name%%mod=0")
+
+    g_out = p.add_argument_group("Output & CI")
+    g_out.add_argument("--emit-cert", default=None, help="Output .lean certificate file or directory")
+    g_out.add_argument("--json", default=None, help="Write JSON audit report to path")
+    g_out.add_argument("--sarif", default=None, help="Write SARIF 2.1.0 report to path")
+    g_out.add_argument("--baseline", default=None, help="Diff-only baseline JSON (exit 1 only on new findings)")
+    g_out.add_argument("--quiet", "-q", action="store_true", help="Suppress per-kernel stdout summaries")
+    g_out.add_argument("--fail-on-conflict", action="store_true", help="Exit 1 on bank conflicts in addition to hard errors")
     args = p.parse_args(argv)
 
     lean_cli = _find_lean_cli()
@@ -2072,7 +2079,6 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
 
     base_dir = os.getcwd()
     all_json: List[Dict[str, Any]] = []
-    flat_kernels: List[Dict[str, Any]] = []
     sarif_docs: List[Tuple[Dict[str, Any], str]] = []
     total_err = total_conf = total_fixes = compile_errors = 0
 
@@ -2187,9 +2193,6 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
                 art_prov = _detect_triton_artifact_provenance(fpath, artifact_path, prog=prog)
                 _annotate_ownership(subcmd, j_obj, artifact_provenance=art_prov, sarif_obj=s_obj)
                 all_json.append(j_obj)
-                for k in j_obj.get("kernels") or []:
-                    if isinstance(k, dict):
-                        flat_kernels.append(dict(k, source=fpath))
                 if s_obj is not None:
                     sarif_docs.append((s_obj, fpath))
                 if not args.quiet:
@@ -2268,8 +2271,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit", flat_json_records: 
     if args.json:
         try:
             Path(args.json).parent.mkdir(parents=True, exist_ok=True)
-            payload: Any = flat_kernels if flat_json_records else {"files": all_json}
-            Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            Path(args.json).write_text(json.dumps({"files": all_json}, indent=2), encoding="utf-8")
         except OSError as exc:
             print(f"ERROR: failed to write --json '{args.json}': {exc}", file=sys.stderr)
             return 2
@@ -2571,30 +2573,36 @@ def cmd_audit_triton(argv: List[str]) -> int:
     else:
         opt_argv = argv
 
-    p = argparse.ArgumentParser(prog="tilecert audit-triton")
-    p.add_argument("--dir", default=None, help="Directory of pre-dumped Triton .ttgir/.amdgcn/.ptx artifacts")
-    p.add_argument("--offline", action="store_true", help="Compile a Triton/Gluon kernel offline without a GPU")
-    p.add_argument("--file", default=None, help="Python file containing the @triton.jit/@gluon.jit kernel (--offline)")
-    p.add_argument("--kernel", default=None, help="Kernel function name (or file.py:kernel_name) (--offline)")
-    p.add_argument("--sig", action="append", default=[], help="Signature pairs k=ty (e.g. x_ptr=*bf16,stride=i32)")
-    p.add_argument("--constexpr", action="append", default=[], help="Constexpr pairs k=val (e.g. BLOCK_M=64)")
-    p.add_argument("--num-warps", type=int, default=4, help="Triton num_warps for --offline (default: 4)")
-    p.add_argument("--num-stages", type=int, default=2, help="Triton num_stages for --offline (default: 2)")
-    p.add_argument("--warp-size", type=int, default=None, help="Override Triton GPUTarget warp_size")
-    p.add_argument("--divisible-by-16", default=None, help="Comma-separated arg names for tt.divisibility=16 hints")
-    p.add_argument("--no-divisibility-hints", action="store_true", help="Disable automatic tt.divisibility=16 hints")
-    p.add_argument("--dump-dir", default=None, help="Optional directory to keep compiled offline artifacts")
-    p.add_argument("--ttgir-only", action="store_true", help="Audit only .ttgir (skip lowered .amdgcn/.ptx)")
-    p.add_argument("--arch", default="auto")
-    p.add_argument("--suggest-fix", dest="suggest_fix", action="store_true", default=True)
-    p.add_argument("--no-suggest-fix", dest="suggest_fix", action="store_false")
-    p.add_argument("--strict", action="store_true")
-    p.add_argument("--hot-only", action="store_true")
-    p.add_argument("--user-only", action="store_true")
-    p.add_argument("--emit-cert", default=None)
-    p.add_argument("--json", default=None)
-    p.add_argument("--sarif", default=None)
-    p.add_argument("--fail-on-conflict", action="store_true")
+    p = argparse.ArgumentParser(
+        prog="tilecert triton",
+        description="Trace, offline-compile, or audit Triton kernels (.ttgir + lowered PTX/AMDGPU).",
+    )
+    g_src = p.add_argument_group("Input / Compilation")
+    g_src.add_argument("--dir", default=None, help="Directory of pre-dumped Triton .ttgir/.amdgcn/.ptx artifacts")
+    g_src.add_argument("--offline", action="store_true", help="Compile a Triton/Gluon kernel offline without a GPU")
+    g_src.add_argument("--file", default=None, help="Python file containing the @triton.jit/@gluon.jit kernel (--offline)")
+    g_src.add_argument("--kernel", default=None, help="Kernel function name (or file.py:kernel_name) (--offline)")
+    g_src.add_argument("--sig", action="append", default=[], help="Signature pairs k=ty (e.g. x_ptr=*bf16,stride=i32)")
+    g_src.add_argument("--constexpr", action="append", default=[], help="Constexpr pairs k=val (e.g. BLOCK_M=64)")
+    g_src.add_argument("--num-warps", type=int, default=4, help="Triton num_warps for --offline (default: 4)")
+    g_src.add_argument("--num-stages", type=int, default=2, help="Triton num_stages for --offline (default: 2)")
+    g_src.add_argument("--warp-size", type=int, default=None, help="Override Triton GPUTarget warp_size")
+    g_src.add_argument("--divisible-by-16", default=None, help="Comma-separated arg names for tt.divisibility=16 hints")
+    g_src.add_argument("--no-divisibility-hints", action="store_true", help="Disable automatic tt.divisibility=16 hints")
+    g_src.add_argument("--dump-dir", default=None, help="Optional directory to keep compiled offline artifacts")
+    g_src.add_argument("--ttgir-only", action="store_true", help="Audit only .ttgir (skip lowered .amdgcn/.ptx)")
+
+    g_ana = p.add_argument_group("Analysis & Output")
+    g_ana.add_argument("--arch", default="auto", help="Target arch (auto, sm_90a, sm_100a, gfx942, gfx950)")
+    g_ana.add_argument("--suggest-fix", dest="suggest_fix", action="store_true", default=True)
+    g_ana.add_argument("--no-suggest-fix", dest="suggest_fix", action="store_false")
+    g_ana.add_argument("--strict", action="store_true")
+    g_ana.add_argument("--hot-only", action="store_true")
+    g_ana.add_argument("--user-only", action="store_true")
+    g_ana.add_argument("--emit-cert", default=None)
+    g_ana.add_argument("--json", default=None)
+    g_ana.add_argument("--sarif", default=None)
+    g_ana.add_argument("--fail-on-conflict", action="store_true")
     args = p.parse_args(opt_argv)
 
     if not args.offline and not args.dir and not cmd_args:
@@ -2647,7 +2655,7 @@ def cmd_audit_triton(argv: List[str]) -> int:
                 os.makedirs(cache_dir, exist_ok=True)
                 os.makedirs(dump_dir, exist_ok=True)
                 env = dict(os.environ, TRITON_CACHE_DIR=cache_dir, TRITON_ALWAYS_COMPILE="1", TRITON_KERNEL_DUMP="1", TRITON_DUMP_DIR=dump_dir)
-                print(f"[TileCert audit-triton] running: {' '.join(cmd_args)}", file=sys.stderr)
+                print(f"[TileCert triton] running: {' '.join(cmd_args)}", file=sys.stderr)
                 try:
                     res = subprocess.run(cmd_args, env=env)
                 except OSError as exc:
@@ -2659,7 +2667,7 @@ def cmd_audit_triton(argv: List[str]) -> int:
             artifacts = _collect_triton_artifacts(scan_dir, include_lowered=not args.ttgir_only)
 
         if not artifacts:
-            print("[TileCert audit-triton] WARNING: no .ttgir/.amdgcn/.ptx artifacts found", file=sys.stderr)
+            print("[TileCert triton] WARNING: no .ttgir/.amdgcn/.ptx artifacts found", file=sys.stderr)
             return 0
         fwd = list(artifacts)
         if args.arch != "auto":
@@ -2680,7 +2688,24 @@ def cmd_audit_triton(argv: List[str]) -> int:
             fwd += ["--sarif", args.sarif]
         if args.fail_on_conflict:
             fwd.append("--fail-on-conflict")
-        return cmd_audit(fwd, prog="tilecert audit-triton")
+        return cmd_audit(fwd, prog="tilecert triton")
+
+
+def _cmd_wrap(argv: List[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print("Usage: tilecert wrap <nvcc|hipcc> [options] -- <compiler args...>")
+        print("  Drop-in build interceptor for CMake/Ninja/Make.")
+        print("\nOptions:")
+        print("  --report-dir DIR        Directory for JSON reports (default: .tilecert_reports)")
+        print("  --sass                  Audit compiled NVIDIA SASS (nvcc only)")
+        print("  --strict                Exit 1 on errors or unverified sites")
+        print("  --real-nvcc / --real-hipcc PATH  Explicit path to underlying compiler")
+        return 0
+    kind = argv[0]
+    if kind not in ("nvcc", "hipcc"):
+        print(f"ERROR: `tilecert wrap` expects `nvcc` or `hipcc`, got '{kind}'", file=sys.stderr)
+        return 2
+    return _cmd_wrap_compiler(argv[1:], kind)
 
 
 def _cmd_wrap_compiler(argv: List[str], kind: str) -> int:
@@ -2712,9 +2737,6 @@ def _cmd_wrap_compiler(argv: List[str], kind: str) -> int:
             continue
         if a == "--sass" and not is_hip:
             use_sass = True
-            i += 1
-            continue
-        if a in ("--lean", "--no-smem-sites"):
             i += 1
             continue
         comp_args.append(a)
@@ -2866,15 +2888,19 @@ def _replace_flag(argv: List[str], old: str, new: str) -> List[str]:
 
 def _cmd_unified_check(argv: List[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
-        print("Usage: tilecert check <target|flags>")
-        print("  tilecert check <file.cu|.hip|.ptx|.s|.ttgir|.cubin|.hsaco|.so|dir> [--arch ...] [--json F] [--sarif F] [--strict]")
-        print("  tilecert check <file.cuh|.hpp|.py> [--arch sm90|sm100]")
+        print("Usage: tilecert check <flags|header>")
         print("  tilecert check --layout \"<expr>\" [--arch sm90|sm100] [--width b32|b64|b128|b256|ldmatrix_x4]")
         print("  tilecert check --tma <DISABLE|SW32|SW64|SW128|SW128_32B|SW128_64B> --base <bytes> [--arch sm90|sm100|sm120]")
         print("  tilecert check --2d <fi128|tl-cdna|swizzle> --rows R --cols C [--limit L]")
         print("  tilecert check --sf <nvfp4|mxfp4|mxfp8> --mn M --k K [--batches L] [--stride-sfk N] [--buf-bytes B]")
         print("  tilecert check --ptx-expr \"<sexpr>\" [--width <w>] [--iv-bound N]")
+        print("  tilecert check --parametric (--grid-file F.json | --stride-param NAME | --swizzle-grid ... | --preset P) [--emit-cert F]")
+        print("  tilecert check <file.cuh|.hpp|.py> [--arch sm90|sm100]")
         return 0
+    if "--parametric" in argv or any(
+        _has_flag(argv, f) for f in ("--grid-file", "--stride-param", "--swizzle-grid", "--preset")
+    ):
+        return _delegate_lean("check-parametric", [a for a in argv if a != "--parametric"])
     if _has_flag(argv, "--layout"):
         return _delegate_lean("check", argv)
     if _has_flag(argv, "--tma"):
@@ -2887,11 +2913,12 @@ def _cmd_unified_check(argv: List[str]) -> int:
         return _delegate_lean("check-ptx-expr", _replace_flag(argv, "--ptx-expr", "--expr"))
     target = _first_positional(argv)
     if target is None:
-        print("ERROR: `tilecert check` requires a file/directory target or --layout / --tma / --2d / --sf / --ptx-expr", file=sys.stderr)
+        print("ERROR: `tilecert check` requires --layout / --tma / --2d / --sf / --ptx-expr / --parametric or a header (.cuh/.hpp/.py)", file=sys.stderr)
         return 2
     if target.lower().endswith((".cuh", ".hpp", ".h", ".py")):
         return _delegate_lean("scan", argv)
-    return cmd_audit(argv, prog="tilecert check", flat_json_records=True)
+    print(f"ERROR: to audit GPU kernels or binaries, use `tilecert audit {target}`", file=sys.stderr)
+    return 2
 
 
 def _is_store_opcode(op: str) -> bool:
@@ -3371,6 +3398,7 @@ def cmd_compare(argv: List[str]) -> int:
     p.add_argument("--arch", default="auto", help="Target arch (auto, sm_80, sm_90a, sm_100a, sm_120, gfx942, gfx950)")
     p.add_argument("--first-party-only", action="store_true", help="Skip third-party library headers (CUB/Thrust/rocPRIM) during audit")
     p.add_argument("--json", dest="json_out", action="store_true", help="Print comparison report as JSON")
+    p.add_argument("--markdown", action="store_true", help="Print comparison report as a Markdown table")
     args = p.parse_args(argv)
 
     lean_cli = _find_lean_cli()
@@ -3395,6 +3423,19 @@ def cmd_compare(argv: List[str]) -> int:
     report = compare_ptx_reports(b_doc, a_doc)
     if args.json_out:
         print(json.dumps(report, indent=2))
+    elif args.markdown:
+        print("| Kernel | Status | Wavefronts | RD Conflicts | WR Conflicts | Spills | Ops (`b32/b64/b128`) |")
+        print("|---|---|---:|---:|---:|---:|---|")
+        for k in report["kernels"]:
+            bo, ao = k["before_ops"], k["after_ops"]
+            rd = f"{k['before_rd']['max_way']}w→{k['after_rd']['max_way']}w" if "before_rd" in k else "—"
+            wr = f"{k['before_wr']['max_way']}w→{k['after_wr']['max_way']}w" if "before_wr" in k else "—"
+            sp = f"{k.get('before_spills', 0)}→{k.get('after_spills', 0)}"
+            ops = f"`{bo['b32']}/{bo['b64']}/{bo['b128']}` → `{ao['b32']}/{ao['b64']}/{ao['b128']}`"
+            print(
+                f"| `{k['kernel']}` | {k['status']} | {k['before_wavefronts']}→{k['after_wavefronts']} ({k['wavefront_delta']:+d}) "
+                f"| {rd} | {wr} | {sp} | {ops} |"
+            )
     else:
         for k in report["kernels"]:
             bo = k["before_ops"]
@@ -3423,85 +3464,53 @@ def cmd_compare(argv: List[str]) -> int:
 
 def _cmd_optimize(argv: List[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
-        print("Usage: tilecert optimize <target.ptx|.s | flags>")
+        print("Usage: tilecert optimize <flags>")
         print("  tilecert optimize --layout \"<expr>\" [--arch sm90|sm100] [--width <w>] [--out-hpp F] [--out-lean F]")
         print("  tilecert optimize --rows R --cols C --elem-bytes E [--arch sm80|sm90|sm100|cdna3|cdna4|cdna34|gfx942|gfx950] [--width <w>]")
         print("  tilecert optimize --ptx-expr \"<sexpr>\" [--arch sm90|sm100] [--width <w>] [--out-lean F]")
         print("  tilecert optimize --parametric --kind <pad|swizzle|gf2> [--arch sm90|cdna3|cdna4|cdna3And4] [--width b128] [--emit-cert F] [--out-hpp F]")
-        print("  tilecert optimize <file.ptx|.s> [--arch sm_90a|gfx950] [--emit-cert Out.lean]")
         return 0
-    if "--parametric" in argv:
+    if "--parametric" in argv or _has_flag(argv, "--kind"):
         return _delegate_lean("optimize-parametric", [a for a in argv if a != "--parametric"])
     if any(_has_flag(argv, f) for f in ("--layout", "--ptx-expr", "--expr", "--rows", "--cols")):
         return _delegate_lean("optimize", _replace_flag(argv, "--ptx-expr", "--expr"))
-    return cmd_audit(argv, prog="tilecert optimize")
+    print("ERROR: `tilecert optimize` requires --layout, --rows/--cols, --ptx-expr, or --parametric --kind <pad|swizzle|gf2>", file=sys.stderr)
+    return 2
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    lean_passthrough = {
-        "parse",
-        "scan",
-        "export",
-        "check-2d",
-        "check-tma",
-        "check-ptx-expr",
-        "check-sf",
-        "check-parametric",
-        "optimize-parametric",
-        "audit-amdgpu",
-        "audit-sass",
-        "audit-ttgir",
-    }
 
     if argv and argv[0] in ("-V", "--version"):
         print(f"tilecert {__version__}")
         return 0
     if not argv or argv[0] in ("-h", "--help"):
-        print(f"TileCert v{__version__} — Lean 4 GPU Layout, NVPTX, AMDGPU & Triton Verifier")
-        print("\nCommands:")
-        print("  tilecert audit         <files|dirs...>  One-command audit (.cu, .hip, .ptx, .sass, .s, .amdgcn, .ttgir, binaries; --sass for compiled SASS)")
-        print("  tilecert audit-cuda    <file.cu...>     Compile CUDA .cu -> PTX (supports --compile-commands) and audit with tilecert-lean")
-        print("  tilecert audit-hip     <file.hip...>    Compile HIP .hip -> AMDGPU asm (supports --compile-commands) and audit with tilecert-lean")
-        print("  tilecert audit-binary  <bin...>         Unpack & audit compiled GPU binaries (.cubin, .fatbin, .so, .o, .hsaco, .co) + SASS")
-        print("  tilecert audit-triton  [--dir D | --offline --file F --kernel K --sig ... | -- <cmd...>]  Audit Triton .ttgir + lowered .ptx/.amdgcn")
-        print("  tilecert check         <target|flags>   Verify layouts, TMA, SF, 2D swizzles, headers, PTX/AMDGPU/binaries")
-        print("  tilecert check-parametric  <flags>      Verify parametric swizzle grids (e.g. quack) & symbolic stride preconditions")
-        print("  tilecert compare       <before> <after> Compare before/after PTX/AMDGPU/TTGIR/.cu/.hip/binaries/JSON for load/store, spill & vectorization regressions")
-        print("  tilecert optimize      <target|flags>   Synthesize & prove bank-conflict-free swizzle/padding rewrites")
-        print("  tilecert optimize-parametric <flags>    Synthesize verified ∀-quantified pad/swizzle/gf2 rules (.lean cert + C++20 .hpp)")
-        print("  tilecert export        --name N --layout \"...\" [-o out.hpp]  Export verified C++20 CuTe header")
-        print("  tilecert wrap-nvcc     [--report-dir DIR] [--sass] [--strict] [--] <nvcc args...>  Drop-in NVCC build interceptor")
-        print("  tilecert wrap-hipcc    [--report-dir DIR] [--strict] [--] <hipcc args...>  Drop-in HIPCC build interceptor")
+        print(f"TileCert v{__version__} — Lean 4 GPU memory-layout, bank-conflict & spill verifier")
+        print("\nUsage: tilecert <command> [options]")
+        print("\nCore:")
+        print("  audit     <files|dirs...>   Audit kernels & binaries (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin, .so, .hsaco)")
+        print("  compare   <before> <after>  Diff two kernels or binaries for bank-conflict, spill & vectorization regressions")
+        print("  check     <flags|header>    Verify CuTe layouts, TMA/SF descriptors, headers & parametric swizzles")
+        print("  optimize  <flags>           Synthesize & prove bank-conflict-free swizzle/padding layouts + C++20 headers")
+        print("\nIntegrations:")
+        print("  triton    [opts] -- <cmd>   Trace, offline-compile, or audit Triton kernels (.ttgir + lowered PTX/AMDGPU)")
+        print("  wrap      <nvcc|hipcc> --   Drop-in compiler interceptor for CMake/Ninja/Make builds")
+        print("\nRun `tilecert <command> --help` for options, or `tilecert --version`.")
         return 0
 
     cmd, rest = argv[0], argv[1:]
     if cmd == "audit":
         return cmd_audit(rest)
-    if cmd == "audit-cuda":
-        if not _has_flag(rest, "--arch") and "-h" not in rest and "--help" not in rest:
-            rest = ["--arch", "sm_90a"] + rest
-        return cmd_audit(rest, prog="tilecert audit-cuda")
-    if cmd == "audit-hip":
-        if not _has_flag(rest, "--arch") and "-h" not in rest and "--help" not in rest:
-            rest = ["--arch", "gfx950"] + rest
-        return cmd_audit(rest, prog="tilecert audit-hip")
-    if cmd == "audit-triton":
-        return cmd_audit_triton(rest)
-    if cmd == "check":
-        return _cmd_unified_check(rest)
     if cmd == "compare":
         return cmd_compare(rest)
+    if cmd == "check":
+        return _cmd_unified_check(rest)
     if cmd == "optimize":
         return _cmd_optimize(rest)
-    if cmd == "wrap-nvcc":
-        return _cmd_wrap_compiler(rest, "nvcc")
-    if cmd == "wrap-hipcc":
-        return _cmd_wrap_compiler(rest, "hipcc")
-    if cmd in ("audit-ptx", "audit-binary"):
-        return cmd_audit(rest, prog=f"tilecert {cmd}", flat_json_records=True)
-    if cmd in lean_passthrough:
-        return _delegate_lean(cmd, rest)
+    if cmd == "triton":
+        return cmd_audit_triton(rest)
+    if cmd == "wrap":
+        return _cmd_wrap(rest)
 
     print(f"ERROR: unknown command '{cmd}' (run `tilecert --help`)", file=sys.stderr)
     return 2

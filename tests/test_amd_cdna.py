@@ -46,11 +46,11 @@ DISASM
 
     env = dict(os.environ, TILECERT_LLVM_OBJDUMP=str(fake_objdump))
     r = subprocess.run(
-        TILECERT_CMD + ["check", str(dummy_hsaco), "--arch", "gfx950", "--json", str(json_out), "--sarif", str(sarif_out)],
+        TILECERT_CMD + ["audit", str(dummy_hsaco), "--arch", "gfx950", "--fail-on-conflict", "--json", str(json_out), "--sarif", str(sarif_out)],
         env=env, text=True, capture_output=True,
     )
     assert r.returncode == 1, f"stdout={r.stdout}\nstderr={r.stderr}"
-    recs = json.loads(json_out.read_text())
+    recs = json.loads(json_out.read_text())["files"][0]["kernels"]
     assert len(recs) == 2
     assert recs[0]["name"] == "cdna4_clean_gemm" and recs[0]["ok"] is True
     assert recs[1]["name"] == "cdna4_conflict_gemm" and recs[1]["ok"] is False
@@ -97,11 +97,11 @@ extern "C" __global__ void cdna3_conflicting_b128(float4* out, const float4* in)
     )
     json_out = tmp_path / "clang_hip.json"
     r = subprocess.run(
-        TILECERT_CMD + ["check", str(hip_src), "--arch", "gfx942", "--compiler", "clang", "--json", str(json_out)],
+        TILECERT_CMD + ["audit", str(hip_src), "--arch", "gfx942", "--compiler", "clang", "--fail-on-conflict", "--json", str(json_out)],
         text=True, capture_output=True,
     )
     assert r.returncode == 1, f"stdout={r.stdout}\nstderr={r.stderr}"
-    recs = {rec["name"]: rec for rec in json.loads(json_out.read_text())}
+    recs = {rec["name"]: rec for rec in json.loads(json_out.read_text())["files"][0]["kernels"]}
     assert recs["cdna3_swizzled_b128"]["ok"] is True and recs["cdna3_swizzled_b128"]["lds_sites_verified_bcf"] >= 1
     assert recs["cdna3_conflicting_b128"]["ok"] is False and recs["cdna3_conflicting_b128"]["lds_sites_bank_conflicts"] >= 1
 

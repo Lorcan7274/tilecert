@@ -199,7 +199,7 @@ def test_audit_triton_dir_and_command(tmp_path: Path) -> None:
 
     # Mode 1: --dir
     r1 = subprocess.run(
-        [PY, "-m", "tilecert.cli", "audit-triton", "--dir", str(dump_dir), "--sarif", str(sarif_out)],
+        [PY, "-m", "tilecert.cli", "triton", "--dir", str(dump_dir), "--sarif", str(sarif_out)],
         cwd=str(tmp_path), text=True, capture_output=True,
     )
     assert r1.returncode == 0, r1.stdout + r1.stderr
@@ -214,7 +214,7 @@ def test_audit_triton_dir_and_command(tmp_path: Path) -> None:
         f"p.write_text({SAMPLE_TTGIR!r})\n"
     )
     r2 = subprocess.run(
-        [PY, "-m", "tilecert.cli", "audit-triton", "--", PY, str(writer)],
+        [PY, "-m", "tilecert.cli", "triton", "--", PY, str(writer)],
         cwd=str(tmp_path), text=True, capture_output=True,
     )
     assert r2.returncode == 0, r2.stdout + r2.stderr
