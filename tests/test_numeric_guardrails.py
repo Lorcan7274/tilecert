@@ -318,8 +318,8 @@ __global__ void clean_float_lit(float* out, const float* in, int n) {
         check=False,
     )
     assert r_cli.returncode == 0, r_cli.stdout + r_cli.stderr
-    assert "WARN: ACCIDENTAL-FP64" in r_cli.stdout
-    assert "WARN: HOT-INT-DIV" in r_cli.stdout
+    assert "WARN [LINT]: ACCIDENTAL-FP64" in r_cli.stdout
+    assert "WARN [LINT]: HOT-INT-DIV" in r_cli.stdout
     sdoc = json.loads(sarif_out.read_text())
     srules = {res["ruleId"] for res in sdoc["runs"][0]["results"]}
     assert {"tilecert/accidental-fp64", "tilecert/hot-int-div"}.issubset(srules)

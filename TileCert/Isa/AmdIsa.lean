@@ -22,6 +22,7 @@ import Std.Data.HashSet
 import TileCert.Hardware.AmdLdsModel
 import TileCert.Hardware.Parametric
 import TileCert.Isa.Common
+import TileCert.Isa.NumericLint
 
 namespace TileCert.Isa
 
@@ -4151,12 +4152,7 @@ private def detectAmdGlobalDevecBursts (instrs : Array AmdInstr) (depths : Array
     `HOT-INT-DIV` (emulated `v_cvt_f*_i/u32` + `v_rcp_f*` + `v_cvt_i/u32_f*`), and `FP16-DEVEC`. -/
 private def detectAmdNumericGuardrails (name : String) (lines : Array String) (depths : Array Nat) :
     Nat × Nat × Nat × Nat × Array String := Id.run do
-  let nameLo := name.toLower
-  let hasSub (s sub : String) : Bool := (s.splitOn sub).length > 1
-  let isLegitFp64Name :=
-    hasSub nameLo "double" || hasSub nameLo "fp64" || hasSub nameLo "f64" ||
-    hasSub nameLo "dgemm" || hasSub name "Pd" || hasSub name "PKd" ||
-    hasSub name "IdE"
+  let isLegitFp64Name := TileCert.Isa.isLegitFp64KernelName name
   let mut hotCalls : Nat := 0
   let mut hotF32ToF64 : Nat := 0
   let mut hotFp64Alu : Nat := 0
@@ -4198,22 +4194,13 @@ private def detectAmdNumericGuardrails (name : String) (lines : Array String) (d
             mn.startsWith "v_pk_mul_f16" || mn.startsWith "v_pk_fma_f16" ||
             mn.startsWith "v_pk_fmac_f16" then
       hotFp16Packed := hotFp16Packed + 1
-  let mut warns : Array String := #[]
-  if hotCalls > 0 then
-    warns := warns.push s!"NUMERIC-SLOWPATH (hot loop): {hotCalls}x `s_swappc_b64`/`s_call_b64` slowpath call(s) inside detected loop(s)"
-  let accFp64Cnt :=
-    if !isLegitFp64Name && hotF32ToF64 > 0 && hotFp64Alu > 0 && hotF64ToF32 > 0 then hotFp64Alu else 0
-  if accFp64Cnt > 0 then
-    warns := warns.push s!"ACCIDENTAL-FP64 (hot loop): {accFp64Cnt}x FP64 ALU op(s) with F32->F64->F32 round-trip ({hotF32ToF64} widen, {hotF64ToF32} narrow); check for untyped double literals or double math calls"
   let hotIntDivCnt :=
     if hotI2F > 0 && hotRcp > 0 && hotF2I > 0 then hotRcp else 0
-  if hotIntDivCnt > 0 then
-    warns := warns.push s!"HOT-INT-DIV (hot loop): emulated integer div/rem sequence ({hotI2F} cvt-to-fp, {hotRcp} rcp, {hotF2I} cvt-to-int) inside detected loop(s)"
-  let hotFp16DevecCnt :=
-    if hotFp16Scalar ≥ 4 && hotFp16Packed == 0 then hotFp16Scalar else 0
-  if hotFp16DevecCnt > 0 then
-    warns := warns.push s!"FP16-DEVEC (hot loop): {hotFp16DevecCnt}x scalar FP16 ALU ops (`v_*_f16`) with 0 packed `v_pk_*_f16` ops"
-  return (hotCalls, accFp64Cnt, hotIntDivCnt, hotFp16DevecCnt, warns)
+  let (nlCounts, warns) := TileCert.Isa.finalizeNumericLint
+    isLegitFp64Name "`s_swappc_b64`/`s_call_b64`" hotCalls hotF32ToF64 hotFp64Alu hotF64ToF32
+    hotIntDivCnt s!"emulated integer div/rem sequence ({hotI2F} cvt-to-fp, {hotRcp} rcp, {hotF2I} cvt-to-int)"
+    hotFp16Scalar hotFp16Packed "FP16 ALU ops (`v_*_f16`) with 0 packed `v_pk_*_f16` ops"
+  return (nlCounts.hotNumericSlowpaths, nlCounts.hotAccidentalFp64, nlCounts.hotIntDivOps, nlCounts.hotFp16ScalarOps, warns)
 
 /-- Fast array-backed runtime audit of a single AMDGPU kernel (exact parity with `stepAmdInstr`
     and `fastMaskedAmdLdsStats`), with wave-specialization live-wavefront probing (`waveIdx = 0..7`),

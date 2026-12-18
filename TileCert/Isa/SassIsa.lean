@@ -20,6 +20,7 @@ import TileCert.Hardware.TmemModel
 import TileCert.Hardware.OptimizerModel
 import TileCert.Hardware.Parametric
 import TileCert.Isa.Common
+import TileCert.Isa.NumericLint
 import TileCert.Isa.PtxIsa
 
 namespace TileCert.Isa
@@ -3322,12 +3323,8 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
   else if stats.ldlSpills + stats.stlSpills > 0 then
     warnings := warnings.push s!"PATTERN-09: {stats.ldlSpills} `LDL` + {stats.stlSpills} `STL` local-memory register spill op(s)"
 
-  -- Static ISA numeric lowering guardrails (hot-loop only, zero-spec, low-noise)
-  let nameLo := name.toLower
-  let isLegitFp64Name :=
-    fastHasSub nameLo "double" || fastHasSub nameLo "fp64" || fastHasSub nameLo "f64" ||
-    fastHasSub nameLo "dgemm" || fastHasSub name "Pd" || fastHasSub name "PKd" ||
-    fastHasSub name "IdE"
+  -- Static ISA numeric lowering guardrails (delegated to TileCert.Isa.NumericLint)
+  let isLegitFp64Name := TileCert.Isa.isLegitFp64KernelName name
   let mut hotCalls : Nat := 0
   let mut hotF32ToF64 : Nat := 0
   let mut hotFp64Alu : Nat := 0
@@ -3378,27 +3375,20 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
         if hasRegSrc then
           if allRegBroadcast then hotFp16Scalar := hotFp16Scalar + 1
           else hotFp16Packed := hotFp16Packed + 1
-  if hotCalls > 0 then
-    warnings := warnings.push s!"NUMERIC-SLOWPATH (hot loop): {hotCalls}x `CALL` slowpath instruction(s) inside detected loop(s)"
-  let accFp64Cnt :=
-    if !isLegitFp64Name && hotF32ToF64 > 0 && hotFp64Alu > 0 && hotF64ToF32 > 0 then hotFp64Alu else 0
-  if accFp64Cnt > 0 then
-    warnings := warnings.push s!"ACCIDENTAL-FP64 (hot loop): {accFp64Cnt}x FP64 ALU op(s) with F32->F64->F32 round-trip ({hotF32ToF64} widen, {hotF64ToF32} narrow); check for untyped double literals or double math calls"
   let hotIntDivCnt :=
     if hotMufuRcp64h > 0 && hotI2F > 0 && hotF2I > 0 then hotMufuRcp64h
     else if hotI2F > 0 && hotMufuRcp > 0 && hotF2I > 0 then hotMufuRcp
     else 0
-  if hotIntDivCnt > 0 then
-    warnings := warnings.push s!"HOT-INT-DIV (hot loop): emulated integer div/rem sequence ({hotI2F} I2F, {hotMufuRcp64h + hotMufuRcp} MUFU.RCP*, {hotF2I} F2I) inside detected loop(s)"
-  let hotFp16DevecCnt :=
-    if hotFp16Scalar ≥ 4 && hotFp16Packed == 0 then hotFp16Scalar else 0
-  if hotFp16DevecCnt > 0 then
-    warnings := warnings.push s!"FP16-DEVEC (hot loop): {hotFp16DevecCnt}x scalar FP16 ALU ops (`HADD`/`HMUL`/`HFMA`) with 0 packed `H*2` ops"
+  let (nlCounts, nlWarns) := TileCert.Isa.finalizeNumericLint
+    isLegitFp64Name "`CALL`" hotCalls hotF32ToF64 hotFp64Alu hotF64ToF32
+    hotIntDivCnt s!"emulated integer div/rem sequence ({hotI2F} I2F, {hotMufuRcp64h + hotMufuRcp} MUFU.RCP*, {hotF2I} F2I)"
+    hotFp16Scalar hotFp16Packed "FP16/BF16 ALU ops (`HADD`/`HMUL`/`HFMA` or `.H0_H0` `H*2`) with 0 packed `H*2` ops"
+  warnings := warnings ++ nlWarns
   stats := { stats with
-    hotNumericSlowpaths := hotCalls,
-    hotAccidentalFp64 := accFp64Cnt,
-    hotIntDivOps := hotIntDivCnt,
-    hotFp16ScalarOps := hotFp16DevecCnt
+    hotNumericSlowpaths := nlCounts.hotNumericSlowpaths,
+    hotAccidentalFp64 := nlCounts.hotAccidentalFp64,
+    hotIntDivOps := nlCounts.hotIntDivOps,
+    hotFp16ScalarOps := nlCounts.hotFp16ScalarOps
   }
 
   return {

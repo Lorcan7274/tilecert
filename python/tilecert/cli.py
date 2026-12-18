@@ -1502,13 +1502,13 @@ def _print_lean_summary(
             cnt = info["count"]
             if cnt == 1:
                 print(
-                    f"  CONFLICT pc={info['first_pc']} {info['first_op']}{loc} maxWay={info['max_way']}{own_s}"
+                    f"  CONFLICT [PROVED] pc={info['first_pc']} {info['first_op']}{loc} maxWay={info['max_way']}{own_s}"
                     + (f" -> FIX: {fx}" if fx else ""),
                     file=stream,
                 )
             else:
                 print(
-                    f"  CONFLICT{loc} (x{cnt} sites, e.g. pc={info['first_pc']} {info['first_op']}, maxWay={info['max_way']}){own_s}"
+                    f"  CONFLICT [PROVED]{loc} (x{cnt} sites, e.g. pc={info['first_pc']} {info['first_op']}, maxWay={info['max_way']}){own_s}"
                     + (f" -> FIX: {fx}" if fx else ""),
                     file=stream,
                 )
@@ -1547,9 +1547,9 @@ def _print_lean_summary(
                 "PATTERN-09", "GLOBAL-DEVEC", "NUMERIC-SLOWPATH",
                 "ACCIDENTAL-FP64", "HOT-INT-DIV", "FP16-DEVEC",
             )):
-                print(f"  WARN: {w}", file=stream)
+                print(f"  WARN [LINT]: {w}", file=stream)
         for e in k_errs:
-            print(f"  ERROR: {e}", file=stream)
+            print(f"  ERROR [PROVED]: {e}", file=stream)
     return n_err, n_conf, len(fixes)
 
 
