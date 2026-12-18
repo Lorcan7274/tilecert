@@ -170,7 +170,7 @@ arch = sm_90a
         encoding="utf-8",
     )
     rc = subprocess.run(
-        [*TILECERT_CLI, "compare", str(before), str(after), "--json"],
+        [*TILECERT_CLI, "diff", str(before), str(after), "--json"],
         capture_output=True,
         text=True,
         check=False,

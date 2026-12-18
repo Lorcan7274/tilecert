@@ -292,7 +292,7 @@ def test_compile_commands_loader_and_audit_cuda_hip_help(tmp_path: Path) -> None
     assert exc1.value.code == 0
     assert main(["wrap", "--help"]) == 0
     # Removed redundant legacy subcommands must fail cleanly with exit 2
-    for removed in ("audit-cuda", "audit-hip", "audit-binary", "audit-triton", "wrap-nvcc", "check-parametric", "optimize-parametric"):
+    for removed in ("audit-cuda", "audit-hip", "audit-binary", "audit-triton", "wrap-nvcc", "check", "compare", "check-parametric", "optimize-parametric"):
         assert main([removed]) == 2
 
 
@@ -892,7 +892,7 @@ def test_ptx_ptxas_fusion_fbgemm_mbase_and_compare_regression(tmp_path: Path):
     ret;
 }
 """)
-    rc_ok = tc_cli.main(["compare", str(before_conf), str(after_m3), "--arch", "sm_90a"])
+    rc_ok = tc_cli.main(["diff", str(before_conf), str(after_m3), "--arch", "sm_90a"])
     assert rc_ok == 0
 
     # Regression case: clean b64 pair (lane*8 + {0,4}, wf=2) degraded by a bit-0-flipping M=2 XOR
@@ -941,7 +941,7 @@ def test_ptx_ptxas_fusion_fbgemm_mbase_and_compare_regression(tmp_path: Path):
     ret;
 }
 """)
-    rc_reg = tc_cli.main(["compare", str(before_vec), str(after_broken_m2), "--arch", "sm_90a"])
+    rc_reg = tc_cli.main(["diff", str(before_vec), str(after_broken_m2), "--arch", "sm_90a"])
     assert rc_reg == 1
 
 
@@ -1089,8 +1089,8 @@ def test_compare_load_store_trap_spills_dropped_amdgpu_and_ttgir(tmp_path: Path)
     p_trap.write_text(ptx_tmpl.format(st_sh=3, ld_sh=2))  # WR 2w (REGRESSION!), RD 1w
     p_good.write_text(ptx_tmpl.format(st_sh=2, ld_sh=2))  # WR 1w, RD 1w
 
-    assert tc_cli.main(["compare", str(p_base), str(p_trap), "--arch", "sm_90a"]) == 1
-    assert tc_cli.main(["compare", str(p_base), str(p_good), "--arch", "sm_90a"]) == 0
+    assert tc_cli.main(["diff", str(p_base), str(p_trap), "--arch", "sm_90a"]) == 1
+    assert tc_cli.main(["diff", str(p_base), str(p_good), "--arch", "sm_90a"]) == 0
 
     # 2. Spill regression and dropped kernel
     rep_spill = compare_audit_reports(
@@ -1117,8 +1117,8 @@ def test_compare_load_store_trap_spills_dropped_amdgpu_and_ttgir(tmp_path: Path)
         "\tv_lshlrev_b32_e32 v1, 2, v0\n"
         "\tds_read_b32 v2, v1\n\ts_endpgm\n"
     )
-    assert tc_cli.main(["compare", str(s_bad), str(s_ok), "--arch", "gfx950"]) == 0
-    assert tc_cli.main(["compare", str(s_ok), str(s_bad), "--arch", "gfx950"]) == 1
+    assert tc_cli.main(["diff", str(s_bad), str(s_ok), "--arch", "gfx950"]) == 0
+    assert tc_cli.main(["diff", str(s_ok), str(s_bad), "--arch", "gfx950"]) == 1
 
     # 4. TTGIR `.ttgir` before/after (CDNA4 Swizzle<3,4,3> -> amd_rotating_shared)
     t_bad = tmp_path / "before.ttgir"
@@ -1137,8 +1137,8 @@ def test_compare_load_store_trap_spills_dropped_amdgpu_and_ttgir(tmp_path: Path)
         "    %a = ttg.local_alloc : () -> !ttg.memdesc<64x64xbf16, #shared, #ttg.shared_memory, mutable>\n"
         "    tt.return\n  }\n}\n"
     )
-    assert tc_cli.main(["compare", str(t_bad), str(t_ok), "--arch", "gfx950"]) == 0
-    assert tc_cli.main(["compare", str(t_ok), str(t_bad), "--arch", "gfx950"]) == 1
+    assert tc_cli.main(["diff", str(t_bad), str(t_ok), "--arch", "gfx950"]) == 0
+    assert tc_cli.main(["diff", str(t_ok), str(t_bad), "--arch", "gfx950"]) == 1
 
 
 def test_amdgpu_hot_loop_scratch_spills(tmp_path: Path):
@@ -1210,8 +1210,8 @@ hot_spill_k:
     # `tilecert compare` catches AMDGPU scratch spill regression (2 -> 6 spills)
     from tilecert import cli as tc_cli
 
-    assert tc_cli.main(["compare", str(p_cold), str(p), "--arch", "gfx942"]) == 1
-    assert tc_cli.main(["compare", str(p), str(p_cold), "--arch", "gfx942"]) == 0
+    assert tc_cli.main(["diff", str(p_cold), str(p), "--arch", "gfx942"]) == 1
+    assert tc_cli.main(["diff", str(p), str(p_cold), "--arch", "gfx942"]) == 0
 
 
 def test_compare_sass_catches_2sided_load_vs_store_trap():

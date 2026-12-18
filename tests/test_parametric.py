@@ -550,12 +550,12 @@ def test_compare_flags_parametric_regression(tmp_path: Path):
     ret;
 }
 """)
-    r = _run_py_cli(["compare", str(good), str(bad), "--arch", "sm_90a", "--json"])
+    r = _run_py_cli(["diff", str(good), str(bad), "--arch", "sm_90a", "--json"])
     assert r.returncode == 1
     rep = json.loads(r.stdout)
     assert rep["passed"] is False
     assert any("PARAMETRIC REGRESSION" in msg for msg in rep["regressions"])
-    r_md = _run_py_cli(["compare", str(good), str(bad), "--arch", "sm_90a", "--markdown"])
+    r_md = _run_py_cli(["diff", str(good), str(bad), "--arch", "sm_90a", "--markdown"])
     assert r_md.returncode == 1
     assert "| Kernel | Status | Wavefronts |" in r_md.stdout
     assert "| `k_param` |" in r_md.stdout

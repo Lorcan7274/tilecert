@@ -303,8 +303,8 @@ def test_python_audit_quiet_ttgir_conflict_and_bad_targets(tmp_path: Path) -> No
     assert r_base.returncode == 2
     assert "ERROR:" in r_base.stderr
 
-    # `--layout=...` equals syntax works in `tilecert check`
-    r_eq = _run_py_cli("check", "--layout=Layout<(8,8),(8,1)>", "--arch=sm90")
+    # `--layout=...` equals syntax works in `tilecert layout`
+    r_eq = _run_py_cli("layout", "--layout=Layout<(8,8),(8,1)>", "--arch=sm90")
     assert r_eq.returncode == 0, r_eq.stderr + r_eq.stdout
 
 
@@ -312,7 +312,7 @@ def test_compare_hardening_isa_mismatch_uninit_added_kernel_and_missing_file(tmp
     from tilecert.cli import compare_ptx_reports
 
     # Missing file via CLI exits 2 cleanly (no Python traceback)
-    r_miss = _run_py_cli("compare", str(tmp_path / "a.ptx"), str(tmp_path / "b.ptx"))
+    r_miss = _run_py_cli("diff", str(tmp_path / "a.ptx"), str(tmp_path / "b.ptx"))
     assert r_miss.returncode == 2
     assert "Traceback" not in r_miss.stderr
     assert "ERROR:" in r_miss.stderr

@@ -290,10 +290,10 @@ def _check_full_cu_and_hip_compile(tilecert: str, td: Path, env: dict[str, str])
         f"verified_fixes={s_cu['verified_fixes']})"
     )
 
-    # 2. `tilecert compare` before vs after padding fix
-    r_cmp = _run([tilecert, "compare", str(cu_bad), str(cu_good), "--arch", "sm_90a"], env=env)
-    assert r_cmp.returncode == 0, f"compare failed:\n{r_cmp.stdout}\n{r_cmp.stderr}"
-    print("[OK] tilecert compare (conflict.cu vs clean.cu)")
+    # 2. `tilecert diff` before vs after padding fix
+    r_cmp = _run([tilecert, "diff", str(cu_bad), str(cu_good), "--arch", "sm_90a"], env=env)
+    assert r_cmp.returncode == 0, f"diff failed:\n{r_cmp.stdout}\n{r_cmp.stderr}"
+    print("[OK] tilecert diff (conflict.cu vs clean.cu)")
 
     # 3. Standalone .hip compile + CDNA3 LDS bank conflict detection + verified fix synthesis
     hip_json = td / "hip.json"

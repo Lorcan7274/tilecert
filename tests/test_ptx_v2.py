@@ -144,24 +144,27 @@ fi
     assert r_bad.returncode == 1
 
 
-def test_unified_tilecert_check_cli(tmp_path: Path):
+def test_unified_tilecert_layout_cli(tmp_path: Path):
     ptx_f = tmp_path / "k.ptx"
     ptx_f.write_text(".version 8.7\n.target sm_100a\n.address_size 64\n.visible .entry ok_k(.param .u32 p0) { ret; }\n")
+    hdr_f = tmp_path / "cute_tile.cuh"
+    hdr_f.write_text("using Sw = Swizzle<3, 4, 3>;\n")
     cmds = [
-        (["check", "--layout", "ComposedLayout(Swizzle<3,4,3>, 0, Layout<(8,128),(128,1)>)", "--arch", "sm90", "--width", "b128"], 0),
-        (["check", "--tma", "SW128_32B", "--base", "1024", "--arch", "sm100"], 0),
-        (["check", "--tma", "SW128_32B", "--base", "1024", "--arch", "sm120"], 0),
-        (["check", "--tma", "SW128_64B", "--base", "1024", "--arch", "sm100"], 0),
-        (["check", "--tma", "SW128_64B", "--base", "1024", "--arch", "sm120"], 0),
-        (["check", "--2d", "fi128", "--rows", "64", "--cols", "12"], 1),
-        (["check", "--ptx-expr", "(mul l 32)", "--width", "b256"], 0),
-        (["check", "--sf", "nvfp4", "--mn", "128", "--k", "64"], 0),
-        (["check", "--sf", "nvfp4", "--mn", "128", "--k", "96"], 1),
-        (["check", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "90"], 1),
-        (["check", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "92", "--buf-bytes", "23552"], 0),
-        (["check", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "92", "--buf-bytes", "23040"], 1),
-        (["check", "--parametric", "--stride-param", "stride", "--arch", "sm90", "--width", "b128", "--json"], 0),
-        (["check", str(ptx_f)], 2),
+        (["layout", "--layout", "ComposedLayout(Swizzle<3,4,3>, 0, Layout<(8,128),(128,1)>)", "--arch", "sm90", "--width", "b128"], 0),
+        (["layout", "--tma", "SW128_32B", "--base", "1024", "--arch", "sm100"], 0),
+        (["layout", "--tma", "SW128_32B", "--base", "1024", "--arch", "sm120"], 0),
+        (["layout", "--tma", "SW128_64B", "--base", "1024", "--arch", "sm100"], 0),
+        (["layout", "--tma", "SW128_64B", "--base", "1024", "--arch", "sm120"], 0),
+        (["layout", "--2d", "fi128", "--rows", "64", "--cols", "12"], 1),
+        (["layout", "--ptx-expr", "(mul l 32)", "--width", "b256"], 0),
+        (["layout", "--sf", "nvfp4", "--mn", "128", "--k", "64"], 0),
+        (["layout", "--sf", "nvfp4", "--mn", "128", "--k", "96"], 1),
+        (["layout", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "90"], 1),
+        (["layout", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "92", "--buf-bytes", "23552"], 0),
+        (["layout", "--sf", "mxfp4", "--mn", "256", "--k", "2880", "--stride-sfk", "92", "--buf-bytes", "23040"], 1),
+        (["layout", "--parametric", "--stride-param", "stride", "--arch", "sm90", "--width", "b128", "--json"], 0),
+        (["layout", str(ptx_f)], 2),
+        (["audit", str(hdr_f)], 0),
     ]
     for args, exp_rc in cmds:
         r = subprocess.run([sys.executable, "-m", "tilecert.cli"] + args, cwd=REPO_ROOT, text=True, capture_output=True)

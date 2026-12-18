@@ -25,7 +25,7 @@ Every task or edit MUST satisfy all four gates before finishing:
    - Implement and fully prove one focused vertical slice at a time. Never leave half-proved stubs across multiple files.
 - **Upstream Kernel-Patch Verification Discipline:**
    - **Verify live production code path first:** Before benchmarking or opening any upstream PR, trace the repo's build files (Bazel/CMake/Makefile/pyproject) and runtime call sites or registrations to confirm the target file and kernel are actively compiled and invoked in production (not dead, legacy, test-only, or slated for deletion).
-   - Before proposing or opening any upstream kernel rewrite (padding, swizzle, vectorization, or launch bounds), always run `tilecert compare` across **all instantiated template configurations** (not just a single worst-case parameter) so store regressions on smaller/other shapes are caught.
+   - Before proposing or opening any upstream kernel rewrite (padding, swizzle, vectorization, or launch bounds), always run `tilecert diff` across **all instantiated template configurations** (not just a single worst-case parameter) so store regressions on smaller/other shapes are caught.
    - In any NVIDIA `ncu` capture, always collect **both** load and store bank conflicts (`l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_{ld,st}.sum`) plus total shared-memory wavefronts (`l1tex__data_pipe_lsu_wavefronts_mem_shared_op_{ld,st}.sum`).
 
 ---

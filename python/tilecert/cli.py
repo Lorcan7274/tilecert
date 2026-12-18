@@ -2013,7 +2013,7 @@ def _unpack_binary(
 def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
     p = argparse.ArgumentParser(
         prog=prog,
-        description="Audit GPU kernels and binaries (.cu, .hip, .ptx, .sass, .s, .amdgcn, .ttgir, .cubin, .so, .hsaco, or dirs).",
+        description="Audit GPU kernels, binaries, and headers (.cu, .hip, .ptx, .sass, .s, .amdgcn, .ttgir, .cubin, .so, .hsaco, .cuh, or dirs).",
     )
     p.add_argument("targets", nargs="+", help="Files, globs, or directories")
 
@@ -2068,12 +2068,15 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
 
     grid_files = _discover_grid_files(args.targets)
     grid_set = {os.path.realpath(gf) for gf in grid_files}
-    files = [f for f in _expand_targets(args.targets) if os.path.realpath(f) not in grid_set]
+    expanded = [f for f in _expand_targets(args.targets) if os.path.realpath(f) not in grid_set]
+    header_files = [f for f in expanded if f.lower().endswith((".cuh", ".hpp", ".h"))]
+    header_set = {os.path.realpath(hf) for hf in header_files}
+    files = [f for f in expanded if os.path.realpath(f) not in header_set]
     bad_explicit = [f for f in files if not _is_auditable_filename(os.path.basename(f), include_bins=True)]
     if bad_explicit:
         print(f"ERROR: unsupported file type(s): {', '.join(bad_explicit)}", file=sys.stderr)
         return 2
-    if not files and not grid_files:
+    if not files and not grid_files and not header_files:
         print(f"ERROR: no auditable targets matched: {args.targets}", file=sys.stderr)
         return 2
 
@@ -2221,6 +2224,20 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                 total_fixes += fc
                 if not args.quiet and cert_out and os.path.isfile(cert_out):
                     print(f"  EMITTED_CERT={cert_out}")
+
+    # Explicit CuTe / C++ headers passed directly to `tilecert audit`
+    for hf in header_files:
+        scan_cmd = [lean_cli, "scan", hf]
+        if args.arch != "auto":
+            scan_cmd += ["--arch", args.arch]
+        rs = subprocess.run(scan_cmd, text=True, capture_output=True)
+        if not args.quiet:
+            if rs.stdout.strip():
+                print(rs.stdout.strip())
+            if rs.stderr.strip():
+                print(rs.stderr.strip(), file=sys.stderr)
+        if rs.returncode != 0:
+            total_err += 1
 
     # Auto-discovered parametric swizzle grids (.tilecert-grid.json / tilecert-grid.json)
     for gf in grid_files:
@@ -2886,16 +2903,15 @@ def _replace_flag(argv: List[str], old: str, new: str) -> List[str]:
     return out
 
 
-def _cmd_unified_check(argv: List[str]) -> int:
+def _cmd_layout(argv: List[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
-        print("Usage: tilecert check <flags|header>")
-        print("  tilecert check --layout \"<expr>\" [--arch sm90|sm100] [--width b32|b64|b128|b256|ldmatrix_x4]")
-        print("  tilecert check --tma <DISABLE|SW32|SW64|SW128|SW128_32B|SW128_64B> --base <bytes> [--arch sm90|sm100|sm120]")
-        print("  tilecert check --2d <fi128|tl-cdna|swizzle> --rows R --cols C [--limit L]")
-        print("  tilecert check --sf <nvfp4|mxfp4|mxfp8> --mn M --k K [--batches L] [--stride-sfk N] [--buf-bytes B]")
-        print("  tilecert check --ptx-expr \"<sexpr>\" [--width <w>] [--iv-bound N]")
-        print("  tilecert check --parametric (--grid-file F.json | --stride-param NAME | --swizzle-grid ... | --preset P) [--emit-cert F]")
-        print("  tilecert check <file.cuh|.hpp|.py> [--arch sm90|sm100]")
+        print("Usage: tilecert layout <flags>")
+        print("  tilecert layout --layout \"<expr>\" [--arch sm90|sm100] [--width b32|b64|b128|b256|ldmatrix_x4]")
+        print("  tilecert layout --tma <DISABLE|SW32|SW64|SW128|SW128_32B|SW128_64B> --base <bytes> [--arch sm90|sm100|sm120]")
+        print("  tilecert layout --2d <fi128|tl-cdna|swizzle> --rows R --cols C [--limit L]")
+        print("  tilecert layout --sf <nvfp4|mxfp4|mxfp8> --mn M --k K [--batches L] [--stride-sfk N] [--buf-bytes B]")
+        print("  tilecert layout --ptx-expr \"<sexpr>\" [--width <w>] [--iv-bound N]")
+        print("  tilecert layout --parametric (--grid-file F.json | --stride-param NAME | --swizzle-grid ... | --preset P) [--emit-cert F]")
         return 0
     if "--parametric" in argv or any(
         _has_flag(argv, f) for f in ("--grid-file", "--stride-param", "--swizzle-grid", "--preset")
@@ -2912,12 +2928,10 @@ def _cmd_unified_check(argv: List[str]) -> int:
     if _has_flag(argv, "--ptx-expr"):
         return _delegate_lean("check-ptx-expr", _replace_flag(argv, "--ptx-expr", "--expr"))
     target = _first_positional(argv)
-    if target is None:
-        print("ERROR: `tilecert check` requires --layout / --tma / --2d / --sf / --ptx-expr / --parametric or a header (.cuh/.hpp/.py)", file=sys.stderr)
+    if target is not None:
+        print(f"ERROR: to audit GPU kernels, binaries, or headers, use `tilecert audit {target}`", file=sys.stderr)
         return 2
-    if target.lower().endswith((".cuh", ".hpp", ".h", ".py")):
-        return _delegate_lean("scan", argv)
-    print(f"ERROR: to audit GPU kernels or binaries, use `tilecert audit {target}`", file=sys.stderr)
+    print("ERROR: `tilecert layout` requires --layout / --tma / --2d / --sf / --ptx-expr / --parametric", file=sys.stderr)
     return 2
 
 
@@ -3388,9 +3402,9 @@ def _audit_single_for_compare(
     return j_obj, None
 
 
-def cmd_compare(argv: List[str]) -> int:
+def cmd_diff(argv: List[str]) -> int:
     p = argparse.ArgumentParser(
-        prog="tilecert compare",
+        prog="tilecert diff",
         description="Compare before/after PTX, AMDGPU .s, TTGIR, .cu/.hip, binaries, or audit JSON for load/store bank conflicts, vectorization splits, spills, and safety regressions.",
     )
     p.add_argument("before", help="Baseline .ptx, .s, .ttgir, .cu, .hip, .cubin, .hsaco, or audit JSON")
@@ -3488,9 +3502,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"TileCert v{__version__} — Lean 4 GPU memory-layout, bank-conflict & spill verifier")
         print("\nUsage: tilecert <command> [options]")
         print("\nCore:")
-        print("  audit     <files|dirs...>   Audit kernels & binaries (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin, .so, .hsaco)")
-        print("  compare   <before> <after>  Diff two kernels or binaries for bank-conflict, spill & vectorization regressions")
-        print("  check     <flags|header>    Verify CuTe layouts, TMA/SF descriptors, headers & parametric swizzles")
+        print("  audit     <files|dirs...>   Audit kernels, binaries & headers (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin, .so, .hsaco, .cuh)")
+        print("  diff      <before> <after>  Compare two kernels or binaries for bank-conflict, spill & vectorization regressions")
+        print("  layout    <flags>           Verify CuTe layouts, TMA/SF descriptors & parametric swizzles")
         print("  optimize  <flags>           Synthesize & prove bank-conflict-free swizzle/padding layouts + C++20 headers")
         print("\nIntegrations:")
         print("  triton    [opts] -- <cmd>   Trace, offline-compile, or audit Triton kernels (.ttgir + lowered PTX/AMDGPU)")
@@ -3501,10 +3515,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     cmd, rest = argv[0], argv[1:]
     if cmd == "audit":
         return cmd_audit(rest)
-    if cmd == "compare":
-        return cmd_compare(rest)
-    if cmd == "check":
-        return _cmd_unified_check(rest)
+    if cmd == "diff":
+        return cmd_diff(rest)
+    if cmd == "layout":
+        return _cmd_layout(rest)
     if cmd == "optimize":
         return _cmd_optimize(rest)
     if cmd == "triton":

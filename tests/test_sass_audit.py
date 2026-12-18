@@ -266,7 +266,7 @@ arch = sm_90a
     assert ra.returncode == 0, ra.stdout + ra.stderr
     assert "vec_kernel" in ra.stdout
 
-    rc = subprocess.run([*TILECERT_CLI, "compare", str(before_sass), str(after_sass), "--json"], capture_output=True, text=True, check=False)
+    rc = subprocess.run([*TILECERT_CLI, "diff", str(before_sass), str(after_sass), "--json"], capture_output=True, text=True, check=False)
     assert rc.returncode == 1, rc.stdout + rc.stderr
     cmp_doc = json.loads(rc.stdout)
     assert cmp_doc["passed"] is False
