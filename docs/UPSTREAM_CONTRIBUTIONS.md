@@ -1,6 +1,6 @@
 # Upstream Contributions
 
-Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-17.
+Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-18.
 
 Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GPU hardware-model validation and upstream kernel benchmarks with compute credits!
 
@@ -19,6 +19,7 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Approved | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
 | `NVIDIA/TensorRT-LLM` | [#24178](https://github.com/NVIDIA/TensorRT-LLM/pull/24178) | Approved | Clamp SMEM swizzle width for `tileK=32`/`tileN=32` in Mamba2 `selectiveScan` (`bmmchunk.h`/`chunkscan.h`) to eliminate `ldmatrix` bank conflicts (1.02x to 1.19x faster on H100, bit-exact) |
 | `ggml-org/llama.cpp` | [#34263](https://github.com/ggml-org/llama.cpp/pull/34263) | Approved | Pad `ssm_conv_long_token_f32` SMEM row stride to odd with conflict-free store order (eliminates load & store bank conflicts, 1.18x faster on H100 at `d_conv=9`) |
+| `ROCm/rocm-libraries` | [#17951](https://github.com/ROCm/rocm-libraries/pull/17951) | Approved | Pad `BSRDIM == 32` row-major LDS stride (`ROW_STRIDE = 34`) in `rocsparse` `bsrxmvn_17_32` (`31-way -> 0` conflicts on `gfx950` FP64, `16-way -> 0` on `gfx942`/`gfx950` FP32, 0 extra VGPRs/instructions) |
 | `ROCm/rocm-libraries` | [#18040](https://github.com/ROCm/rocm-libraries/pull/18040) | Open | Use padded transpose-load LDS descriptors in `ck_tile` universal GEMM on `gfx950` (-70.7% to -89.8% `SQ_LDS_BANK_CONFLICT`, +6.7% to +43.6% TFLOPS on MI350X, less LDS) |
 | `ROCm/rocm-libraries` | [#18136](https://github.com/ROCm/rocm-libraries/pull/18136) | Open | Pad transposed RowMajor `CShuffleEpilogue` LDS stride by 4 elements on `gfx942` (-78.9% `SQ_LDS_BANK_CONFLICT`, 1.01x to 1.10x faster on MI300X, 0 extra LDS) |
 | `nerfstudio-project/gsplat` | [#1117](https://github.com/nerfstudio-project/gsplat/pull/1117) | Open | Pad SH SMEM stride (`48 -> 52`) with 2D staging in FP32 `assemble_proj_features_kernel` to eliminate 4-way bank conflicts (1.03x to 1.21x faster on H100, bit-exact) |
@@ -39,7 +40,6 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `ROCm/aiter` | [#9333](https://github.com/ROCm/aiter/pull/9333) | Open | Replace padded V LDS layout with Gray-code XOR swizzle in `mha_native/fused` (removes scratch spills, up to 2.1% faster on MI300X) |
 | `ROCm/aiter` | [#9579](https://github.com/ROCm/aiter/pull/9579) | Open | Use block-striped `vec_f4` LDS staging in `situv2_and_mul_quant_kernel` (0 LDS bank conflicts, 1.05x to 1.10x faster on MI350X) |
 | `ROCm/rocm-libraries` | [#17950](https://github.com/ROCm/rocm-libraries/pull/17950) | Open | Replace 5 cross-wavefront `__threadfence_block()` calls with `__syncthreads()` in `rocsparse` `bsrxmv` (`5x5`, `8x8`, `16x16`, `17_32`) to fix `wave32` LDS data races on RDNA2/3/4 |
-| `ROCm/rocm-libraries` | [#17951](https://github.com/ROCm/rocm-libraries/pull/17951) | Open | Pad `BSRDIM == 32` row-major LDS stride (`ROW_STRIDE = 34`) in `rocsparse` `bsrxmvn_17_32` (`31-way -> 0` conflicts on `gfx950` FP64, `16-way -> 0` on `gfx942`/`gfx950` FP32, 0 extra VGPRs/instructions) |
 | `pytorch/pytorch` | [#209355](https://github.com/pytorch/pytorch/pull/209355) | Open | Replace bank-conflicted Sklansky SMEM scan with warp-shuffle scan in CUDA `cummax`/`cummin` (`ScanUtils.cuh`, 1.26x to 2.23x faster on H100, 0 bank conflicts) |
 | `pytorch/pytorch` | [#209756](https://github.com/pytorch/pytorch/pull/209756) | Open | Use warp-per-row (`ncclCoopWarp`) for narrow `dim=1` blocks and contiguous per-CTA chunks for `dim=0` in `nccl_reduce_scatter_offset.cu` (1.94x to 3.54x faster on `dim=1` LSA, 1.97x to 3.34x on NVLS multimem, 1.07x to 1.20x on `dim=0` on 4x H100 NVLink) |
 | `pytorch/pytorch` | [#210092](https://github.com/pytorch/pytorch/pull/210092) | Open | Pad `mem_eff_attention` `TileSmemLoader` bias rows by +16B (`tile_smem_loader.h`, `kernel_forward.h`, `kernel_backward.h`; -99.8% fwd / -94.1% bwd `op_ld` conflicts, 1.10x to 1.13x faster biased BF16/FP16 fwd and 1.01x to 1.025x bwd on H100, 0 extra SMEM, bit-exact) |
