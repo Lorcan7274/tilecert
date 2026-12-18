@@ -500,11 +500,13 @@ def test_compile_error_formatting_and_darwin_llvm_priority(monkeypatch) -> None:
 
     # On macOS, _darwin_sdk_flags() passes -isysroot <SDK> (+ -idirafter <SDK>/usr/include)
     # so Homebrew LLVM finds macOS C SDK headers during HIP/AMDGPU device compiles.
-    monkeypatch.setattr(tc_cli, "_DARWIN_SDK_FLAGS_CACHE", None)
+    from tilecert import toolchain as tc_toolchain
+
+    monkeypatch.setattr(tc_toolchain, "_DARWIN_SDK_FLAGS_CACHE", None)
     monkeypatch.setenv("SDKROOT", "/usr")
     sdk_flags = tc_cli._darwin_sdk_flags()
     assert sdk_flags[:2] == ["-isysroot", "/usr"]
-    monkeypatch.setattr(tc_cli, "_DARWIN_SDK_FLAGS_CACHE", None)
+    monkeypatch.setattr(tc_toolchain, "_DARWIN_SDK_FLAGS_CACHE", None)
 
 
 def test_minimal_cuda_shim_covers_standalone_runtime_types(tmp_path: Path) -> None:
