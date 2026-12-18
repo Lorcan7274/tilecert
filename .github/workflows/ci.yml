@@ -55,9 +55,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: .lake/build
-          key: lake-build-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json', 'TileCert.lean', 'TileCert/**/*.lean', 'TileCertCLI.lean', 'Main.lean') }}
+          key: lake-build-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ hashFiles('lakefile.toml', 'TileCert.lean', 'TileCert/**/*.lean', 'TileCertCLI.lean', 'Main.lean') }}
           restore-keys: |
-            lake-build-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}
+            lake-build-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
 
       - name: Build Lean 4 library & native CLIs (zero warnings)
         run: |
