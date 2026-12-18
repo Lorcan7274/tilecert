@@ -138,7 +138,7 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
   author  = {Saunders, Dan},
   title   = {{TileCert}: Static Analyzer and Lean 4 Verifier for GPU Memory Layouts},
   year    = {2026},
-  version = {0.4.4},
+  version = {0.5.0},
   url     = {https://github.com/djsaunde/tilecert}
 }
 ```
