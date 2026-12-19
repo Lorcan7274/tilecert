@@ -443,8 +443,19 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
         let pairKey := canonMulPair ops[1]! ops[2]!
         let alreadyHasHi := isExactPairable && st.mulHiPairs.contains pairKey
         let m2? := if (op == "v_mad_u32_u24" || op == "v_mad_i32_i24") && ops.size ≥ 4 then evalAmdOvOperand st.env ops[3]! else none
-        match evalAmdOvOperand st.env ops[1]!, evalAmdOvOperand st.env ops[2]! with
+        let m0? := evalAmdOvOperand st.env ops[1]!
+        let m1? := evalAmdOvOperand st.env ops[2]!
+        let isZero0 := match m0? with | some m => isConstAmdMeta m && m.range.lo == 0 | none => false
+        let isZero1 := match m1? with | some m => isConstAmdMeta m && m.range.lo == 0 | none => false
+        if isZero0 || isZero1 then
+          match m2? with
+          | some m2 => { st with env := st.env.insert dst m2 }
+          | none    => { st with env := st.env.insert dst { range := IntRange.const 0 } }
+        else match m0?, m1? with
         | some m0, some m1 =>
+            let isOne0 := isConstAmdMeta m0 && m0.range.lo == 1
+            let isOne1 := isConstAmdMeta m1 && m1.range.lo == 1
+            let isTrivialMul := isOne0 || isOne1
             let prod := IntRange.mul m0.range m1.range
             let rng := match m2? with | some m2 => IntRange.add prod m2.range | none => prod
             let p01 := mergeAmdParams m0.paramNames m1.paramNames
@@ -452,15 +463,21 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
             let grid := m0.usesGrid || m1.usesGrid || (match m2? with | some m2 => m2.usesGrid | none => false)
             let mulP :=
               if alreadyHasHi then false
+              else if isTrivialMul then
+                m0.mulByParam || m1.mulByParam || (match m2? with | some m2 => m2.mulByParam | none => false)
               else m0.mulByParam || m1.mulByParam ||
                 ((!m0.paramNames.isEmpty && !isConstAmdMeta m1) || (!m1.paramNames.isEmpty && !isConstAmdMeta m0))
-            let depth := if alreadyHasHi then 0 else max m0.mul32Depth m1.mul32Depth + 1
+            let depth :=
+              if alreadyHasHi then 0
+              else if isTrivialMul then
+                max (max m0.mul32Depth m1.mul32Depth) (match m2? with | some m2 => m2.mul32Depth | none => 0)
+              else max m0.mul32Depth m1.mul32Depth + 1
             let mRes : AmdOverflowMeta := {
               range := rng, paramNames := params, usesGrid := grid,
               mul32Depth := depth, mulByParam := mulP,
               srcPc := pc, srcOp := op
             }
-            let ml' := if isExactPairable && !alreadyHasHi then st.mulLoByPair.insert pairKey dst else st.mulLoByPair
+            let ml' := if isExactPairable && !alreadyHasHi && !isTrivialMul then st.mulLoByPair.insert pairKey dst else st.mulLoByPair
             { st with env := st.env.insert dst mRes, mulLoByPair := ml' }
         | _, _ => { st with env := st.env.erase dst }
       -- 7. Adds / subtracts (with carry tracking)
@@ -550,6 +567,11 @@ def auditAmdAddressOverflowWithBounds (lines : Array String)
   for idx in [0:insts.size] do
     if sinkPcs[idx]! then
       st := stepAmdOvInst st insts[idx]!
+    else
+      let (written, _) := amdInstrWrittenAndReadRegs insts[idx]!
+      if !written.isEmpty then
+        let env' := written.foldl (fun e r => e.erase r) st.env
+        st := { st with env := env' }
   return (st.findings, st.verifiedBounds)
 
 def auditAmdAddressOverflow (lines : Array String)

@@ -219,9 +219,9 @@ private def printUsage : IO Unit := do
   IO.println "  tilecert-lean optimize [--layout \"<expr>\" | --rows R --cols C --elem-bytes E | --expr \"<sexpr>\" | --ptx-expr \"<sexpr>\"] [--arch sm80..sm121a|cdna3|cdna4|cdna3And4] [--width <w>] [--access-mode linear|col] [--name N] [--out-hpp F] [--out-lean F]"
   IO.println "  tilecert-lean check-parametric [--preset quack-uncapped|quack-capped | --swizzle-grid [--b-cap B --m-base M --s-min S --min-log-row L0 --max-log-row L1] | --grid-file F.json | --stride-param <name> [--elem-bytes E --align A]] [--arch sm90|sm100|cdna3|cdna4|cdna3And4] [--width <w>] [--access-pattern col|ldmatrix|transpose] [--name N] [--json] [--emit-cert F]"
   IO.println "  tilecert-lean optimize-parametric --kind <pad|swizzle|gf2> [--arch sm90|sm100|cdna3|cdna4|cdna3And4] [--width <w>] [--access-pattern col|ldmatrix|transpose] [--elem-bytes E] [--min-log-row L0] [--max-log-row L1] [--name N] [--emit-cert F] [--out-hpp F] [--json]"
-  IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
-  IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
-  IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--check-overflow] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--suggest-fix] [--emit-cert Out.lean]"
 
 private def readTextFileSafe (path : String) : IO (Except String String) := do
@@ -1368,7 +1368,7 @@ private structure AuditOpts where
   hotOnly        : Bool := false
   firstPartyOnly : Bool := false
   checkGlobal    : Bool := false
-  checkOverflow  : Bool := false
+  checkOverflow  : Bool := true
   strictMode     : Bool := false
   suggestFix     : Bool := false
   certOut        : Option String := none
@@ -1396,6 +1396,7 @@ private def parseAuditOpts (args : List String) (allowPtxFlags : Bool) : Except 
     | "--first-party-only" :: tl => o := { o with firstPartyOnly := true }; rest := tl
     | "--check-global" :: tl => o := { o with checkGlobal := true }; rest := tl
     | "--check-overflow" :: tl => o := { o with checkOverflow := true }; rest := tl
+    | "--no-check-overflow" :: tl => o := { o with checkOverflow := false }; rest := tl
     | "--strict" :: tl => o := { o with strictMode := true }; rest := tl
     | "--suggest-fix" :: tl => o := { o with suggestFix := true }; rest := tl
     | "--emit-cert" :: v :: tl => o := { o with certOut := some v }; rest := tl
@@ -1605,21 +1606,19 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
               | none => ""
             else ""
           findings := findings ++ [{ ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }]
+      for ov in k.overflowFindings do
+        let fUri := ov.sourceFile.getD defaultUri
+        let fLine := ov.sourceLine.getD 1
+        let lvl := if ov.proved then "error" else "warning"
+        findings := findings ++ [{ ruleId := ov.kind.sarifRuleId, level := lvl, message := s!"{k.name}: {ov.kind.tag} pc={ov.pc}: {ov.detail}", uri := fUri, line := fLine }]
       for e in k.errors do
-        let rid :=
-          if e.startsWith "INT32-OFFSET-OVERFLOW" then "tilecert/int32-offset-overflow"
-          else if e.startsWith "SHIFT-UB" then "tilecert/shift-ub"
-          else if e.startsWith "DIV-BY-ZERO" then "tilecert/div-by-zero"
-          else "tilecert/bounds-violation"
-        findings := findings ++ [{ ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
+        if !(e.startsWith "INT32-OFFSET-OVERFLOW" || e.startsWith "SHIFT-UB" || e.startsWith "DIV-BY-ZERO") then
+          findings := findings ++ [{ ruleId := "tilecert/bounds-violation", level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
       if k.scratchHotOps > 0 then
         findings := findings ++ [{ ruleId := "tilecert/hot-loop-spills", level := "warning", message := s!"{k.name}: {k.scratchHotOps} hot-loop scratch/spill op(s) ({k.scratchLoadOps} loads, {k.scratchStoreOps} stores, {k.scratchBytes}B private segment)", uri := defaultUri, line := 1 }]
       for w in k.warnings do
         let rule? : Option String :=
-          if w.startsWith "INT32-OFFSET-OVERFLOW" then some "tilecert/int32-offset-overflow"
-          else if w.startsWith "SHIFT-UB" then some "tilecert/shift-ub"
-          else if w.startsWith "DIV-BY-ZERO" then some "tilecert/div-by-zero"
-          else if w.startsWith "GLOBAL-DEVEC" then some "tilecert/global-devectorization"
+          if w.startsWith "GLOBAL-DEVEC" then some "tilecert/global-devectorization"
           else if w.startsWith "NUMERIC-SLOWPATH" then some "tilecert/numeric-slowpath"
           else if w.startsWith "ACCIDENTAL-FP64" then some "tilecert/accidental-fp64"
           else if w.startsWith "HOT-INT-DIV" then some "tilecert/hot-int-div"
@@ -1786,20 +1785,20 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
               | none => ""
             else ""
           findings := findings ++ [{ ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }]
+      for ov in k.overflowFindings do
+        let fUri := ov.sourceFile.getD defaultUri
+        let fLine := ov.sourceLine.getD 1
+        let lvl := if ov.proved then "error" else "warning"
+        findings := findings ++ [{ ruleId := ov.kind.sarifRuleId, level := lvl, message := s!"{k.name}: {ov.kind.tag} pc={ov.pc}: {ov.detail}", uri := fUri, line := fLine }]
       for e in k.errors do
-        let rid :=
-          if e.startsWith "INT32-OFFSET-OVERFLOW" then "tilecert/int32-offset-overflow"
-          else if e.startsWith "SHIFT-UB" then "tilecert/shift-ub"
-          else if e.startsWith "DIV-BY-ZERO" then "tilecert/div-by-zero"
-          else if (e.splitOn "TMEM").length > 1 || (e.splitOn "tmem").length > 1 || (e.splitOn "cta_group").length > 1 then "tilecert/tmem-error"
-          else "tilecert/bounds-violation"
-        findings := findings ++ [{ ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
+        if !(e.startsWith "INT32-OFFSET-OVERFLOW" || e.startsWith "SHIFT-UB" || e.startsWith "DIV-BY-ZERO") then
+          let rid :=
+            if (e.splitOn "TMEM").length > 1 || (e.splitOn "tmem").length > 1 || (e.splitOn "cta_group").length > 1 then "tilecert/tmem-error"
+            else "tilecert/bounds-violation"
+          findings := findings ++ [{ ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
       for w in k.warnings do
         let rule? : Option String :=
-          if w.startsWith "INT32-OFFSET-OVERFLOW" then some "tilecert/int32-offset-overflow"
-          else if w.startsWith "SHIFT-UB" then some "tilecert/shift-ub"
-          else if w.startsWith "DIV-BY-ZERO" then some "tilecert/div-by-zero"
-          else if w.startsWith "ACCIDENTAL-FP64" then some "tilecert/accidental-fp64"
+          if w.startsWith "ACCIDENTAL-FP64" then some "tilecert/accidental-fp64"
           else if w.startsWith "HOT-INT-DIV" then some "tilecert/hot-int-div"
           else if w.startsWith "FP16-DEVEC" then some "tilecert/fp16-devectorization"
           else none
@@ -1996,23 +1995,21 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
           let msg := String.intercalate "; " tm.errors.toList
           findings := findings ++ [{ ruleId := "tilecert/tmem-error", level := "error", message := s!"{k.name}: SASS {tm.opcode} pc=0x{Nat.toDigits 16 tm.pc |> String.ofList} {msg}", uri := fUri, line := fLine }]
       for ov in k.overflowFindings do
-        if ov.proved then
-          let fUri := ov.sourceFile.getD srcName
-          let fLine := ov.sourceLine.getD 1
-          findings := findings ++ [{ ruleId := ov.kind.sarifRuleId, level := "error", message := s!"{k.name}: {ov.kind.tag} pc=0x{toHexStr ov.pc}: {ov.detail}", uri := fUri, line := fLine }]
+        let fUri := ov.sourceFile.getD srcName
+        let fLine := ov.sourceLine.getD 1
+        let lvl := if ov.proved then "error" else "warning"
+        findings := findings ++ [{ ruleId := ov.kind.sarifRuleId, level := lvl, message := s!"{k.name}: {ov.kind.tag} pc=0x{toHexStr ov.pc}: {ov.detail}", uri := fUri, line := fLine }]
       for w in k.warnings do
-        let (ruleId, lvl) :=
-          if w.startsWith "INT32-OFFSET-OVERFLOW" then ("tilecert/int32-offset-overflow", "warning")
-          else if w.startsWith "SHIFT-UB" then ("tilecert/shift-ub", "warning")
-          else if w.startsWith "DIV-BY-ZERO" then ("tilecert/div-by-zero", "warning")
-          else if w.startsWith "GLOBAL-DEVEC" then ("tilecert/global-devectorization", "warning")
-          else if w.startsWith "PATTERN-09" then ("tilecert/hot-loop-spills", "warning")
-          else if w.startsWith "NUMERIC-SLOWPATH" then ("tilecert/numeric-slowpath", "warning")
-          else if w.startsWith "ACCIDENTAL-FP64" then ("tilecert/accidental-fp64", "warning")
-          else if w.startsWith "HOT-INT-DIV" then ("tilecert/hot-int-div", "warning")
-          else if w.startsWith "FP16-DEVEC" then ("tilecert/fp16-devectorization", "warning")
-          else ("tilecert/sass-pattern", "note")
-        findings := findings ++ [{ ruleId, level := lvl, message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
+        if !(w.startsWith "INT32-OFFSET-OVERFLOW" || w.startsWith "SHIFT-UB" || w.startsWith "DIV-BY-ZERO") then
+          let (ruleId, lvl) :=
+            if w.startsWith "GLOBAL-DEVEC" then ("tilecert/global-devectorization", "warning")
+            else if w.startsWith "PATTERN-09" then ("tilecert/hot-loop-spills", "warning")
+            else if w.startsWith "NUMERIC-SLOWPATH" then ("tilecert/numeric-slowpath", "warning")
+            else if w.startsWith "ACCIDENTAL-FP64" then ("tilecert/accidental-fp64", "warning")
+            else if w.startsWith "HOT-INT-DIV" then ("tilecert/hot-int-div", "warning")
+            else if w.startsWith "FP16-DEVEC" then ("tilecert/fp16-devectorization", "warning")
+            else ("tilecert/sass-pattern", "note")
+          findings := findings ++ [{ ruleId, level := lvl, message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
     IO.println (emitSarifJson findings)
   else if o.jsonMode then
     let kJsons := kernels.toList.map sassKernelToJson

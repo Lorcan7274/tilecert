@@ -106,7 +106,7 @@ def smemLimitForArch (arch : String) : Nat :=
 /-- Audit one parsed NVPTX `.entry` kernel natively in Lean 4 (zero Python). -/
 def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     (maxSmemSites : Nat := 512) (alignedArgs : List (String × Nat) := [])
-    (constArgs : List (String × Nat) := []) (checkOverflow : Bool := false) : PtxKernelResult := Id.run do
+    (constArgs : List (String × Nat) := []) (checkOverflow : Bool := true) : PtxKernelResult := Id.run do
   let smemLimit := smemLimitForArch arch
   let aLow := arch.toLower
   let isSm100 := hasSub aLow "100" || hasSub aLow "103"
@@ -1675,7 +1675,7 @@ def auditPtxTextFiltered (ptx : String) (arch : String := "sm_100a") (maxSmemSit
     (alignedArgs : List (String × Nat) := [])
     (constArgs : List (String × Nat) := [])
     (firstPartyOnly : Bool := false)
-    (checkOverflow : Bool := false) :
+    (checkOverflow : Bool := true) :
     Array PtxKernelResult × Nat :=
   let (rawEntries, globalSmem, fileTable) := scanPtxRawEntries ptx
   let selected :=

@@ -568,3 +568,126 @@ cert_amd_bounds:
     amd_txt = verify_lean_cert(amd_cert)
     assert "IntRange.shiftSafe_sound" in amd_txt
     assert "IntRange.fitsS32_sound" in amd_txt
+
+
+# ---------------------------------------------------------------------------
+# Hardening regression tests: default-on, --no-check-overflow, register reuse,
+# and 64-bit mul_lo + mul_hi pairing across PTX and SASS
+# ---------------------------------------------------------------------------
+
+
+def test_overflow_default_on_and_opt_out_flag(tmp_path: Path):
+    """Address-sink overflow checks run by default (WARN non-fatal) and respect --no-check-overflow."""
+    ptx = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry default_on_bug(.param .u64 p_out, .param .u32 p_n, .param .u32 p_stride) {
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r1, [p_n];
+    ld.param.u32 %r2, [p_stride];
+    mul.lo.s32 %r3, %r1, %r2;
+    cvt.s64.s32 %rd2, %r3;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r1;
+    ret;
+}
+"""
+    p = tmp_path / "default_on.ptx"
+    p.write_text(ptx, encoding="utf-8")
+
+    # Default (no --check-overflow flag): WARN emitted, rc == 0
+    r_def = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p), "--arch", "sm_90a", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_def.returncode == 0
+    doc_def = json.loads(r_def.stdout)
+    assert len(doc_def["kernels"][0]["overflow_findings"]) == 1
+    assert doc_def["kernels"][0]["overflow_findings"][0]["proved"] is False
+
+    # Opt-out (--no-check-overflow): 0 overflow findings
+    r_off = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p), "--arch", "sm_90a", "--no-check-overflow", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_off.returncode == 0
+    doc_off = json.loads(r_off.stdout)
+    assert doc_off["kernels"][0]["overflow_findings"] == []
+
+
+def test_hardening_ptx_reg_reuse_and_mul_hi_pairing_and_sass_imad_hi(tmp_path: Path):
+    """Hardening: PTX kill-on-def register reuse, PTX mul.lo+mul.hi pairing, and SASS IMAD+IMAD.HI pairing."""
+    # 1. PTX: %r4 first holds a non-address 32-bit param*param multiply, then is overwritten by
+    #    ld.global (unmodeled) before widening into an address -> must NOT inherit stale taint!
+    ptx_reuse = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry ptx_reg_reuse(
+    .param .u64 p_in,
+    .param .u64 p_out,
+    .param .u32 p_a,
+    .param .u32 p_b
+) {
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    ld.param.u32 %r1, [p_a];
+    ld.param.u32 %r2, [p_b];
+    mul.lo.u32 %r4, %r1, %r2;
+    ld.global.u32 %r4, [%rd1];
+    cvt.u64.u32 %rd3, %r4;
+    add.s64 %rd4, %rd2, %rd3;
+    st.global.u32 [%rd4], %r1;
+    ret;
+}
+"""
+    rc1, doc1 = _run_ptx_overflow(ptx_reuse, tmp_path, name="ptx_reuse.ptx")
+    assert rc1 == 0
+    assert doc1["kernels"][0]["overflow_findings"] == []
+
+    # 2. PTX: true 64-bit mul.lo.u32 + mul.hi.u32 pair where BOTH halves feed the address -> 0 findings!
+    ptx_pair = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry ptx_mul_hi_pair(.param .u64 p_out, .param .u32 p_a, .param .u32 p_b) {
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<8>;
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r1, [p_a];
+    ld.param.u32 %r2, [p_b];
+    mul.lo.u32 %r3, %r1, %r2;
+    mul.hi.u32 %r4, %r1, %r2;
+    cvt.u64.u32 %rd2, %r3;
+    cvt.u64.u32 %rd4, %r4;
+    shl.b64 %rd5, %rd4, 32;
+    add.s64 %rd6, %rd2, %rd5;
+    add.s64 %rd3, %rd1, %rd6;
+    st.global.u32 [%rd3], %r1;
+    ret;
+}
+"""
+    rc2, doc2 = _run_ptx_overflow(ptx_pair, tmp_path, name="ptx_pair.ptx")
+    assert rc2 == 0
+    assert doc2["kernels"][0]["overflow_findings"] == []
+
+    # 3. SASS: 64-bit IMAD + IMAD.HI.U32 pair on same operands -> 0 findings!
+    sass_pair = """\
+\tcode for sm_90a
+\tFunction : sass_imad_hi_pair
+/*0000*/                   S2R R0, SR_CTAID.X ;
+/*0010*/                   IMAD R2, R0, c[0x0][0x170], RZ ;
+/*0020*/                   IMAD.HI.U32 R3, R0, c[0x0][0x170], RZ ;
+/*0030*/                   LEA R4, P0, R2, c[0x0][0x160], 0x2 ;
+/*0040*/                   LEA.HI.X.SX32 R5, R2, c[0x0][0x164], R3, 0x2, P0 ;
+/*0050*/                   LDG.E R6, [R4.64] ;
+/*0060*/                   EXIT ;
+"""
+    rc3, doc3 = _run_sass_overflow(sass_pair, tmp_path, name="sass_pair.sass")
+    assert rc3 == 0
+    assert doc3["kernels"][0]["overflow_findings"] == []

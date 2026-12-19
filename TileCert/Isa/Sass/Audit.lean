@@ -13,7 +13,7 @@ open TileCert.Hardware
 
 /-- Audit one parsed SASS function and produce bank-conflict, parametric, coalescing, and anti-pattern findings. -/
 def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal : Bool := false)
-    (checkOverflow : Bool := false) :
+    (checkOverflow : Bool := true) :
     SassKernelResult := Id.run do
   let mut instrs : Array SassInstr := #[]
   let mut labelToPc : Std.HashMap String Nat := {}
@@ -598,7 +598,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
 
 /-- Audit all functions in a `cuobjdump --dump-sass` / `nvdisasm` text dump. -/
 def auditSassText (text : String) (archOverride : Option String := none)
-    (checkGlobal : Bool := false) (checkOverflow : Bool := false) : Array SassKernelResult := Id.run do
+    (checkGlobal : Bool := false) (checkOverflow : Bool := true) : Array SassKernelResult := Id.run do
   let funcs := splitSassFunctions text
   let mut out : Array SassKernelResult := #[]
   for (detectedArch, fnName, bodyLines) in funcs do

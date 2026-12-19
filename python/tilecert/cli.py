@@ -245,7 +245,8 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
     g_ana.add_argument("--suggest-fix", dest="suggest_fix", action="store_true", default=True, help="Synthesize verified swizzle/padding fixes (default: on)")
     g_ana.add_argument("--no-suggest-fix", dest="suggest_fix", action="store_false", help="Disable fix synthesis")
     g_ana.add_argument("--check-global", action="store_true", help="Report uncoalesced global memory accesses")
-    g_ana.add_argument("--check-overflow", action="store_true", help="Check address-sink 32-bit integer overflow, shift UB, and unguarded address div-by-zero (PTX, SASS, AMDGPU)")
+    g_ana.add_argument("--check-overflow", dest="check_overflow", action="store_true", default=True, help="Check address-sink 32-bit integer overflow, shift UB, and address div-by-zero (default: on)")
+    g_ana.add_argument("--no-check-overflow", dest="check_overflow", action="store_false", help="Disable address-sink overflow / shift-UB / div-by-zero checks")
     g_ana.add_argument("--strict", action="store_true", help="Fail on unverified/opaque memory sites")
     g_ana.add_argument("--assume", action="append", default=[], help="Symbolic assumption: name=val or name%%mod=0")
 

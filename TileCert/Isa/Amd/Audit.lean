@@ -1717,7 +1717,7 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     (lines : Array String) (fileTable : Std.HashMap Nat String := {})
     (constArgs : List (String × Nat) := [])
     (alignedArgs : List (String × Nat) := [])
-    (checkOverflow : Bool := false) : AmdKernelResult := Id.run do
+    (checkOverflow : Bool := true) : AmdKernelResult := Id.run do
   let instrs := lines.map parseAmdLine
   let loopInfo := computeLoopAnalysis instrs lines
   let (gDevecB, gDevecHotB, gDevecWarns) := detectAmdGlobalDevecBursts instrs loopInfo.depths
@@ -2045,7 +2045,7 @@ def auditAmdAsmTextFiltered (text : String) (archOpt : Option AmdGpuArch := none
     (constArgs : List (String × Nat) := [])
     (alignedArgs : List (String × Nat) := [])
     (firstPartyOnly : Bool := false)
-    (checkOverflow : Bool := false) : Array AmdKernelResult × Nat :=
+    (checkOverflow : Bool := true) : Array AmdKernelResult × Nat :=
   let arch := archOpt.getD (detectAmdArch text)
   let lineArr := fastSplitLines text
   let fileTable := parseDwarfFileTable lineArr
@@ -2062,7 +2062,7 @@ def auditAmdAsmTextFiltered (text : String) (archOpt : Option AmdGpuArch := none
 def auditAmdAsmText (text : String) (archOpt : Option AmdGpuArch := none)
     (constArgs : List (String × Nat) := [])
     (alignedArgs : List (String × Nat) := [])
-    (checkOverflow : Bool := false) : Array AmdKernelResult :=
+    (checkOverflow : Bool := true) : Array AmdKernelResult :=
   (auditAmdAsmTextFiltered text archOpt constArgs alignedArgs false checkOverflow).1
 
 

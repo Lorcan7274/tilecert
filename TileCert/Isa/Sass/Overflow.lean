@@ -192,9 +192,16 @@ private structure SassOverflowMeta where
 private structure SassOvState where
   env            : Std.HashMap String SassOverflowMeta := {}
   carrySrc       : Std.HashMap String (String × SassOverflowMeta) := {}
+  mulLoByPair    : Std.HashMap (String × String) String := {}
+  mulHiPairs     : Std.HashSet (String × String) := {}
   findings       : Array IsaOverflowFinding := #[]
   verifiedBounds : Array VerifiedAddressBound := #[]
   seenKeys       : Std.HashSet (Nat × Nat) := {}
+
+private def canonSassMulPair (a b : String) : String × String :=
+  let ta := trimStr a
+  let tb := trimStr b
+  if ta ≤ tb then (ta, tb) else (tb, ta)
 
 private def isConstSassMeta (m : SassOverflowMeta) : Bool :=
   m.range.lo == m.range.hi && m.paramNames.isEmpty && !m.usesGrid
@@ -375,7 +382,14 @@ private def stepSassImad (st : SassOvState) (ins : SassInstr) (offP : Nat) (dstR
     let env2 := match sassOvRegKeyNext dstRg with | some d2 => env1.erase d2 | none => env1
     { st2 with env := env2 }
   else if fastHasSub op ".HI" then
-    { st with env := st.env.erase dst }
+    let pairKey := canonSassMulPair ins.operands[offP + 1]! ins.operands[offP + 2]!
+    let env1 := match st.mulLoByPair[pairKey]? with
+      | some loR =>
+          match st.env[loR]? with
+          | some lm => st.env.insert loR { lm with mul32Depth := 0, mulByParam := false }
+          | none => st.env
+      | none => st.env
+    { st with env := env1.erase dst, mulHiPairs := st.mulHiPairs.insert pairKey }
   else if fastHasSub op ".MOV" then
     match m2? with
     | some m2 => { st with env := st.env.insert dst m2 }
@@ -404,6 +418,8 @@ private def stepSassImad (st : SassOvState) (ins : SassInstr) (offP : Nat) (dstR
     else
       match m0?, m1? with
       | some m0, some m1 =>
+          let pairKey := canonSassMulPair ins.operands[offP + 1]! ins.operands[offP + 2]!
+          let alreadyHasHi := st.mulHiPairs.contains pairKey
           let isOne0 := isConstSassMeta m0 && m0.range.lo == 1
           let isOne1 := isConstSassMeta m1 && m1.range.lo == 1
           let prod := IntRange.mul m0.range m1.range
@@ -413,13 +429,15 @@ private def stepSassImad (st : SassOvState) (ins : SassInstr) (offP : Nat) (dstR
           let grid := m0.usesGrid || m1.usesGrid || (match m2? with | some m2 => m2.usesGrid | none => false)
           let isTrivialMul := isOne0 || isOne1
           let mulP :=
-            if isTrivialMul then
+            if alreadyHasHi then false
+            else if isTrivialMul then
               m0.mulByParam || m1.mulByParam || (match m2? with | some m2 => m2.mulByParam | none => false)
             else
               m0.mulByParam || m1.mulByParam ||
               ((!m0.paramNames.isEmpty && !isConstSassMeta m1) || (!m1.paramNames.isEmpty && !isConstSassMeta m0))
           let depth :=
-            if isTrivialMul then
+            if alreadyHasHi then 0
+            else if isTrivialMul then
               max (max m0.mul32Depth m1.mul32Depth) (match m2? with | some m2 => m2.mul32Depth | none => 0)
             else
               max m0.mul32Depth m1.mul32Depth + 1
@@ -428,7 +446,8 @@ private def stepSassImad (st : SassOvState) (ins : SassInstr) (offP : Nat) (dstR
             mul32Depth := depth, mulByParam := mulP,
             srcPc := pc, srcOp := op
           }
-          { st with env := st.env.insert dst mRes }
+          let ml' := if !alreadyHasHi && !isTrivialMul then st.mulLoByPair.insert pairKey dst else st.mulLoByPair
+          { st with env := st.env.insert dst mRes, mulLoByPair := ml' }
       | _, _ => { st with env := st.env.erase dst }
 
 private def stepSassLea (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst : String) : SassOvState :=
@@ -621,8 +640,14 @@ def auditSassAddressOverflowWithBounds (instrs : Array SassInstr) :
   for idx in [0:instrs.size] do
     let ins := instrs[idx]!
     let deadG := match ins.guard with | some (true, _, 7) => true | _ => false
-    if !deadG && sinkPcs[idx]! then
-      st := stepSassOvInst st ins
+    if !deadG then
+      if sinkPcs[idx]! then
+        st := stepSassOvInst st ins
+      else if ins.guard.isNone then
+        let (written, _) := sassInstrWrittenRegs ins
+        if !written.isEmpty then
+          let env' := written.foldl (fun e r => e.erase r) st.env
+          st := { st with env := env' }
   return (st.findings, st.verifiedBounds)
 
 def auditSassAddressOverflow (instrs : Array SassInstr) : Array IsaOverflowFinding :=

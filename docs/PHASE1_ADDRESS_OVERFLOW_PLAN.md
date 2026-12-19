@@ -1,6 +1,6 @@
 # Phase 1 Plan: Address-Sink 32-Bit Integer Overflow & Shift UB
 
-> **Status:** Design / Planning (not yet implemented).
+> **Status:** Implemented & hardened across PTX, SASS, and AMDGPU (enabled by default at `WARN` level; disable with `--no-check-overflow`; validated at 0 false `PROVED` errors / `<0.8%` warn rate across 11,947 live production kernels).
 > **Scope Decision:** Narrowed strictly to **memory-address and index sinks** (completing [BoundsModel.lean](../TileCert/Hardware/BoundsModel.lean)) so TileCert stays focused on GPU memory-access structure and safety. General data-path arithmetic overflow, FP accuracy, and microscaling format / bit-hack verification (Phases 3–5 of [NUMERIC_VERIFICATION_PROPOSAL.md](NUMERIC_VERIFICATION_PROPOSAL.md)) live in the standalone `floatcert` repo (`/home/dan/Documents/code/floatcert`).
 
 ---
