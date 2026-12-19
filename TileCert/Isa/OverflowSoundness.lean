@@ -665,11 +665,13 @@ def AddrIrBuilder.push (b : AddrIrBuilder) (ins : AddrIrInstr) : AddrIrBuilder :
   if b.truncated || b.instrs.size ≥ b.maxInstrs then { b with truncated := true }
   else { b with instrs := b.instrs.push ins, hasCheck := b.hasCheck || ins.isCheck }
 
-/-- Trim trailing non-check instructions and validate via `checkAddrProgSafe`.
-    Refuses to emit a certificate (`[]`) if the builder was truncated, so certificates
-    never silently certify only a prefix of an extracted slice. -/
-def AddrIrBuilder.finalize (b : AddrIrBuilder) : List AddrIrInstr :=
-  if b.truncated || !b.hasCheck then []
+/-- Trim trailing non-check instructions and validate via `checkAddrProgSafe`,
+    returning `(prog, status)` where `status` is `"certified"`, `"refused_truncated_or_cfg"`,
+    `"refused_check_failed"`, or `"none"`. Refuses to emit a certificate (`[]`) if the
+    builder was truncated or encountered unmodeled indirect control flow. -/
+def AddrIrBuilder.finalizeWithStatus (b : AddrIrBuilder) : List AddrIrInstr × String :=
+  if b.truncated then ([], "refused_truncated_or_cfg")
+  else if !b.hasCheck then ([], "none")
   else
     let arr := b.instrs
     let lastChk := Id.run do
@@ -678,7 +680,11 @@ def AddrIrBuilder.finalize (b : AddrIrBuilder) : List AddrIrInstr :=
         if arr[i]!.isCheck then lc := i + 1
       return lc
     let trimmed := (arr.extract 0 lastChk).toList
-    if !trimmed.isEmpty && checkAddrProgSafe trimmed then trimmed else []
+    if !trimmed.isEmpty && checkAddrProgSafe trimmed then (trimmed, "certified")
+    else ([], "refused_check_failed")
+
+def AddrIrBuilder.finalize (b : AddrIrBuilder) : List AddrIrInstr :=
+  b.finalizeWithStatus.1
 
 private def fmtAddrInt (v : Int) : String :=
   if v < 0 then s!"({v})" else s!"{v}"

@@ -216,7 +216,7 @@ private def printUsage : IO Unit := do
   IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
-  IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--no-check-overflow] [--suggest-fix] [--emit-cert Out.lean]"
+  IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--strict] [--baseline B.json] [--no-check-overflow] [--suggest-fix] [--emit-cert Out.lean]"
 
 private def fastFindCollision2D (f : Nat → Nat → Nat) (rows cols : Nat) :
     Option (Nat × Nat × Nat × Nat × Nat) := Id.run do
@@ -1444,53 +1444,40 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
   finishAuditExit o baseKeys? (sassCurrentFindingKeys kernels o.hotOnly) hasErrors
 
 private def cmdAuditTtgir (args : List String) : IO UInt32 := do
-  let mut filePath : Option String := none
-  let mut arch : String := "auto"
-  let mut jsonMode := false
-  let mut sarifMode := false
-  let mut suggestFix := false
-  let mut checkOverflow := true
-  let mut certOut : Option String := none
-  let mut rest := args
-  while !rest.isEmpty do
-    match rest with
-    | "--arch" :: v :: tl =>
-        if v.toLower != "auto" && (parseTtgirTarget? v).isNone then
-          IO.eprintln s!"ERROR: unknown TTGIR --arch '{v}' (expected auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950)"
-          return 2
-        arch := v; rest := tl
-    | "--json" :: tl => jsonMode := true; rest := tl
-    | "--format" :: "sarif" :: tl => sarifMode := true; rest := tl
-    | "--format" :: "json" :: tl => jsonMode := true; rest := tl
-    | "--format" :: v :: _ => IO.eprintln s!"ERROR: unknown --format '{v}' (expected json|sarif)"; return 2
-    | "--suggest-fix" :: tl => suggestFix := true; rest := tl
-    | "--check-overflow" :: tl => checkOverflow := true; rest := tl
-    | "--no-check-overflow" :: tl => checkOverflow := false; rest := tl
-    | "--emit-cert" :: v :: tl => certOut := some v; rest := tl
-    | [tok] =>
-        if tok == "--arch" || tok == "--format" || tok == "--emit-cert" then
-          IO.eprintln s!"ERROR: missing argument for '{tok}'"; return 2
-        else if tok != "-" && tok.startsWith "-" then
-          IO.eprintln s!"ERROR: unknown flag '{tok}'"; return 2
-        else
-          filePath := some tok; rest := []
-    | tok :: tl =>
-        if tok != "-" && tok.startsWith "-" then
-          IO.eprintln s!"ERROR: unknown flag '{tok}'"; return 2
-        else
-          filePath := some tok; rest := tl
-    | [] => break
-  let (srcName, text) ← match ← readAuditInputSafe filePath with
+  let o ← match parseAuditOpts args false with
+    | .ok o => pure o
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  let arch ← match o.archRaw with
+    | none => pure "auto"
+    | some v =>
+        if v.toLower == "auto" || (parseTtgirTarget? v).isSome then pure v
+        else IO.eprintln s!"ERROR: unknown TTGIR --arch '{v}' (expected auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950)"; return 2
+  let baseKeys? ← match ← preloadBaselineSafe o with
+    | .ok bk => pure bk
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  let (srcName, text) ← match ← readAuditInputSafe o.filePath with
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-  let res := auditTtgirText text arch checkOverflow
-  if let some cp := certOut then
+  let rawRes := auditTtgirText text arch o.checkOverflow
+  let res :=
+    if !o.strictMode then rawRes
+    else
+      let errs1 :=
+        if rawRes.unmodeledSliceOps > 0 then
+          rawRes.errors.push s!"strict mode: {rawRes.unmodeledSliceOps} unmodeled address-slice op(s) in TTGIR module"
+        else rawRes.errors
+      let errs2 :=
+        if rawRes.addrIrCertStatus.startsWith "refused" then
+          errs1.push s!"strict mode: TTGIR address-slice certificate refused ({rawRes.addrIrCertStatus})"
+        else errs1
+      { rawRes with errors := errs2 }
+  if let some cp := o.certOut then
     if let .error e := ← writeFileSafe cp (emitTtgirCertLean res srcName) then
       IO.eprintln s!"ERROR: {e}"; return 2
   let ttgirSuggest (s : TtgirSharedAllocSite) : Option String :=
-    if !suggestFix || s.bcf then none
+    if !o.suggestFix || s.bcf then none
     else suggestTtgirGluonFix res.target s
-  if sarifMode then
+  if o.sarifMode then
     let mut findings : List SarifFinding := []
     for s in res.sharedAllocs do
       if !s.valid then
@@ -1503,12 +1490,12 @@ private def cmdAuditTtgir (args : List String) : IO UInt32 := do
         findings := findings ++ [{ ruleId := "tilecert/tmem-error", level := "error", message := s!"{t.kernelName}: invalid TMEM alloc {t.encName} shape={t.shape} cols={t.requiredCols}", uri := srcName, line := t.lineNo }]
     findings := findings ++ overflowFindingsToSarif none srcName false true res.overflowFindings
     for e in res.errors do
-      if let some rid := errorSarifRule? e then
+      if let some rid := errorSarifRule? e false then
         findings := findings ++ [{ ruleId := rid, level := "error", message := e, uri := srcName, line := 1 }]
     IO.println (emitSarifJson tilecertVersion findings)
-  else if jsonMode then
+  else if o.jsonMode then
     let baseJson := ttgirModuleResultToJson res srcName
-    if suggestFix then
+    if o.suggestFix then
       let mut fixes : List (String × Nat × String × String) := []
       for s in res.sharedAllocs do
         if let some f := ttgirSuggest s then
@@ -1531,9 +1518,12 @@ private def cmdAuditTtgir (args : List String) : IO UInt32 := do
       IO.println s!"  ERROR: {e}"
     for w in res.warnings do
       IO.println s!"  WARN: {w}"
-    if let some cp := certOut then
+    if let some cp := o.certOut then
       IO.println s!"EMITTED_CERT={cp}"
-  return (if res.errors.isEmpty then 0 else 1)
+  let ttgirKeys : List String :=
+    (res.sharedAllocs.toList.filterMap fun s => if !s.bcf then some s!"{s.kernelName}|bank_conflict|{s.encName}" else none) ++
+    (res.errors.toList.map fun e => s!"{srcName}|error|{e}")
+  finishAuditExit o baseKeys? ttgirKeys (!res.errors.isEmpty)
 
 private def parseParamArchOpt (s : String) : Option ParamArch :=
   match s.toLower with

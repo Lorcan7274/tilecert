@@ -148,6 +148,7 @@ structure AmdKernelResult where
   overflowFindings     : Array IsaOverflowFinding := #[]
   verifiedAddressBounds : Array VerifiedAddressBound := #[]
   verifiedAddrIr       : List AddrIrInstr := []
+  addrIrCertStatus     : String := "none"
   deriving Repr
 
 def stripInlineComment (s : String) : String := Id.run do

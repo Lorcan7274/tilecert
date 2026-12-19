@@ -607,11 +607,10 @@ private def killAmdRegs (st : AmdOvState) (regs : Array String) : AmdOvState :=
   { st.withIr ir' with env := env' }
 
 /-- Analyze an AMDGPU kernel's lines for address-sink 32-bit integer offset overflow
-    and provable shift-amount UB, returning `(findings, verifiedBounds, verifiedAddrIr)`. -/
+    and provable shift-amount UB, returning structured `OvAuditResult`. -/
 def auditAmdAddressOverflowFull (lines : Array String)
     (fileTable : Std.HashMap Nat String := {})
-    (constArgs : List (String × Nat) := []) :
-    Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
+    (constArgs : List (String × Nat) := []) : OvAuditResult := Id.run do
   let insts := parseAmdRawInsts lines fileTable
   let sinkPcs := computeAmdAddressSinkPcs insts
   let (cfKillRegs, hasUnresolvedCf) := computeAmdCfKillRegs insts
@@ -644,16 +643,21 @@ def auditAmdAddressOverflowFull (lines : Array String)
     if isAmdIndirectCfOp ins.op || ins.op.startsWith "s_branch" || ins.op.startsWith "s_endpgm" then
       st := killAmdRegs st cfKillRegs
   let irFinal := if hasUnresolvedCf then { st.acc.ir with truncated := true } else st.acc.ir
-  let finalIr := irFinal.finalize
+  let (finalIr, certStatus) := irFinal.finalizeWithStatus
   let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
-  return (st.acc.findings, bounds, finalIr)
+  return {
+    findings := st.acc.findings,
+    verifiedBounds := bounds,
+    verifiedAddrIr := finalIr,
+    addrIrCertStatus := certStatus
+  }
 
 def auditAmdAddressOverflowWithBounds (lines : Array String)
     (fileTable : Std.HashMap Nat String := {})
     (constArgs : List (String × Nat) := []) :
     Array IsaOverflowFinding × Array VerifiedAddressBound :=
-  let (f, b, _) := auditAmdAddressOverflowFull lines fileTable constArgs
-  (f, b)
+  let r := auditAmdAddressOverflowFull lines fileTable constArgs
+  (r.findings, r.verifiedBounds)
 
 def auditAmdAddressOverflow (lines : Array String)
     (fileTable : Std.HashMap Nat String := {})

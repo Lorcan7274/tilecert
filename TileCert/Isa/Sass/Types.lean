@@ -193,6 +193,7 @@ structure SassKernelResult where
   overflowFindings : Array IsaOverflowFinding := #[]
   verifiedAddressBounds : Array VerifiedAddressBound := #[]
   verifiedAddrIr   : List AddrIrInstr := []
+  addrIrCertStatus : String := "none"
   deriving Repr
 
 /-! ### 3. Low-Level SASS Line & Operand Parsing -/

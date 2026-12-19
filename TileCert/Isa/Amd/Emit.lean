@@ -78,6 +78,14 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
   let warnsJson := jsonStrList k.warnings.toList
   let assumesJson := jsonStrList k.assumptions.toList
   let resolvedTotal := k.ldsSitesSliced + k.parametricSites.size
+  let covJson := ({
+    sitesTotal := k.ldsSitesTotal,
+    sitesModeled := min k.ldsSitesTotal resolvedTotal,
+    sitesUnresolved := k.ldsSitesTotal - min k.ldsSitesTotal resolvedTotal,
+    unmodeledOps := k.unmodeledLdsOps,
+    addrIrCertStatus := k.addrIrCertStatus,
+    barrierCertStatus := "none"
+  } : CertCoverage).toJson
   let boundaryJson := jsonVerificationBoundary
     ["cdna3_cdna4_lds_bank_conflicts", "alignment", "bounds", "exec_mask_pruning", "parametric_periodicity", "int_range_address_overflow_shift_ub"]
     ["hot_loop_scratch_spills", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization", "parametric_int32_offset_overflow"]
@@ -96,6 +104,7 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     s!"\"hot_int_div\":{k.hotIntDivOps}",
     s!"\"hot_fp16_scalar_ops\":{k.hotFp16ScalarOps}",
     s!"\"verification_boundary\":{boundaryJson}",
+    s!"\"cert_coverage\":{covJson}",
     s!"\"isa_lines\":{k.isaLines}",
     s!"\"static_lds_bytes\":{k.staticLdsBytes}",
     s!"\"private_scratch_bytes\":{k.scratchBytes}",

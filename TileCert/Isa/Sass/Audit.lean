@@ -577,8 +577,11 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
     hotFp16ScalarOps := nlCounts.hotFp16ScalarOps
   }
 
-  let (overflowFindings, verifiedAddressBounds, verifiedAddrIr) : Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr :=
-    if checkOverflow then auditSassAddressOverflowFull instrs labelToPc else (#[], #[], [])
+  let ovRes : OvAuditResult :=
+    if checkOverflow then auditSassAddressOverflowFull instrs labelToPc else {}
+  let overflowFindings := ovRes.findings
+  let verifiedAddressBounds := ovRes.verifiedBounds
+  let verifiedAddrIr := ovRes.verifiedAddrIr
   for ov in overflowFindings do
     let loc := match ov.sourceFile, ov.sourceLine with
       | some sf, some sl => s!" ({sf}:{sl})"
@@ -593,7 +596,8 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
     sites, parametricSites, globalSites,
     tmaSites, descSites, tmemSites, stats,
     conflictSites, unresolvedSites, errorSites, warnings,
-    overflowFindings, verifiedAddressBounds, verifiedAddrIr
+    overflowFindings, verifiedAddressBounds, verifiedAddrIr,
+    addrIrCertStatus := ovRes.addrIrCertStatus
   }
 
 /-- Audit all functions in a `cuobjdump --dump-sass` / `nvdisasm` text dump. -/

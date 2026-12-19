@@ -703,4 +703,75 @@ def emitVerifiedBoundsCertLines (kIdx : Nat) (kTag isaLabel : String)
           bIdx := bIdx + 1
   return lines
 
+/-- Explicit per-kernel extraction and certificate coverage summary emitted in JSON reports. -/
+structure CertCoverage where
+  sitesTotal        : Nat := 0
+  sitesModeled      : Nat := 0
+  sitesUnresolved   : Nat := 0
+  unmodeledOps      : Nat := 0
+  addrIrCertStatus  : String := "none"  -- "certified" | "refused_truncated_or_cfg" | "refused_check_failed" | "none"
+  barrierCertStatus : String := "none"  -- "certified" | "refused_truncated_or_cfg" | "none"
+  deriving Repr, BEq
+
+def CertCoverage.toJson (c : CertCoverage) : String :=
+  "{" ++ String.intercalate "," [
+    s!"\"sites_total\":{c.sitesTotal}",
+    s!"\"sites_modeled\":{c.sitesModeled}",
+    s!"\"sites_unresolved\":{c.sitesUnresolved}",
+    s!"\"unmodeled_ops\":{c.unmodeledOps}",
+    s!"\"addr_ir_cert\":\"{jsonEscape c.addrIrCertStatus}\"",
+    s!"\"barrier_cert\":\"{jsonEscape c.barrierCertStatus}\""
+  ] ++ "}"
+
+/-- Typed classification for kernel-level errors (drives SARIF rule IDs without
+    misclassifying ISA-legality, strict-coverage, or duplicate per-site errors). -/
+inductive KernelErrorKind where
+  | overflow          -- already emitted with exact location via `overflowFindings`
+  | siteDuplicate     -- already emitted with exact location via per-site reports
+  | uninitRead
+  | alignmentTrap
+  | tmemError
+  | descriptorError
+  | isaLegality
+  | strictCoverage
+  | boundsViolation
+  deriving Repr, BEq, DecidableEq
+
+def KernelErrorKind.sarifRuleId? : KernelErrorKind → Option String
+  | .overflow        => none
+  | .siteDuplicate   => none
+  | .uninitRead      => some "tilecert/uninit-read"
+  | .alignmentTrap   => some "tilecert/alignment-trap"
+  | .tmemError       => some "tilecert/tmem-error"
+  | .descriptorError => some "tilecert/descriptor-error"
+  | .isaLegality     => some "tilecert/isa-legality"
+  | .strictCoverage  => some "tilecert/strict-coverage"
+  | .boundsViolation => some "tilecert/bounds-violation"
+
+def classifyKernelError (e : String) (hasSiteReports : Bool := true) : KernelErrorKind :=
+  if e.startsWith "INT32-OFFSET-OVERFLOW" || e.startsWith "SHIFT-UB" || e.startsWith "DIV-BY-ZERO" then
+    .overflow
+  else if e.startsWith "strict mode:" then
+    .strictCoverage
+  else if hasSiteReports &&
+      (e.startsWith "SMEM out-of-bounds" ||
+       e.startsWith "Uninitialized SMEM read" ||
+       e.startsWith "LDS out-of-bounds access" ||
+       e.startsWith "Uninitialized LDS read" ||
+       e.startsWith "Misaligned LDS " ||
+       (e.startsWith "LDS " && fastHasSub e "bank conflict")) then
+    .siteDuplicate
+  else if e.startsWith "Uninitialized SMEM" || e.startsWith "Uninitialized LDS" then
+    .uninitRead
+  else if e.startsWith "Misaligned " || fastHasSub e "align=" then
+    .alignmentTrap
+  else if fastHasSub e "TMEM" || fastHasSub e "tmem" || fastHasSub e "cta_group" || fastHasSub e "tcgen05" then
+    .tmemError
+  else if fastHasSub e "wgmma" || fastHasSub e "descriptor" then
+    .descriptorError
+  else if fastHasSub e "unsupported on" || fastHasSub e "exceeds " then
+    .isaLegality
+  else
+    .boundsViolation
+
 end TileCert.Isa

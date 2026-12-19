@@ -163,4 +163,15 @@ def OvAccum.checkWidening (acc : OvAccum) (cfg : OvDiagCfg) (pc : Nat) (op : Str
     else acc1
   else acc1
 
+/-- Structured output of an ISA address-sink overflow analysis, including certificate
+    finalization status (`"certified"`, `"refused_truncated_or_cfg"`, `"refused_check_failed"`,
+    or `"none"`) and unmodeled slice-op count for `--strict` coverage enforcement. -/
+structure OvAuditResult where
+  findings          : Array IsaOverflowFinding := #[]
+  verifiedBounds    : Array VerifiedAddressBound := #[]
+  verifiedAddrIr    : List AddrIrInstr := []
+  addrIrCertStatus  : String := "none"
+  unmodeledSliceOps : Nat := 0
+  deriving Repr
+
 end TileCert.Isa

@@ -208,8 +208,9 @@ private def ttgirDiagCfg : OvDiagCfg := {
 }
 
 private structure TtgirOvState where
-  env : Std.HashMap String OvMeta := {}
-  acc : OvAccum := {}
+  env               : Std.HashMap String OvMeta := {}
+  acc               : OvAccum := {}
+  unmodeledSliceOps : Nat := 0
 
 private def TtgirOvState.killSsa (st : TtgirOvState) (dst : String) : TtgirOvState :=
   let ir1 := match st.acc.ir.regIds[dst]? with
@@ -442,12 +443,13 @@ private def stepTtgirOvInst (st : TtgirOvState) (ins : RawTtgirInst) : TtgirOvSt
                 env := st.env.insert dst (OvMeta.combineMul (bw == 32) false ln op m0 m1 none bw),
                 acc := { st.acc with ir := ir3.push (.mul dId aId bId) } }
         | _, _ => st.killSsa dst
-      else st.killSsa dst
+      else
+        let unm := if isTtgirAddressSinkOp op || op == "tt.load" || op == "tt.store" then st.unmodeledSliceOps else st.unmodeledSliceOps + 1
+        { st.killSsa dst with unmodeledSliceOps := unm }
 
 /-- Analyze an entire Triton `.ttgir` text module for address-sink 32-bit integer overflow,
-    shift UB, and division by zero, returning `(findings, verifiedBounds, verifiedAddrIr)`. -/
-def auditTtgirAddressOverflowFull (ttgir : String) :
-    Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
+    shift UB, and division by zero, returning structured `OvAuditResult`. -/
+def auditTtgirAddressOverflowFull (ttgir : String) : OvAuditResult := Id.run do
   let rawLines := fastSplitLines ttgir
   let mut insts : Array RawTtgirInst := #[]
   for idx in [0:rawLines.size] do
@@ -460,8 +462,14 @@ def auditTtgirAddressOverflowFull (ttgir : String) :
       st := stepTtgirOvInst st insts[idx]!
     else if let some d := insts[idx]!.defSsa? then
       st := st.killSsa d
-  let finalIr := st.acc.ir.finalize
+  let (finalIr, certStatus) := st.acc.ir.finalizeWithStatus
   let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
-  return (st.acc.findings, bounds, finalIr)
+  return {
+    findings := st.acc.findings,
+    verifiedBounds := bounds,
+    verifiedAddrIr := finalIr,
+    addrIrCertStatus := certStatus,
+    unmodeledSliceOps := st.unmodeledSliceOps
+  }
 
 end TileCert.Isa.Ttgir

@@ -117,6 +117,14 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
   let ummaDescsJson := "[" ++ String.intercalate "," (k.ummaDescReports.toList.map ptxUmmaDescToJson) ++ "]"
   let overflowJson := "[" ++ String.intercalate "," (k.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
   let resolvedTotal := k.smemSitesSliced + k.parametricSites.size
+  let covJson := ({
+    sitesTotal := k.smemSitesTotal,
+    sitesModeled := min k.smemSitesTotal resolvedTotal,
+    sitesUnresolved := k.smemSitesTotal - min k.smemSitesTotal resolvedTotal,
+    unmodeledOps := k.unresolvedGenericMemOps,
+    addrIrCertStatus := k.addrIrCertStatus,
+    barrierCertStatus := k.barrierCertStatus
+  } : CertCoverage).toJson
   let boundaryJson := jsonVerificationBoundary
     ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub"]
     ["generic_mem_warnings", "ptxas_fusion_heuristics", "accidental_fp64", "hot_int_div", "fp16_devectorization", "parametric_int32_offset_overflow"]
@@ -133,6 +141,7 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     s!"\"hot_int_div\":{k.hotIntDivOps}",
     s!"\"hot_fp16_scalar_ops\":{k.hotFp16ScalarOps}",
     s!"\"verification_boundary\":{boundaryJson}",
+    s!"\"cert_coverage\":{covJson}",
     s!"\"ptx_lines\":{k.ptxLines}",
     s!"\"static_smem_bytes\":{k.staticSmemBytes}",
     s!"\"local_spill_ops\":{k.localSpillOps}",

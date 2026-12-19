@@ -637,9 +637,9 @@ private def PtxOvState.killMany (st : PtxOvState) (regs : Array String) : PtxOvS
 
 /-- Analyze a parsed NVPTX kernel for address-sink 32-bit integer offset overflow,
     provable shift-amount UB, and unguarded address-calculation division by zero,
-    returning `(findings, verifiedBounds, verifiedAddrIr)` for `--emit-cert`. -/
+    returning structured `OvAuditResult` (including certificate status for `--emit-cert`). -/
 def auditPtxAddressOverflowFull (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
-    Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
+    OvAuditResult := Id.run do
   let insts := k.insts
   let sinkPcs := computeAddressSinkPcs insts
   let (branchTargets, cfKillRegs, hasUnresolvedCf) := computePtxCfKills k
@@ -661,14 +661,19 @@ def auditPtxAddressOverflowFull (k : ParsedPtxKernel) (constArgs : List (String 
          (ins.pred.isNone && (op.startsWith "bra" || op == "ret" || op.startsWith "ret." || op == "exit" || op.startsWith "exit.")) then
         st := st.killMany cfKillRegs
   let irFinal := if hasUnresolvedCf then { st.acc.ir with truncated := true } else st.acc.ir
-  let finalIr := irFinal.finalize
+  let (finalIr, certStatus) := irFinal.finalizeWithStatus
   let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
-  return (st.acc.findings, bounds, finalIr)
+  return {
+    findings := st.acc.findings,
+    verifiedBounds := bounds,
+    verifiedAddrIr := finalIr,
+    addrIrCertStatus := certStatus
+  }
 
 def auditPtxAddressOverflowWithBounds (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
     Array IsaOverflowFinding × Array VerifiedAddressBound :=
-  let (f, b, _) := auditPtxAddressOverflowFull k constArgs
-  (f, b)
+  let r := auditPtxAddressOverflowFull k constArgs
+  (r.findings, r.verifiedBounds)
 
 def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
     Array IsaOverflowFinding :=

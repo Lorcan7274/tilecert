@@ -95,10 +95,12 @@ structure PtxKernelResult where
   ptxasFusedGroups     : Nat := 0
   parametricSites      : Array PtxParamSiteResult := #[]
   overflowFindings     : Array IsaOverflowFinding := #[]
-  verifiedAddressBounds : Array VerifiedAddressBound := #[]
-  verifiedAddrIr       : List AddrIrInstr := []
+  verifiedAddressBounds   : Array VerifiedAddressBound := #[]
+  verifiedAddrIr          : List AddrIrInstr := []
+  addrIrCertStatus        : String := "none"
   verifiedBarrierNumWarps : Nat := 1
-  verifiedBarrierOps   : List BarrierOp := []
+  verifiedBarrierOps      : List BarrierOp := []
+  barrierCertStatus       : String := "none"
   deriving Repr
 
 private def extractContiguousRanges (loBound hiBound : Nat) (touched : Array Bool)
@@ -1721,8 +1723,11 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     | .b64 => smemOpsB64 := smemOpsB64 + 1
     | .b128 | .b256 | .ldmatrix_x1 | .ldmatrix_x2 | .ldmatrix_x4 => smemOpsB128 := smemOpsB128 + 1
 
-  let (overflowFindings, verifiedAddressBounds, verifiedAddrIr) : Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr :=
-    if checkOverflow then auditPtxAddressOverflowFull k constArgs else (#[], #[], [])
+  let ovRes : OvAuditResult :=
+    if checkOverflow then auditPtxAddressOverflowFull k constArgs else {}
+  let overflowFindings := ovRes.findings
+  let verifiedAddressBounds := ovRes.verifiedBounds
+  let verifiedAddrIr := ovRes.verifiedAddrIr
   for ov in overflowFindings do
     let loc := match ov.sourceFile, ov.sourceLine with
       | some sf, some sl => s!" ({sf}:{sl})"
@@ -1737,10 +1742,15 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     (constArgs.map (fun p => s!"{p.1}={p.2}") ++
      alignedArgs.map (fun p => s!"{p.1}%{p.2}=0")).toArray
 
-  let verifiedBarrierOps : List BarrierOp :=
+  let (verifiedBarrierOps, barrierCertStatus) : List BarrierOp × String :=
     let opsL := barrierOps.toList
     let hasRead := opsL.any (fun o => match o with | .readRange _ _ _ => true | _ => false)
-    if !barrierTruncated && !unknownStoreSeen && smemUninitReads == 0 && hasRead && checkBarrierProgSafe maxLegalWarps opsL then opsL else []
+    if !barrierTruncated && !unknownStoreSeen && smemUninitReads == 0 && hasRead && checkBarrierProgSafe maxLegalWarps opsL then
+      (opsL, "certified")
+    else if barrierTruncated && (seenStore || hasRead) then
+      ([], "refused_truncated_or_cfg")
+    else
+      ([], "none")
 
   return {
     name := k.name, arch := arch, ptxLines := k.rawLines.size,
@@ -1786,8 +1796,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     overflowFindings := overflowFindings,
     verifiedAddressBounds := verifiedAddressBounds,
     verifiedAddrIr := verifiedAddrIr,
+    addrIrCertStatus := ovRes.addrIrCertStatus,
     verifiedBarrierNumWarps := maxLegalWarps,
-    verifiedBarrierOps := verifiedBarrierOps
+    verifiedBarrierOps := verifiedBarrierOps,
+    barrierCertStatus := barrierCertStatus
   }
 
 /-- Audit an entire NVPTX module natively in Lean 4 (parallelized across kernels, with optional

@@ -1335,3 +1335,72 @@ module attributes {"ttg.num-warps" = 4 : i32} {
     # Only the literal constant divisor `%c16 = 16` of `remsi` may be certified non-zero;
     # `%3 = %2 + 1` (divisor of `divsi`) must be killed and NOT certified non-zero.
     assert cert6.count("checkNonZero") == 1
+
+
+def test_cert_coverage_manifest_and_ttgir_strict_mode(tmp_path: Path):
+    """Verify explicit `cert_coverage` JSON manifest, refused-certificate reporting,
+    and `audit-ttgir --strict` + typed SARIF classification."""
+    # 1. PTX `brx.idx` must report `addr_ir_cert == "refused_truncated_or_cfg"` in `cert_coverage`
+    ptx_brx = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cov_brx_k(.param .u64 p_in, .param .u64 p_out) {
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, 0;
+    brx.idx %r2, targets;
+L_USE:
+    cvt.u64.u32 %rd3, %r1;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r3, [%rd4];
+    st.global.u32 [%rd2], %r3;
+    ret;
+}
+"""
+    p_brx = tmp_path / "cov_brx.ptx"
+    p_brx.write_text(ptx_brx, encoding="utf-8")
+    r_brx = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p_brx), "--arch", "sm_90a", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_brx.returncode == 0
+    k_brx = json.loads(r_brx.stdout)["kernels"][0]
+    assert k_brx["cert_coverage"]["addr_ir_cert"] == "refused_truncated_or_cfg"
+
+    # 2. TTGIR with unmodeled `arith.select` in address slice: passes normally, fails `--strict`
+    #    with typed `tilecert/strict-coverage` SARIF rule and `cert_coverage.unmodeled_ops >= 1`.
+    ttgir_unm = """\
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func public @unmodeled_select_k(%ptr: !tt.ptr<f32>, %cond: i1) {
+    %c0 = arith.constant 0 : i32
+    %c4 = arith.constant 4 : i32
+    %off = arith.select %cond, %c0, %c4 : i32
+    %p = tt.addptr %ptr, %off : !tt.ptr<f32>, i32
+    %v = tt.load %p : !tt.ptr<f32>
+    tt.return
+  }
+}
+"""
+    p_unm = tmp_path / "unmodeled_select.ttgir"
+    p_unm.write_text(ttgir_unm, encoding="utf-8")
+    r_norm = subprocess.run(
+        [str(LEAN_CLI), "audit-ttgir", str(p_unm), "--arch", "sm_90a", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_norm.returncode == 0
+    doc_norm = json.loads(r_norm.stdout)
+    assert doc_norm["cert_coverage"]["unmodeled_ops"] >= 1
+
+    r_strict = subprocess.run(
+        [str(LEAN_CLI), "audit-ttgir", str(p_unm), "--arch", "sm_90a", "--strict", "--format", "sarif"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_strict.returncode == 1
+    sarif_s = json.loads(r_strict.stdout)
+    rids = [res["ruleId"] for res in sarif_s["runs"][0]["results"]]
+    assert "tilecert/strict-coverage" in rids
+    assert "tilecert/bounds-violation" not in rids

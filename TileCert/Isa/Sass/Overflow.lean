@@ -719,10 +719,9 @@ private def killSassRegs (st : SassOvState) (regs : Array String) : SassOvState 
   { st.withIr ir' with env := env' }
 
 /-- Analyze parsed NVIDIA SASS instructions for address-sink 32-bit integer offset overflow
-    and provable shift-amount UB, returning `(findings, verifiedBounds, verifiedAddrIr)`. -/
+    and provable shift-amount UB, returning structured `OvAuditResult`. -/
 def auditSassAddressOverflowFull (instrs : Array SassInstr)
-    (labelToPc : Std.HashMap String Nat := {}) :
-    Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
+    (labelToPc : Std.HashMap String Nat := {}) : OvAuditResult := Id.run do
   let sinkPcs := computeSassAddressSinkPcs instrs
   let (branchTargets, cfKillRegs, hasUnresolvedCf) := computeSassCfKills instrs labelToPc
   let mut st : SassOvState := {}
@@ -747,14 +746,19 @@ def auditSassAddressOverflowFull (instrs : Array SassInstr)
          (ins.guard.isNone && (ins.baseOp == "BRA" || ins.baseOp == "JMP" || ins.baseOp == "RET" || ins.baseOp == "EXIT")) then
         st := killSassRegs st cfKillRegs
   let irFinal := if hasUnresolvedCf then { st.acc.ir with truncated := true } else st.acc.ir
-  let finalIr := irFinal.finalize
+  let (finalIr, certStatus) := irFinal.finalizeWithStatus
   let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
-  return (st.acc.findings, bounds, finalIr)
+  return {
+    findings := st.acc.findings,
+    verifiedBounds := bounds,
+    verifiedAddrIr := finalIr,
+    addrIrCertStatus := certStatus
+  }
 
 def auditSassAddressOverflowWithBounds (instrs : Array SassInstr) :
     Array IsaOverflowFinding × Array VerifiedAddressBound :=
-  let (f, b, _) := auditSassAddressOverflowFull instrs
-  (f, b)
+  let r := auditSassAddressOverflowFull instrs
+  (r.findings, r.verifiedBounds)
 
 def auditSassAddressOverflow (instrs : Array SassInstr) : Array IsaOverflowFinding :=
   (auditSassAddressOverflowWithBounds instrs).1

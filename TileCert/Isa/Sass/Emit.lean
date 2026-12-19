@@ -345,6 +345,14 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let resolvedConcrete := k.sites.size - k.unresolvedSites
   let totalSmemSites := k.sites.size + k.parametricSites.size
   let resolvedTotal := resolvedConcrete + k.parametricSites.size
+  let covJson := ({
+    sitesTotal := totalSmemSites,
+    sitesModeled := resolvedTotal,
+    sitesUnresolved := k.unresolvedSites,
+    unmodeledOps := 0,
+    addrIrCertStatus := k.addrIrCertStatus,
+    barrierCertStatus := "none"
+  } : CertCoverage).toJson
   let boundaryJson := jsonVerificationBoundary
     ["layout_bank_conflicts", "alignment", "write_race_idempotence", "known_bits_predicates", "tma_alignment", "wgmma_umma_descriptors", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub"]
     ["hot_loop_ldl_stl_spills", "lds64_split_detection", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization", "opcode_histograms", "parametric_int32_offset_overflow"]
@@ -378,6 +386,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"hot_fp16_scalar_ops\":{st.hotFp16ScalarOps}," ++
     s!"\"global_devec_bursts\":{st.globalDevecBursts}," ++
     s!"\"verification_boundary\":{boundaryJson}," ++
+    s!"\"cert_coverage\":{covJson}," ++
     s!"\"conflict_sites\":{k.conflictSites}," ++
     s!"\"unresolved_sites\":{k.unresolvedSites}," ++
     s!"\"error_sites\":{k.errorSites}," ++

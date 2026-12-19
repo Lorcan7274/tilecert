@@ -772,9 +772,11 @@ structure TtgirModuleResult where
   totalTmemCols   : Nat
   errors          : Array String
   warnings        : Array String
-  overflowFindings : Array IsaOverflowFinding := #[]
+  overflowFindings      : Array IsaOverflowFinding := #[]
   verifiedAddressBounds : Array VerifiedAddressBound := #[]
-  verifiedAddrIr  : List AddrIrInstr := []
+  verifiedAddrIr        : List AddrIrInstr := []
+  addrIrCertStatus      : String := "none"
+  unmodeledSliceOps     : Nat := 0
   deriving Repr
 
 /-- Extract kernel name from `tt.func ... @name(`. -/
@@ -999,8 +1001,11 @@ def auditTtgirText (ttgir : String) (archOpt : String := "auto") (checkOverflow 
       if !tmemAllocTwoCtas.contains mtc then
         errors := errors.push s!"ttng.tc_gen5_mma two_ctas={mtc} has no matching ttng.tmem_alloc with twoCTAs={mtc}"
 
-  let (ovFindings, ovBounds, ovAddrIr) : Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr :=
-    if checkOverflow then auditTtgirAddressOverflowFull ttgir else (#[], #[], [])
+  let ovRes : OvAuditResult :=
+    if checkOverflow then auditTtgirAddressOverflowFull ttgir else {}
+  let ovFindings := ovRes.findings
+  let ovBounds := ovRes.verifiedBounds
+  let ovAddrIr := ovRes.verifiedAddrIr
   for ov in ovFindings do
     let msg := s!"{ov.kind.tag} line {ov.pc}: {ov.detail}"
     if ov.proved then errors := errors.push msg
@@ -1013,7 +1018,8 @@ def auditTtgirText (ttgir : String) (archOpt : String := "auto") (checkOverflow 
     tmemLoadOps := tmemLoads, tmemStoreOps := tmemStores, tcgen5MmaOps := tcgen5Mmas,
     totalSmemBytes := totalSmemBytes, totalTmemCols := totalTmemCols,
     errors := errors, warnings := warnings,
-    overflowFindings := ovFindings, verifiedAddressBounds := ovBounds, verifiedAddrIr := ovAddrIr
+    overflowFindings := ovFindings, verifiedAddressBounds := ovBounds, verifiedAddrIr := ovAddrIr,
+    addrIrCertStatus := ovRes.addrIrCertStatus, unmodeledSliceOps := ovRes.unmodeledSliceOps
   }
 
 /-- Format a `List Nat` in Python/Gluon list syntax `[1, 0]`. -/
@@ -1150,6 +1156,14 @@ def ttgirModuleResultToJson (r : TtgirModuleResult) (sourceName : String := "") 
   let warnsJson := jsonStrList r.warnings.toList
   let ovJson := "[" ++ String.intercalate "," (r.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
   let conflictAllocs := r.sharedAllocs.foldl (fun acc s => if !s.bcf then acc + 1 else acc) 0
+  let covJson := ({
+    sitesTotal := r.sharedAllocs.size,
+    sitesModeled := r.sharedAllocs.size,
+    sitesUnresolved := 0,
+    unmodeledOps := r.unmodeledSliceOps,
+    addrIrCertStatus := r.addrIrCertStatus,
+    barrierCertStatus := "none"
+  } : CertCoverage).toJson
   let boundaryJson := jsonVerificationBoundary
     ["ttgir_shared_encoding_valid", "ttgir_canonical_col0_b128_bank_conflicts", "tmem_alloc_bounds", "address_sink_int_range_bounds"]
     ["parametric_int32_offset_overflow"]
@@ -1165,6 +1179,7 @@ def ttgirModuleResultToJson (r : TtgirModuleResult) (sourceName : String := "") 
     s!"\"hot_conflicts\":{conflictAllocs}",
     "\"hot_spills\":0",
     s!"\"verification_boundary\":{boundaryJson}",
+    s!"\"cert_coverage\":{covJson}",
     s!"\"kernels\":{ksJson}",
     s!"\"shared_allocs\":{shJson}",
     s!"\"tmem_allocs\":{tmJson}",

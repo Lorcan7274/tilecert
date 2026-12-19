@@ -1722,8 +1722,11 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
   let loopInfo := computeLoopAnalysis instrs lines
   let (gDevecB, gDevecHotB, gDevecWarns) := detectAmdGlobalDevecBursts instrs loopInfo.depths
   let (numSlow, accFp64, intDiv, fp16Devec, numWarns) := detectAmdNumericGuardrails name lines loopInfo.depths
-  let (ovFindings, ovBounds, ovAddrIr) : Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr :=
-    if checkOverflow then auditAmdAddressOverflowFull lines fileTable constArgs else (#[], #[], [])
+  let ovRes : OvAuditResult :=
+    if checkOverflow then auditAmdAddressOverflowFull lines fileTable constArgs else {}
+  let ovFindings := ovRes.findings
+  let ovBounds := ovRes.verifiedBounds
+  let ovAddrIr := ovRes.verifiedAddrIr
   let mut ovErrors : Array String := #[]
   let mut ovWarns : Array String := #[]
   for ov in ovFindings do
@@ -1744,6 +1747,7 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     overflowFindings := ovFindings,
     verifiedAddressBounds := ovBounds,
     verifiedAddrIr := ovAddrIr,
+    addrIrCertStatus := ovRes.addrIrCertStatus,
     errors := res0Raw.errors ++ ovErrors,
     warnings := res0Raw.warnings ++ gDevecWarns ++ numWarns ++ ovWarns
   }

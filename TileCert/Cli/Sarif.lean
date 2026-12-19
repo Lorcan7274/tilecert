@@ -42,15 +42,10 @@ def overflowFindingsToSarif (kernelPrefix? : Option String) (defaultUri : String
       uri := fUri,
       line := fLine }
 
-/-- Map a kernel-level error message to its SARIF rule ID, skipping messages already
-    emitted with exact locations from `overflowFindings`. -/
-def errorSarifRule? (e : String) : Option String :=
-  if isOverflowDiagMsg e then none
-  else if e.startsWith "Uninitialized SMEM" || e.startsWith "Uninitialized LDS" then some "tilecert/uninit-read"
-  else if e.startsWith "Misaligned " || fastHasSub e "align=" then some "tilecert/alignment-trap"
-  else if fastHasSub e "TMEM" || fastHasSub e "tmem" || fastHasSub e "cta_group" || fastHasSub e "tcgen05" then some "tilecert/tmem-error"
-  else if fastHasSub e "wgmma" || fastHasSub e "descriptor" then some "tilecert/descriptor-error"
-  else some "tilecert/bounds-violation"
+/-- Map a kernel-level error message to its typed SARIF rule ID, skipping messages
+    already emitted with exact locations from `overflowFindings` or per-site reports. -/
+def errorSarifRule? (e : String) (hasSiteReports : Bool := true) : Option String :=
+  (classifyKernelError e hasSiteReports).sarifRuleId?
 
 /-- Map a compiler/ISA warning string to `(sarifRuleId, sarifLevel)`. -/
 def warningSarifRule? (w : String) (includeSassFallback : Bool := false) : Option (String × String) :=
@@ -91,6 +86,8 @@ def emitSarifJson (version : String) (findings : List SarifFinding) : String :=
   "{\"id\":\"tilecert/int32-offset-overflow\",\"shortDescription\":{\"text\":\"32-bit integer address-offset overflow before 64-bit widening\"}}," ++
   "{\"id\":\"tilecert/shift-ub\",\"shortDescription\":{\"text\":\"Address-sink shift amount outside [0, width-1] (undefined behavior)\"}}," ++
   "{\"id\":\"tilecert/div-by-zero\",\"shortDescription\":{\"text\":\"Unguarded division or remainder by zero in address calculation\"}}," ++
+  "{\"id\":\"tilecert/isa-legality\",\"shortDescription\":{\"text\":\"Target architecture ISA legality or hardware capacity violation\"}}," ++
+  "{\"id\":\"tilecert/strict-coverage\",\"shortDescription\":{\"text\":\"Strict-mode verification coverage gap (unresolved or unmodeled site)\"}}," ++
   "{\"id\":\"tilecert/sass-pattern\",\"shortDescription\":{\"text\":\"SASS lowering or performance guardrail warning\"}}" ++
   "]}},\"results\":[" ++ String.intercalate "," resultsJson ++ "]}]}"
 
