@@ -413,7 +413,7 @@ private def stepSassShift (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst
                 }
                 let (aId, ir1) := matSassIrOp st1.ir sTok
                 let (dId, ir2) := ir1.intern dst
-                let ir3 := if 0 ≤ baseM.range.lo then ir2.push (.shrNatConst dId aId kSh) else killSassIr ir2 dst
+                let ir3 := if baseM.range.fitsU32 then ir2.push (.shrNatConst dId aId kSh) else killSassIr ir2 dst
                 { st1 with env := st1.env.insert dst mRes, ir := ir3 }
             | _, _ => { st1 with env := st1.env.erase dst, ir := killSassIr st1.ir dst }
           else

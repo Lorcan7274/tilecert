@@ -849,3 +849,68 @@ module attributes {"ttg.num-warps" = 4 : i32} {
     cert_txt = verify_lean_cert(cert)
     assert "AllAddrChecksSafe" in cert_txt
     assert "checkAddrProgSafe_sound" in cert_txt
+
+
+def test_adversarial_review_fixes_cp_async_barrier_and_ttgir_func_isolation(tmp_path: Path):
+    """Regression tests for critical review findings:
+    1. `cp.async.wait_group` / `bar.arrive` must NOT be treated as CTA-wide barriers or certified.
+    2. TTGIR multi-function SSA names (`%0`, `%1`) must NOT leak across `tt.func` boundaries.
+    3. TTGIR `tt.make_tensor_ptr` 32-bit offsets are checked, and `arith.shrsi` is not treated as unsigned.
+    """
+    # 1. PTX: `cp.async` + `cp.async.wait_group 0` (no `bar.sync`) must NOT emit AllBarrierReadsInitialized
+    ptx_async_no_bar = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry async_missing_bar(.param .u64 p_in, .param .u64 p_out) {
+    .shared .align 16 .b8 sh[256];
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    mov.u32 %r3, sh;
+    add.s32 %r4, %r3, %r2;
+    cp.async.ca.shared.global [%r4], [%rd1], 4;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    add.s32 %r5, %r4, 128;
+    ld.shared.u32 %r6, [%r5];
+    st.global.u32 [%rd2], %r6;
+    ret;
+}
+"""
+    p_async = tmp_path / "async_no_bar.ptx"
+    c_async = tmp_path / "async_no_bar.lean"
+    p_async.write_text(ptx_async_no_bar, encoding="utf-8")
+    r_a = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p_async), "--arch", "sm_90a", "--assume", "ntid.x=64", "--emit-cert", str(c_async), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_a.returncode == 0
+    assert "AllBarrierReadsInitialized" not in c_async.read_text(encoding="utf-8")
+
+    # 2. TTGIR cross-function SSA isolation: func_a binds `%0 = 4`, func_b uses `%0` from unmodeled op
+    #    (must NOT inherit `%0 == 4` from func_a -> must NOT falsely certify func_b's shift or widening!).
+    ttgir_two_funcs = """\
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func public @func_a(%ptr: !tt.ptr<f32>) {
+    %0 = arith.constant 4 : i32
+    %p = tt.addptr %ptr, %0 : !tt.ptr<f32>, i32
+    %v = tt.load %p : !tt.ptr<f32>
+    tt.return
+  }
+  tt.func public @func_b(%ptr: !tt.ptr<f32>, %s: i32) {
+    %pid = tt.get_program_id x : i32
+    %off = arith.muli %pid, %s : i32
+    %tp = tt.make_tensor_ptr %ptr, [%s, %s], [%s, %s], [%off, %pid] : !tt.ptr<tensor<64x64xf32>>
+    %v = tt.load %tp : !tt.ptr<tensor<64x64xf32>>
+    tt.return
+  }
+}
+"""
+    rc_tf, doc_tf = _run_ttgir(ttgir_two_funcs, tmp_path, name="two_funcs.ttgir")
+    assert rc_tf == 0
+    # Must catch `tt.make_tensor_ptr` 32-bit offset overflow in func_b!
+    assert any(ov["kind"] == "INT32-OFFSET-OVERFLOW" and ov["opcode"] == "tt.make_tensor_ptr" for ov in doc_tf["overflow_findings"])

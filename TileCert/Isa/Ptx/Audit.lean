@@ -608,6 +608,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
   let mut seenStore := false
   let mut seenBarrierAfterStore := false
   let mut barrierOps : Array BarrierOp := #[]
+  let mut barrierTruncated := false
 
   let mmaOps := wgmmaOps + tc05MmaOps + mmaSyncOps
   let mut sitesTotal := 0
@@ -636,11 +637,17 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     let ins := k.insts[pcI]!
     if ins.isLabel then continue
     let op := ins.opcode
-    if isBarrierOpcode op then
+    if isCtaBarrierOpcode op then
       if seenStore then
         seenBarrierAfterStore := true
-        if barrierOps.size < 64 && barrierOps.back? != some .barrier then
+        if barrierOps.size ≥ 64 then
+          barrierTruncated := true
+        else if barrierOps.back? != some .barrier then
           barrierOps := barrierOps.push .barrier
+      continue
+    if isBarrierOpcode op then
+      -- Non-CTA waits (`bar.arrive`, `cp.async.wait_group`/`wait_all`) do NOT synchronize
+      -- other warps in the CTA, so never treat them as CTA-wide barriers.
       continue
     let mut siteKind? : Option AccessKind := none
     let mut isCpAsync := false
@@ -649,6 +656,9 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     else if isCpAsyncSmem op then
       siteKind? := some .store
       isCpAsync := true
+      -- `cp.async` writes are asynchronous until `cp.async.wait_*` + `bar.sync`; do not
+      -- certify synchronous barrier-init traces when asynchronous copies are present.
+      barrierTruncated := true
     else if isExplicitSmemStore op then
       siteKind? := some .store
     else if isExplicitSmemLoad op then
@@ -897,7 +907,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 let tkLim := min tk 256
                 let tk2Lim := min tk2 64
                 let mut siteTouched : Array Bool :=
-                  if barrierOps.size < 64 && writtenMinWarp.size ≤ 65536 then Array.replicate writtenMinWarp.size false else #[]
+                  if !barrierTruncated && writtenMinWarp.size ≤ 65536 then Array.replicate writtenMinWarp.size false else #[]
+                if writtenMinWarp.size > 65536 then barrierTruncated := true
                 for kv in [0:tkLim] do
                   for k2v in [0:tk2Lim] do
                     for stv in [0:nStage] do
@@ -914,9 +925,14 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                                 if bi < siteTouched.size then
                                   siteTouched := siteTouched.set! bi true
                 if !siteTouched.isEmpty then
-                  for (rLo, rHi) in extractContiguousRanges 0 siteTouched.size siteTouched 4 do
-                    if barrierOps.size < 64 then
-                      barrierOps := barrierOps.push (.writeRange siteWarpIdx rLo rHi)
+                  let rgs := extractContiguousRanges 0 siteTouched.size siteTouched 5
+                  if rgs.size > 4 then barrierTruncated := true
+                  else
+                    for (rLo, rHi) in rgs do
+                      if barrierOps.size < 64 then
+                        barrierOps := barrierOps.push (.writeRange siteWarpIdx rLo rHi)
+                      else
+                        barrierTruncated := true
                 -- Multi-warp SMEM write union across warps `wi ∈ [0, maxLegalWarps)`:
                 -- when `st.shared` indexes by unmasked `%tid.x`, warps 1..N-1 also populate
                 -- `writtenMinWarp` before `bar.sync`, stopping at the declared buffer boundary.
@@ -957,7 +973,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                           break
                       inBoundsWarps := max inBoundsWarps (wi + 1)
                       let mut wTouched : Array Bool :=
-                        if barrierOps.size < 64 && writtenMinWarp.size ≤ 65536 then Array.replicate writtenMinWarp.size false else #[]
+                        if !barrierTruncated && writtenMinWarp.size ≤ 65536 then Array.replicate writtenMinWarp.size false else #[]
                       for kv in [0:tkLim] do
                         for k2v in [0:tk2Lim] do
                           for stv in [0:nStage] do
@@ -974,9 +990,14 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                                       if bi < wTouched.size then
                                         wTouched := wTouched.set! bi true
                       if !wTouched.isEmpty then
-                        for (rLo, rHi) in extractContiguousRanges 0 wTouched.size wTouched 4 do
-                          if barrierOps.size < 64 then
-                            barrierOps := barrierOps.push (.writeRange wi rLo rHi)
+                        let rgs := extractContiguousRanges 0 wTouched.size wTouched 5
+                        if rgs.size > 4 then barrierTruncated := true
+                        else
+                          for (rLo, rHi) in rgs do
+                            if barrierOps.size < 64 then
+                              barrierOps := barrierOps.push (.writeRange wi rLo rHi)
+                            else
+                              barrierTruncated := true
                     if stopWarps then break
                   if boundedByDecl then
                     maxLegalWarps := min maxLegalWarps inBoundsWarps
@@ -1016,7 +1037,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               maxLegalWarps := min maxLegalWarps loadOkWarps
             let mut firstUninit? : Option Nat := none
             let mut readTouched : Array Bool :=
-              if barrierOps.size < 64 && writtenMinWarp.size ≤ 65536 then Array.replicate writtenMinWarp.size false else #[]
+              if !barrierTruncated && writtenMinWarp.size ≤ 65536 then Array.replicate writtenMinWarp.size false else #[]
+            if writtenMinWarp.size > 65536 then barrierTruncated := true
             for stv in [0:nStage] do
               for li in [0:laneLimit] do
                 if hli : li < 32 then
@@ -1035,9 +1057,14 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
               let uOff := firstUninit?.getD 0
               errors := errors.push s!"Uninitialized SMEM read at pc={pcI} ({op}): byte offset {uOff} not written before load"
             else if !readTouched.isEmpty then
-              for (rLo, rHi) in extractContiguousRanges 0 readTouched.size readTouched 4 do
-                if barrierOps.size < 64 then
-                  barrierOps := barrierOps.push (.readRange siteWarpIdx rLo rHi)
+              let rgs := extractContiguousRanges 0 readTouched.size readTouched 5
+              if rgs.size > 4 then barrierTruncated := true
+              else
+                for (rLo, rHi) in rgs do
+                  if barrierOps.size < 64 then
+                    barrierOps := barrierOps.push (.readRange siteWarpIdx rLo rHi)
+                  else
+                    barrierTruncated := true
 
       let bcf := worstWay ≤ 1
       let addrs0 : Array Nat :=
@@ -1674,7 +1701,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
   let verifiedBarrierOps : List BarrierOp :=
     let opsL := barrierOps.toList
     let hasRead := opsL.any (fun o => match o with | .readRange _ _ _ => true | _ => false)
-    if !unknownStoreSeen && smemUninitReads == 0 && hasRead && checkBarrierProgSafe maxLegalWarps opsL then opsL else []
+    if !barrierTruncated && !unknownStoreSeen && smemUninitReads == 0 && hasRead && checkBarrierProgSafe maxLegalWarps opsL then opsL else []
 
   return {
     name := k.name, arch := arch, ptxLines := k.rawLines.size,

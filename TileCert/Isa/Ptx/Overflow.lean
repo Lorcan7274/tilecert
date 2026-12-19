@@ -363,7 +363,7 @@ private def stepPtxShift (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
           | some baseM =>
               let (aId, ir1) := matPtxIrOp st1.ir constArgs ntidX ntidY inst.srcs[0]!
               let (dId, ir2) := ir1.intern dst
-              let ir3 := if 0 ≤ baseM.range.lo then ir2.push (.shrNatConst dId aId kSh) else ir2.push (.kill dId)
+              let ir3 := if baseM.range.fitsU32 then ir2.push (.shrNatConst dId aId kSh) else ir2.push (.kill dId)
               { st1.setReg dst {
                 range := IntRange.shrNatConst baseM.range kSh,
                 paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
@@ -409,7 +409,7 @@ private def stepPtxDivRem (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
         let (aId, ir1) := matPtxIrOp st1.ir constArgs ntidX ntidY inst.srcs[0]!
         let (dId, ir2) := ir1.intern dst
         let mVal := dM.range.lo.toNat
-        let ir3 := if 0 ≤ aM.range.lo && 0 < mVal then ir2.push (.modConst dId aId mVal) else ir2.push (.kill dId)
+        let ir3 := if aM.range.fitsU32 && 0 < mVal then ir2.push (.modConst dId aId mVal) else ir2.push (.kill dId)
         { st1.setReg dst {
           range := IntRange.modConstNonneg aM.range mVal,
           paramNames := aM.paramNames, usesGrid := aM.usesGrid
@@ -497,13 +497,13 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
                 let mask := m1.range.lo.toNat
                 let (aId, ir1) := matPtxIrOp st.ir constArgs ntidX ntidY inst.srcs[0]!
                 let (dId, ir2) := ir1.intern dst
-                let ir3 := if 0 ≤ m0.range.lo then ir2.push (.andMask dId aId mask) else ir2.push (.kill dId)
+                let ir3 := if m0.range.fitsU32 then ir2.push (.andMask dId aId mask) else ir2.push (.kill dId)
                 { st.setReg dst { range := IntRange.andMaskNonneg m0.range mask, paramNames := m0.paramNames, usesGrid := m0.usesGrid } with ir := ir3 }
               else if isConstMeta m0 && m0.range.lo ≥ 0 then
                 let mask := m0.range.lo.toNat
                 let (aId, ir1) := matPtxIrOp st.ir constArgs ntidX ntidY inst.srcs[1]!
                 let (dId, ir2) := ir1.intern dst
-                let ir3 := if 0 ≤ m1.range.lo then ir2.push (.andMask dId aId mask) else ir2.push (.kill dId)
+                let ir3 := if m1.range.fitsU32 then ir2.push (.andMask dId aId mask) else ir2.push (.kill dId)
                 { st.setReg dst { range := IntRange.andMaskNonneg m1.range mask, paramNames := m1.paramNames, usesGrid := m1.usesGrid } with ir := ir3 }
               else st.killReg dst
           | _, _ => st.killReg dst

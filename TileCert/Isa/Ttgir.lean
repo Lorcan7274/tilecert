@@ -1151,7 +1151,7 @@ def ttgirModuleResultToJson (r : TtgirModuleResult) (sourceName : String := "") 
   let ovJson := "[" ++ String.intercalate "," (r.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
   let conflictAllocs := r.sharedAllocs.foldl (fun acc s => if !s.bcf then acc + 1 else acc) 0
   let boundaryJson := jsonVerificationBoundary
-    ["ttgir_shared_encoding_valid", "ttgir_shared_bank_conflicts", "tmem_alloc_bounds", "address_sink_int_range_bounds"]
+    ["ttgir_shared_encoding_valid", "ttgir_canonical_col0_b128_bank_conflicts", "tmem_alloc_bounds", "address_sink_int_range_bounds"]
     ["parametric_int32_offset_overflow"]
   "{" ++ String.intercalate "," [
     "\"verifier\":\"tilecert-lean\"",

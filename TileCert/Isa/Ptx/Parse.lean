@@ -294,8 +294,15 @@ def parsePtxLocDirective? (ln : String) : Option (Nat × Nat × List (Nat × Nat
         some (fid, lineNo, inlined)
     | _, _ => none
 
+/-- True only for genuine CTA-wide synchronizing barriers (`bar.sync`, `barrier.sync`,
+    `barrier.cta.sync`). Explicitly excludes non-blocking `bar.arrive` and per-thread/warp
+    `cp.async.wait_group`/`wait_all`, which do NOT synchronize other warps in the CTA. -/
+def isCtaBarrierOpcode (op : String) : Bool :=
+  op.startsWith "bar.sync" || op.startsWith "barrier.sync" || op.startsWith "barrier.cta.sync"
+
+/-- Any barrier or async-wait opcode that inhibits compiler instruction fusion across it. -/
 def isBarrierOpcode (op : String) : Bool :=
-  op.startsWith "bar.sync" || op.startsWith "barrier.sync" ||
+  isCtaBarrierOpcode op ||
   op.startsWith "bar.arrive" || op.startsWith "barrier.arrive" ||
   op.startsWith "cp.async.wait_all" || op.startsWith "cp.async.wait_group"
 

@@ -407,7 +407,7 @@ private def stepAmdShift (st0 : AmdOvState) (ins : RawAmdInst) (dstRng : AmdRegR
                 }
                 let (aId, ir1) := matAmdIrOp st2.ir valTok
                 let (dId, ir2) := ir1.intern dst
-                let ir3 := if 0 ≤ baseM.range.lo then ir2.push (.shrNatConst dId aId shM.range.lo.toNat) else killAmdIr ir2 dst
+                let ir3 := if baseM.range.fitsU32 then ir2.push (.shrNatConst dId aId shM.range.lo.toNat) else killAmdIr ir2 dst
                 { st2 with env := st2.env.insert dst mRes, ir := ir3 }
             | none => { st2 with env := st2.env.erase dst, ir := killAmdIr st2.ir dst }
           else
@@ -458,13 +458,13 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
               let mask := m1.range.lo.toNat
               let (aId, ir1) := matAmdIrOp st.ir ops[1]!
               let (dId, ir2) := ir1.intern dst
-              let ir3 := if 0 ≤ m0.range.lo then ir2.push (.andMask dId aId mask) else killAmdIr ir2 dst
+              let ir3 := if m0.range.fitsU32 then ir2.push (.andMask dId aId mask) else killAmdIr ir2 dst
               { st with env := st.env.insert dst { range := IntRange.andMaskNonneg m0.range mask, paramNames := m0.paramNames, usesGrid := m0.usesGrid }, ir := ir3 }
             else if isConstAmdMeta m0 && m0.range.lo ≥ 0 then
               let mask := m0.range.lo.toNat
               let (aId, ir1) := matAmdIrOp st.ir ops[2]!
               let (dId, ir2) := ir1.intern dst
-              let ir3 := if 0 ≤ m1.range.lo then ir2.push (.andMask dId aId mask) else killAmdIr ir2 dst
+              let ir3 := if m1.range.fitsU32 then ir2.push (.andMask dId aId mask) else killAmdIr ir2 dst
               { st with env := st.env.insert dst { range := IntRange.andMaskNonneg m1.range mask, paramNames := m1.paramNames, usesGrid := m1.usesGrid }, ir := ir3 }
             else { st with env := st.env.erase dst, ir := killAmdIr st.ir dst }
         | _, _ => { st with env := st.env.erase dst, ir := killAmdIr st.ir dst }
