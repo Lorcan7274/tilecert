@@ -222,7 +222,7 @@ private def printUsage : IO Unit := do
   IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
-  IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--suggest-fix] [--emit-cert Out.lean]"
+  IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--no-check-overflow] [--suggest-fix] [--emit-cert Out.lean]"
 
 private def readTextFileSafe (path : String) : IO (Except String String) := do
   try
@@ -2093,6 +2093,7 @@ private def cmdAuditTtgir (args : List String) : IO UInt32 := do
   let mut jsonMode := false
   let mut sarifMode := false
   let mut suggestFix := false
+  let mut checkOverflow := true
   let mut certOut : Option String := none
   let mut rest := args
   while !rest.isEmpty do
@@ -2107,6 +2108,8 @@ private def cmdAuditTtgir (args : List String) : IO UInt32 := do
     | "--format" :: "json" :: tl => jsonMode := true; rest := tl
     | "--format" :: v :: _ => IO.eprintln s!"ERROR: unknown --format '{v}' (expected json|sarif)"; return 2
     | "--suggest-fix" :: tl => suggestFix := true; rest := tl
+    | "--check-overflow" :: tl => checkOverflow := true; rest := tl
+    | "--no-check-overflow" :: tl => checkOverflow := false; rest := tl
     | "--emit-cert" :: v :: tl => certOut := some v; rest := tl
     | [tok] =>
         if tok == "--arch" || tok == "--format" || tok == "--emit-cert" then
@@ -2124,7 +2127,7 @@ private def cmdAuditTtgir (args : List String) : IO UInt32 := do
   let (srcName, text) ← match ← readAuditInputSafe filePath with
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-  let res := auditTtgirText text arch
+  let res := auditTtgirText text arch checkOverflow
   if let some cp := certOut then
     if let .error e := ← writeFileSafe cp (emitTtgirCertLean res srcName) then
       IO.eprintln s!"ERROR: {e}"; return 2
@@ -2142,9 +2145,13 @@ private def cmdAuditTtgir (args : List String) : IO UInt32 := do
     for t in res.tmemAllocs do
       if !t.valid then
         findings := findings ++ [{ ruleId := "tilecert/tmem-error", level := "error", message := s!"{t.kernelName}: invalid TMEM alloc {t.encName} shape={t.shape} cols={t.requiredCols}", uri := srcName, line := t.lineNo }]
+    for ov in res.overflowFindings do
+      let lvl := if ov.proved then "error" else "warning"
+      findings := findings ++ [{ ruleId := ov.kind.sarifRuleId, level := lvl, message := s!"{ov.kind.tag} line {ov.pc}: {ov.detail}", uri := srcName, line := ov.sourceLine.getD ov.pc }]
     for e in res.errors do
-      let rid := if (e.splitOn "TMEM").length > 1 then "tilecert/tmem-error" else "tilecert/bounds-violation"
-      findings := findings ++ [{ ruleId := rid, level := "error", message := e, uri := srcName, line := 1 }]
+      if !(e.startsWith "INT32-OFFSET-OVERFLOW" || e.startsWith "SHIFT-UB" || e.startsWith "DIV-BY-ZERO") then
+        let rid := if (e.splitOn "TMEM").length > 1 then "tilecert/tmem-error" else "tilecert/bounds-violation"
+        findings := findings ++ [{ ruleId := rid, level := "error", message := e, uri := srcName, line := 1 }]
     IO.println (emitSarifJson findings)
   else if jsonMode then
     let baseJson := ttgirModuleResultToJson res srcName

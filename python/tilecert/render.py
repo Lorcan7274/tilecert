@@ -363,6 +363,9 @@ def _print_lean_summary(
                 + (f" -> FIX: {fx}" if fx else ""),
                 file=stream,
             )
+        for w in json_obj.get("warnings") or []:
+            if isinstance(w, str) and w.startswith(("INT32-OFFSET-OVERFLOW", "SHIFT-UB", "DIV-BY-ZERO")):
+                print(f"  WARN [LINT]: {w}", file=stream)
         for e in errs:
             print(f"  ERROR: {e}", file=stream)
         return n_err, n_conf, n_fix

@@ -697,3 +697,155 @@ def test_hardening_ptx_reg_reuse_and_mul_hi_pairing_and_sass_imad_hi(tmp_path: P
     rc3, doc3 = _run_sass_overflow(sass_pair, tmp_path, name="sass_pair.sass")
     assert rc3 == 0
     assert doc3["kernels"][0]["overflow_findings"] == []
+
+
+# ---------------------------------------------------------------------------
+# Multi-warp Barrier / SMEM Initialization Soundness Certificates
+# ---------------------------------------------------------------------------
+
+
+def test_emit_cert_multi_warp_barrier_init_soundness(tmp_path: Path, verify_lean_cert):
+    """2-warp PTX kernel writing sh[tid.x] -> bar.sync 0 -> warp 0 reading sh[tid.x + 32]
+    verifies with 0 uninit errors and emits a kernel-checkable AllBarrierReadsInitialized theorem."""
+    ptx = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry multi_warp_bar_cert(.param .u64 p_out) {
+    .shared .align 16 .b8 sh[256];
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    mov.u32 %r3, sh;
+    add.s32 %r4, %r3, %r2;
+    st.shared.u32 [%r4], %r1;
+    bar.sync 0;
+    add.s32 %r5, %r4, 128;
+    ld.shared.u32 %r6, [%r5];
+    st.global.u32 [%rd1], %r6;
+    ret;
+}
+"""
+    p = tmp_path / "bar_cert.ptx"
+    cert = tmp_path / "bar_cert.lean"
+    p.write_text(ptx, encoding="utf-8")
+    r = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p), "--arch", "sm_90a", "--assume", "ntid.x=64", "--emit-cert", str(cert), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 0, f"stderr={r.stderr}\nstdout={r.stdout}"
+    doc = json.loads(r.stdout)
+    assert doc["kernels"][0]["errors"] == []
+    cert_txt = verify_lean_cert(cert)
+    assert "AllBarrierReadsInitialized" in cert_txt
+    assert "checkBarrierProgSafe_sound" in cert_txt
+
+
+# ---------------------------------------------------------------------------
+# Triton .ttgir Address-Sink Overflow, Shift-UB, Div-by-Zero & Certificates
+# ---------------------------------------------------------------------------
+
+
+def _run_ttgir(ttgir_text: str, tmp_path: Path, extra_args: list[str] | None = None, name: str = "test.ttgir"):
+    p = tmp_path / name
+    p.write_text(ttgir_text, encoding="utf-8")
+    cmd = [str(LEAN_CLI), "audit-ttgir", str(p), "--arch", "sm_90a", "--json"]
+    if extra_args:
+        cmd += extra_args
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert r.stdout.strip().startswith("{"), f"non-JSON stdout (rc={r.returncode}):\n{r.stdout}\n{r.stderr}"
+    return r.returncode, json.loads(r.stdout)
+
+
+def test_ttgir_int32_overflow_shift_ub_div0_and_safe_widening(tmp_path: Path, verify_lean_cert):
+    """Triton .ttgir flags 32-bit pid*stride -> tt.addptr wrap, proved shift UB, proved div0;
+    safe 64-bit extsi->muli & masked/non-address ops stay clean; --emit-cert proves AllAddrChecksSafe."""
+    # 1. Classic Triton 32-bit pid * stride -> tt.splat -> tt.addptr warning + SARIF + --no-check-overflow
+    ttgir_warn = """\
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func public @triton_i32_wrap(%ptr: !tt.ptr<bf16>, %stride: i32) {
+    %pid = tt.get_program_id x : i32
+    %off = arith.muli %pid, %stride : i32
+    %rng = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    %splat = tt.splat %off : i32 -> tensor<128xi32>
+    %idx = arith.addi %splat, %rng : tensor<128xi32>
+    %ptrs = tt.addptr %ptr, %idx : tensor<128x!tt.ptr<bf16>>, tensor<128xi32>
+    %v = tt.load %ptrs : tensor<128x!tt.ptr<bf16>>
+    tt.return
+  }
+}
+"""
+    rc_w, doc_w = _run_ttgir(ttgir_warn, tmp_path, name="warn.ttgir")
+    assert rc_w == 0
+    assert len(doc_w["overflow_findings"]) == 1
+    assert doc_w["overflow_findings"][0]["kind"] == "INT32-OFFSET-OVERFLOW"
+    assert doc_w["overflow_findings"][0]["proved"] is False
+    assert any("INT32-OFFSET-OVERFLOW" in w for w in doc_w["warnings"])
+
+    # SARIF rule ID + opt-out check
+    rs = subprocess.run(
+        [str(LEAN_CLI), "audit-ttgir", str(tmp_path / "warn.ttgir"), "--arch", "sm_90a", "--format", "sarif"],
+        capture_output=True, text=True, check=False,
+    )
+    sarif = json.loads(rs.stdout)
+    assert "tilecert/int32-offset-overflow" in [res["ruleId"] for res in sarif["runs"][0]["results"]]
+
+    rc_off, doc_off = _run_ttgir(ttgir_warn, tmp_path, extra_args=["--no-check-overflow"], name="warn_off.ttgir")
+    assert rc_off == 0
+    assert doc_off["overflow_findings"] == []
+
+    # 2. Concrete provable 32-bit overflow + shift UB + div0 -> rc=1 PROVED errors
+    ttgir_proved = """\
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func public @triton_proved(%ptr: !tt.ptr<f32>) {
+    %c65536 = arith.constant 65536 : i32
+    %c32 = arith.constant 32 : i32
+    %c0 = arith.constant 0 : i32
+    %big = arith.muli %c65536, %c65536 : i32
+    %ext = arith.extsi %big : i32 to i64
+    %sh = arith.shli %c65536, %c32 : i32
+    %dv = arith.divsi %sh, %c0 : i32
+    %dv64 = arith.extsi %dv : i32 to i64
+    %tot = arith.addi %ext, %dv64 : i64
+    %p = tt.addptr %ptr, %tot : !tt.ptr<f32>, i64
+    %v = tt.load %p : !tt.ptr<f32>
+    tt.return
+  }
+}
+"""
+    rc_p, doc_p = _run_ttgir(ttgir_proved, tmp_path, name="proved.ttgir")
+    assert rc_p == 1
+    kinds = {(ov["kind"], ov["proved"]) for ov in doc_p["overflow_findings"]}
+    assert ("INT32-OFFSET-OVERFLOW", True) in kinds
+    assert ("SHIFT-UB", True) in kinds
+    assert ("DIV-BY-ZERO", True) in kinds
+
+    # 3. Safe 64-bit widening + bounded make_range + non-address hash -> 0 findings + kernel-checked cert!
+    ttgir_safe = """\
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func public @triton_safe(%ptr: !tt.ptr<f32>, %stride: i32) {
+    %pid = tt.get_program_id x : i32
+    %pid64 = arith.extsi %pid : i32 to i64
+    %s64 = arith.extsi %stride : i32 to i64
+    %off64 = arith.muli %pid64, %s64 : i64
+    %rng = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    %c2 = arith.constant 2 : i32
+    %scaled = arith.shli %rng, %c2 : tensor<128xi32>
+    %p1 = tt.addptr %ptr, %off64 : !tt.ptr<f32>, i64
+    %p2 = tt.addptr %p1, %scaled : tensor<128x!tt.ptr<f32>>, tensor<128xi32>
+    %c33 = arith.constant 33 : i32
+    %hash = arith.shli %pid, %c33 : i32
+    tt.store %p2, %hash : tensor<128x!tt.ptr<f32>>
+    tt.return
+  }
+}
+"""
+    cert = tmp_path / "ttgir_safe_cert.lean"
+    rc_ok, doc_ok = _run_ttgir(ttgir_safe, tmp_path, extra_args=["--emit-cert", str(cert)], name="safe.ttgir")
+    assert rc_ok == 0
+    assert doc_ok["overflow_findings"] == []
+    cert_txt = verify_lean_cert(cert)
+    assert "AllAddrChecksSafe" in cert_txt
+    assert "checkAddrProgSafe_sound" in cert_txt

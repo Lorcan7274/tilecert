@@ -236,6 +236,7 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
       (match ps.accessWidth with | .b8 | .b16 | .b32 | .b64 | .b128 => true | _ => false)
   let hasOverflowBounds := ks.any fun k => !k.verifiedAddressBounds.isEmpty
   let hasAddrIr := ks.any fun k => !k.verifiedAddrIr.isEmpty
+  let hasBarrierCert := ks.any fun k => !k.verifiedBarrierOps.isEmpty
   let mut lines : Array String := #[
     "import TileCert.Hardware.BankModel",
     "import TileCert.Hardware.Parametric",
@@ -245,6 +246,8 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
     lines := lines.push "import TileCert.Hardware.IntRangeModel"
   if hasAddrIr then
     lines := lines.push "import TileCert.Isa.OverflowSoundness"
+  if hasBarrierCert then
+    lines := lines.push "import TileCert.Isa.BarrierSoundness"
   if hasBvCert then
     lines := lines.push "import Std.Tactic.BVDecide"
   lines := lines ++ #[
@@ -538,6 +541,8 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
       lines := lines ++ emitVerifiedBoundsCertLines kIdx kTag "NVPTX" k.verifiedAddressBounds maxCertSites
     if !k.verifiedAddrIr.isEmpty then
       lines := lines ++ emitAddrIrCertLines kIdx kTag "NVPTX" k.verifiedAddrIr
+    if !k.verifiedBarrierOps.isEmpty then
+      lines := lines ++ emitBarrierCertLines kIdx kTag "NVPTX" k.verifiedBarrierNumWarps k.verifiedBarrierOps
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.Ptx"
   return String.intercalate "\n" lines.toList ++ "\n"

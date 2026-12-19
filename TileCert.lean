@@ -31,4 +31,5 @@ import TileCert.Isa.PtxIsa
 import TileCert.Isa.SassIsa
 import TileCert.Isa.Ttgir
 import TileCert.Isa.OverflowSoundness
+import TileCert.Isa.BarrierSoundness
 import TileCert.Isa.Soundness

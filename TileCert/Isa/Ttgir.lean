@@ -27,6 +27,7 @@ import TileCert.Hardware.AmdLdsModel
 import TileCert.Hardware.LinearLayout
 import TileCert.Hardware.TmemModel
 import TileCert.Isa.Common
+import TileCert.Isa.TtgirOverflow
 
 namespace TileCert.Isa.Ttgir
 
@@ -771,6 +772,9 @@ structure TtgirModuleResult where
   totalTmemCols   : Nat
   errors          : Array String
   warnings        : Array String
+  overflowFindings : Array IsaOverflowFinding := #[]
+  verifiedAddressBounds : Array VerifiedAddressBound := #[]
+  verifiedAddrIr  : List AddrIrInstr := []
   deriving Repr
 
 /-- Extract kernel name from `tt.func ... @name(`. -/
@@ -840,7 +844,7 @@ private def extractLocalDeallocArg? (ln : String) : Option String :=
         if tok.startsWith "%" then some tok else none
 
 /-- Audit an entire Triton / Gluon `.ttgir` MLIR file natively in Lean 4 (zero Python). -/
-def auditTtgirText (ttgir : String) (archOpt : String := "auto") : TtgirModuleResult := Id.run do
+def auditTtgirText (ttgir : String) (archOpt : String := "auto") (checkOverflow : Bool := true) : TtgirModuleResult := Id.run do
   let target : TtgirTarget :=
     if archOpt.isEmpty || archOpt.toLower == "auto" then
       (detectModuleTarget? ttgir).getD .nvidiaSm100
@@ -995,13 +999,21 @@ def auditTtgirText (ttgir : String) (archOpt : String := "auto") : TtgirModuleRe
       if !tmemAllocTwoCtas.contains mtc then
         errors := errors.push s!"ttng.tc_gen5_mma two_ctas={mtc} has no matching ttng.tmem_alloc with twoCTAs={mtc}"
 
+  let (ovFindings, ovBounds, ovAddrIr) : Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr :=
+    if checkOverflow then auditTtgirAddressOverflowFull ttgir else (#[], #[], [])
+  for ov in ovFindings do
+    let msg := s!"{ov.kind.tag} line {ov.pc}: {ov.detail}"
+    if ov.proved then errors := errors.push msg
+    else warnings := warnings.push msg
+
   return {
     arch := target.toArchString, target := target, kernels := kernels,
     sharedAllocs := sharedAllocs, tmemAllocs := tmemAllocs,
     localLoadOps := localLoads, localStoreOps := localStores,
     tmemLoadOps := tmemLoads, tmemStoreOps := tmemStores, tcgen5MmaOps := tcgen5Mmas,
     totalSmemBytes := totalSmemBytes, totalTmemCols := totalTmemCols,
-    errors := errors, warnings := warnings
+    errors := errors, warnings := warnings,
+    overflowFindings := ovFindings, verifiedAddressBounds := ovBounds, verifiedAddrIr := ovAddrIr
   }
 
 /-- Format a `List Nat` in Python/Gluon list syntax `[1, 0]`. -/
@@ -1136,10 +1148,11 @@ def ttgirModuleResultToJson (r : TtgirModuleResult) (sourceName : String := "") 
   let tmJson := "[" ++ String.intercalate "," (r.tmemAllocs.toList.map tmemAllocToJson) ++ "]"
   let errsJson := jsonStrList r.errors.toList
   let warnsJson := jsonStrList r.warnings.toList
+  let ovJson := "[" ++ String.intercalate "," (r.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
   let conflictAllocs := r.sharedAllocs.foldl (fun acc s => if !s.bcf then acc + 1 else acc) 0
   let boundaryJson := jsonVerificationBoundary
-    ["ttgir_shared_encoding_valid", "ttgir_shared_bank_conflicts", "tmem_alloc_bounds"]
-    []
+    ["ttgir_shared_encoding_valid", "ttgir_shared_bank_conflicts", "tmem_alloc_bounds", "address_sink_int_range_bounds"]
+    ["parametric_int32_offset_overflow"]
   "{" ++ String.intercalate "," [
     "\"verifier\":\"tilecert-lean\"",
     "\"isa\":\"ttgir\"",
@@ -1162,6 +1175,7 @@ def ttgirModuleResultToJson (r : TtgirModuleResult) (sourceName : String := "") 
     s!"\"tcgen5_mma_ops\":{r.tcgen5MmaOps}",
     s!"\"total_smem_bytes\":{r.totalSmemBytes}",
     s!"\"total_tmem_cols\":{r.totalTmemCols}",
+    s!"\"overflow_findings\":{ovJson}",
     s!"\"errors\":{errsJson}",
     s!"\"warnings\":{warnsJson}"
   ] ++ "}"
@@ -1196,8 +1210,11 @@ def emitTtgirCertLean (r : TtgirModuleResult) (sourceName : String := "module.tt
     "  Check independently via: lake env lean <this_file.lean>",
     "-/",
     "import TileCert.Isa.Ttgir",
+    if !r.verifiedAddressBounds.isEmpty then "import TileCert.Hardware.IntRangeModel" else "",
+    if !r.verifiedAddrIr.isEmpty then "import TileCert.Isa.OverflowSoundness" else "",
     "",
     "open TileCert.Isa.Ttgir",
+    "open TileCert.Isa",
     "open TileCert.Hardware",
     "",
     "set_option maxRecDepth 4096",
@@ -1241,6 +1258,11 @@ def emitTtgirCertLean (r : TtgirModuleResult) (sourceName : String := "module.tt
       lines := lines.push s!"    ttgirTmemEncValid {targetToLeanExpr r.target} {encExpr} {allocRows} {allocCols} {t.elemBits} :="
       lines := lines.push s!"  checkTtgirTmemEncValid_sound {targetToLeanExpr r.target} {encExpr} {allocRows} {allocCols} {t.elemBits} (by decide)"
       lines := lines.push ""
+
+  if !r.verifiedAddressBounds.isEmpty then
+    lines := lines ++ emitVerifiedBoundsCertLines 0 "ttgir" "TTGIR" r.verifiedAddressBounds 16
+  if !r.verifiedAddrIr.isEmpty then
+    lines := lines ++ emitAddrIrCertLines 0 "ttgir" "TTGIR" r.verifiedAddrIr
 
   return String.intercalate "\n" lines.toList
 

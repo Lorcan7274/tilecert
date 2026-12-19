@@ -115,7 +115,7 @@ def _run_lean_audit(
             fl.append("--first-party-only")
         if check_global and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--check-global")
-        if not check_overflow and subcmd in ("audit-ptx", "audit-sass", "audit-amdgpu"):
+        if not check_overflow and subcmd in ("audit-ptx", "audit-sass", "audit-amdgpu", "audit-ttgir"):
             fl.append("--no-check-overflow")
         if strict and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--strict")
