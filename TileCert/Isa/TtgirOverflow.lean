@@ -19,6 +19,7 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 import TileCert.Hardware.IntRangeModel
 import TileCert.Isa.Common
+import TileCert.Isa.OverflowCommon
 import TileCert.Isa.OverflowSoundness
 
 namespace TileCert.Isa.Ttgir
@@ -199,92 +200,57 @@ private def parseMakeRange? (rhs : String) : Option (Int × Int) :=
   | some s, some e => if s < e then some (s, e) else none
   | _, _ => none
 
-private structure TtgirOvMeta where
-  range      : IntRange
-  paramNames : List String := []
-  usesGrid   : Bool := false
-  mul32Depth : Nat := 0
-  mulByParam : Bool := false
-  bitWidth   : Nat := 32
-  srcLine    : Nat := 0
-  srcOp      : String := ""
-  deriving Repr
+private def ttgirDiagCfg : OvDiagCfg := {
+  gridLabel := "program_id",
+  lineOrigin := true,
+  widenVerb := "feeds",
+  widenAdvice := "cast to tl.int64 before multiplying"
+}
 
 private structure TtgirOvState where
-  env            : Std.HashMap String TtgirOvMeta := {}
-  findings       : Array IsaOverflowFinding := #[]
-  verifiedBounds : Array VerifiedAddressBound := #[]
-  seenKeys       : Std.HashSet (Nat × Nat) := {}
-  ir             : AddrIrBuilder := {}
-  bestFinalIr    : List AddrIrInstr := []
+  env         : Std.HashMap String OvMeta := {}
+  acc         : OvAccum := {}
+  bestFinalIr : List AddrIrInstr := []
 
 private def TtgirOvState.killSsa (st : TtgirOvState) (dst : String) : TtgirOvState :=
-  let ir1 := match st.ir.regIds[dst]? with
-    | some dId => st.ir.push (.kill dId)
-    | none     => st.ir
-  { st with env := st.env.erase dst, ir := ir1 }
+  let ir1 := match st.acc.ir.regIds[dst]? with
+    | some dId => st.acc.ir.push (.kill dId)
+    | none     => st.acc.ir
+  { st with env := st.env.erase dst, acc := { st.acc with ir := ir1 } }
 
-private def isConstTtgirMeta (m : TtgirOvMeta) : Bool :=
-  m.range.lo == m.range.hi && m.paramNames.isEmpty && !m.usesGrid
-
-private def mergeTtgirParams (a b : List String) : List String :=
-  b.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) a
-
-private def TtgirOvState.recordFinding (st : TtgirOvState) (lineNo ktag : Nat) (op : String)
+private def TtgirOvState.recordFinding (st : TtgirOvState) (lineNo : Nat) (op : String)
     (kind : OverflowFindingKind) (proved : Bool) (detail : String) : TtgirOvState :=
-  if st.seenKeys.contains (lineNo, ktag) then st
-  else
-    { st with
-      findings := st.findings.push { pc := lineNo, opcode := op, kind, proved, detail, sourceFile := none, sourceLine := some lineNo },
-      seenKeys := st.seenKeys.insert (lineNo, ktag) }
+  { st with acc := st.acc.recordFinding lineNo op kind proved detail none (some lineNo) }
 
 private def TtgirOvState.recordBound (st : TtgirOvState) (lineNo : Nat) (op : String)
     (kind : VerifiedBoundKind) (lo hi : Int) : TtgirOvState :=
-  { st with verifiedBounds := st.verifiedBounds.push { pc := lineNo, opcode := op, kind, lo, hi } }
+  { st with acc := st.acc.recordBound lineNo op kind lo hi }
 
 private def TtgirOvState.checkWidening (st : TtgirOvState) (lineNo : Nat) (op : String)
-    (isU : Bool) (mIn : TtgirOvMeta) (srcSsa : String) : TtgirOvState :=
+    (isU : Bool) (mIn : OvMeta) (srcSsa : String) : TtgirOvState :=
   let fits := if isU then mIn.range.fitsU32 else mIn.range.fitsS32
-  let st1 :=
+  let (sId?, ir1) :=
     if fits && mIn.paramNames.isEmpty && !mIn.usesGrid then
-      let stB := st.recordBound lineNo op (if isU then .fitsU32 else .fitsS32) mIn.range.lo mIn.range.hi
-      let (sId, ir1) := stB.ir.intern srcSsa
-      { stB with ir := ir1.push (if isU then .checkFitsU32 sId else .checkFitsS32 sId) }
-    else st
-  if !fits && mIn.mul32Depth > 0 then
-    let concreteOverflow :=
-      mIn.paramNames.isEmpty && !mIn.usesGrid &&
-      (if isU then U32_MAX < mIn.range.hi else (mIn.range.lo < S32_MIN || S32_MAX < mIn.range.hi))
-    let paramProductRisk :=
-      mIn.mulByParam && (mIn.mul32Depth ≥ 2 || mIn.usesGrid || mIn.paramNames.length ≥ 2)
-    if concreteOverflow then
-      let detail := s!"provable 32-bit offset overflow at `{op}`: exact range [{mIn.range.lo}, {mIn.range.hi}] wraps {if isU then "u32" else "s32"} (origin line {mIn.srcLine} `{mIn.srcOp}`)"
-      st1.recordFinding lineNo 0 op .int32OffsetOverflow true detail
-    else if paramProductRisk then
-      let syms := (if mIn.usesGrid then ["program_id"] else []) ++ mIn.paramNames
-      let exprDesc := String.intercalate " * " syms
-      let lim := if isU then "2^32" else "2^31"
-      let detail := s!"32-bit `{mIn.srcOp}` (line {mIn.srcLine}) feeds `{op}`: wraps {if isU then "u32" else "s32"} when ({exprDesc}) >= {lim}; cast to tl.int64 before multiplying"
-      st1.recordFinding lineNo 0 op .int32OffsetOverflow false detail
-    else st1
-  else st1
+      let (id, ir') := st.acc.ir.intern srcSsa
+      (some id, ir')
+    else (none, st.acc.ir)
+  let acc0 := { st.acc with ir := ir1 }
+  { st with acc := acc0.checkWidening ttgirDiagCfg lineNo op isU mIn none (some lineNo) true sId? }
 
 private def stepTtgirOvInst (st : TtgirOvState) (ins : RawTtgirInst) : TtgirOvState :=
   let op := ins.opName
   let ln := ins.lineNo
   if op == "tt.func" then
-    -- Strictly isolate per-function SSA state so `%0`/`%arg0` in function B can never
-    -- inherit ranges or IR bindings from function A.
-    let prevIr := st.ir.finalize
+    let prevIr := st.acc.ir.finalize
     let bestIr := if st.bestFinalIr.isEmpty then prevIr else st.bestFinalIr
-    let stReset : TtgirOvState := { st with env := {}, ir := {}, bestFinalIr := bestIr }
+    let stReset : TtgirOvState := { st with env := {}, acc := { st.acc with ir := {} }, bestFinalIr := bestIr }
     let args := parseFuncIntArgs ins.rhs
-    args.foldl (fun acc (nm, bw) =>
+    args.foldl (fun accSt (nm, bw) =>
       let rng := if bw == 64 then IntRange.s64Full else IntRange.s32Full
-      let (id, ir1) := acc.ir.intern nm
-      { acc with
-        env := acc.env.insert nm { range := rng, paramNames := [nm], bitWidth := bw },
-        ir := ir1.push (.movParam id rng.lo rng.hi) }) stReset
+      let (id, ir1) := accSt.acc.ir.intern nm
+      { accSt with
+        env := accSt.env.insert nm { range := rng, paramNames := [nm], bitWidth := bw },
+        acc := { accSt.acc with ir := ir1.push (.movParam id rng.lo rng.hi) } }) stReset
   else if op == "tt.addptr" && ins.operands.size ≥ 2 then
     let offSsa := ins.operands[1]!
     let offTyWidth :=
@@ -301,11 +267,10 @@ private def stepTtgirOvInst (st : TtgirOvState) (ins : RawTtgirInst) : TtgirOvSt
       | none => st
     else st
   else if op == "tt.make_tensor_ptr" && ins.operands.size ≥ 2 then
-    -- Check any 32-bit offset/stride operands feeding `tt.make_tensor_ptr`.
-    let stChecked := (ins.operands.extract 1 ins.operands.size).foldl (fun acc ssa =>
-      match acc.env[ssa]? with
-      | some m => if m.bitWidth == 32 then acc.checkWidening ln op false m ssa else acc
-      | none   => acc) st
+    let stChecked := (ins.operands.extract 1 ins.operands.size).foldl (fun accSt ssa =>
+      match accSt.env[ssa]? with
+      | some m => if m.bitWidth == 32 then accSt.checkWidening ln op false m ssa else accSt
+      | none   => accSt) st
     match ins.defSsa? with
     | some dst => stChecked.killSsa dst
     | none     => stChecked
@@ -313,208 +278,170 @@ private def stepTtgirOvInst (st : TtgirOvState) (ins : RawTtgirInst) : TtgirOvSt
   | none => st
   | some dst =>
       let bw := mlirTypeBitWidth ins.rhs
-      -- 1. Constants
       if op == "arith.constant" then
         match parseArithConstant? ins.rhs with
         | some c =>
-            let (dId, ir1) := st.ir.intern dst
-            { st with env := st.env.insert dst { range := IntRange.const c, bitWidth := bw }, ir := ir1.push (.movConst dId c) }
+            let (dId, ir1) := st.acc.ir.intern dst
+            { st with
+              env := st.env.insert dst { range := IntRange.const c, bitWidth := bw },
+              acc := { st.acc with ir := ir1.push (.movConst dId c) } }
         | none => st.killSsa dst
-      -- 2. `tt.get_program_id`
       else if op == "tt.get_program_id" then
-        let (dId, ir1) := st.ir.intern dst
+        let (dId, ir1) := st.acc.ir.intern dst
         { st with
           env := st.env.insert dst { range := IntRange.u32Full, usesGrid := true, bitWidth := 32 },
-          ir := ir1.push (.movParam dId 0 U32_MAX) }
-      -- 3. `tt.make_range {start = S, end = E}`
+          acc := { st.acc with ir := ir1.push (.movParam dId 0 U32_MAX) } }
       else if op == "tt.make_range" then
         match parseMakeRange? ins.rhs with
         | some (lo, hiExcl) =>
-            let (dId, ir1) := st.ir.intern dst
+            let (dId, ir1) := st.acc.ir.intern dst
             { st with
               env := st.env.insert dst { range := ⟨lo, hiExcl - 1⟩, bitWidth := 32 },
-              ir := ir1.push (.movParam dId lo (hiExcl - 1)) }
-        | none => st
-      -- 4. Transparent shape/layout wrappers (`tt.splat`, `tt.broadcast`, `tt.expand_dims`, `ttg.convert_layout`)
+              acc := { st.acc with ir := ir1.push (.movParam dId lo (hiExcl - 1)) } }
+        | none => st.killSsa dst
       else if (op == "tt.splat" || op == "tt.broadcast" || op == "tt.expand_dims" ||
                op == "ttg.convert_layout" || op == "triton_gpu.convert_layout") && ins.operands.size ≥ 1 then
         match st.env[ins.operands[0]!]? with
         | some m =>
-            let (sId, ir1) := st.ir.intern ins.operands[0]!
+            let (sId, ir1) := st.acc.ir.intern ins.operands[0]!
             let (dId, ir2) := ir1.intern dst
-            { st with env := st.env.insert dst m, ir := ir2.push (.movReg dId sId) }
-        | none => st
-      -- 5. Widening casts (`arith.extsi` / `arith.extui`)
+            { st with env := st.env.insert dst m, acc := { st.acc with ir := ir2.push (.movReg dId sId) } }
+        | none => st.killSsa dst
       else if (op == "arith.extsi" || op == "arith.extui") && ins.operands.size ≥ 1 then
         let src := ins.operands[0]!
         match st.env[src]? with
         | some mIn =>
             let isU := op == "arith.extui"
             let st1 := st.checkWidening ln op isU mIn src
-            let (sId, ir1) := st1.ir.intern src
+            let (sId, ir1) := st1.acc.ir.intern src
             let (dId, ir2) := ir1.intern dst
             { st1 with
               env := st1.env.insert dst { range := mIn.range, paramNames := mIn.paramNames, usesGrid := mIn.usesGrid, bitWidth := 64 },
-              ir := ir2.push (.movReg dId sId) }
-        | none => st
-      -- 6. Bitmask clamping (`arith.andi`)
+              acc := { st1.acc with ir := ir2.push (.movReg dId sId) } }
+        | none => st.killSsa dst
       else if op == "arith.andi" && ins.operands.size ≥ 2 then
         match st.env[ins.operands[0]!]?, st.env[ins.operands[1]!]? with
         | some m0, some m1 =>
-            if isConstTtgirMeta m1 && m1.range.lo ≥ 0 then
+            if m1.isConst && m1.range.lo ≥ 0 then
               let mask := m1.range.lo.toNat
-              let (aId, ir1) := st.ir.intern ins.operands[0]!
+              let (aId, ir1) := st.acc.ir.intern ins.operands[0]!
               let (dId, ir2) := ir1.intern dst
               let ir3 := if m0.range.fitsU32 then ir2.push (.andMask dId aId mask) else ir2.push (.kill dId)
               { st with
                 env := st.env.insert dst { range := IntRange.andMaskNonneg m0.range mask, paramNames := m0.paramNames, usesGrid := m0.usesGrid, bitWidth := bw },
-                ir := ir3 }
-            else if isConstTtgirMeta m0 && m0.range.lo ≥ 0 then
+                acc := { st.acc with ir := ir3 } }
+            else if m0.isConst && m0.range.lo ≥ 0 then
               let mask := m0.range.lo.toNat
-              let (aId, ir1) := st.ir.intern ins.operands[1]!
+              let (aId, ir1) := st.acc.ir.intern ins.operands[1]!
               let (dId, ir2) := ir1.intern dst
               let ir3 := if m1.range.fitsU32 then ir2.push (.andMask dId aId mask) else ir2.push (.kill dId)
               { st with
                 env := st.env.insert dst { range := IntRange.andMaskNonneg m1.range mask, paramNames := m1.paramNames, usesGrid := m1.usesGrid, bitWidth := bw },
-                ir := ir3 }
+                acc := { st.acc with ir := ir3 } }
             else st.killSsa dst
         | _, _ => st.killSsa dst
-      -- 7. Shifts (`arith.shli`, `arith.shrui`, `arith.shrsi`)
       else if (op == "arith.shli" || op == "arith.shrui" || op == "arith.shrsi") && ins.operands.size ≥ 2 then
         match st.env[ins.operands[1]!]? with
-        | none => st
+        | none => st.killSsa dst
         | some shM =>
             if shM.range.provablyShiftUb bw then
               let detail := s!"provable shift UB on {bw}-bit Triton `{op}`: shift amount in [{shM.range.lo}, {shM.range.hi}] is outside [0, {bw - 1}]"
-              st.recordFinding ln 1 op .shiftUb true detail
+              (st.recordFinding ln op .shiftUb true detail).killSsa dst
             else
               let st1 :=
                 if shM.range.shiftSafe bw then
                   let stB := st.recordBound ln op (.shiftSafe bw) shM.range.lo shM.range.hi
-                  let (shId, ir1) := stB.ir.intern ins.operands[1]!
-                  { stB with ir := ir1.push (.checkShiftSafe shId bw) }
+                  let (shId, ir1) := stB.acc.ir.intern ins.operands[1]!
+                  { stB with acc := { stB.acc with ir := ir1.push (.checkShiftSafe shId bw) } }
                 else st
-              if op == "arith.shli" && isConstTtgirMeta shM && 0 ≤ shM.range.lo && shM.range.lo < bw then
+              if op == "arith.shli" && shM.isConst && 0 ≤ shM.range.lo && shM.range.lo < bw then
                 let kSh := shM.range.lo.toNat
                 match st1.env[ins.operands[0]!]? with
                 | some baseM =>
                     let newRng := IntRange.shlConst baseM.range kSh
                     let is32 := bw == 32
-                    let (aId, ir1) := st1.ir.intern ins.operands[0]!
+                    let (aId, ir1) := st1.acc.ir.intern ins.operands[0]!
                     let (dId, ir2) := ir1.intern dst
-                    let mRes : TtgirOvMeta := {
+                    let mRes : OvMeta := {
                       range := newRng, paramNames := baseM.paramNames, usesGrid := baseM.usesGrid,
                       mul32Depth := if is32 && kSh > 0 then baseM.mul32Depth + 1 else baseM.mul32Depth,
                       mulByParam := baseM.mulByParam, bitWidth := bw,
-                      srcLine := if baseM.srcLine != 0 then baseM.srcLine else ln,
+                      srcPc := if baseM.srcPc != 0 then baseM.srcPc else ln,
                       srcOp := if !baseM.srcOp.isEmpty then baseM.srcOp else op
                     }
-                    let st2 := { st1 with env := st1.env.insert dst mRes, ir := ir2.push (.shlConst dId aId kSh) }
+                    let st2 := { st1 with env := st1.env.insert dst mRes, acc := { st1.acc with ir := ir2.push (.shlConst dId aId kSh) } }
                     if is32 && baseM.paramNames.isEmpty && !baseM.usesGrid && !newRng.fitsS32 && !newRng.fitsU32 then
                       let detail := s!"provable 32-bit shift overflow in `{op}`: exact range [{newRng.lo}, {newRng.hi}] exceeds 32-bit range"
-                      st2.recordFinding ln 0 op .int32OffsetOverflow true detail
+                      st2.recordFinding ln op .int32OffsetOverflow true detail
                     else st2
-                | none => st1
-              else if op == "arith.shrui" && isConstTtgirMeta shM && 0 ≤ shM.range.lo && shM.range.lo < bw then
+                | none => st1.killSsa dst
+              else if op == "arith.shrui" && shM.isConst && 0 ≤ shM.range.lo && shM.range.lo < bw then
                 let kSh := shM.range.lo.toNat
                 match st1.env[ins.operands[0]!]? with
                 | some baseM =>
-                    let (aId, ir1) := st1.ir.intern ins.operands[0]!
+                    let (aId, ir1) := st1.acc.ir.intern ins.operands[0]!
                     let (dId, ir2) := ir1.intern dst
                     let ir3 := if baseM.range.fitsU32 then ir2.push (.shrNatConst dId aId kSh) else ir2.push (.kill dId)
                     { st1 with
                       env := st1.env.insert dst { range := IntRange.shrNatConst baseM.range kSh, paramNames := baseM.paramNames, usesGrid := baseM.usesGrid, bitWidth := bw },
-                      ir := ir3 }
+                      acc := { st1.acc with ir := ir3 } }
                 | none => st1.killSsa dst
               else st1.killSsa dst
-      -- 8. Division / Remainder (`arith.divsi`, `arith.divui`, `arith.remsi`, `arith.remui`)
       else if (op == "arith.divsi" || op == "arith.divui" || op == "arith.remsi" || op == "arith.remui") && ins.operands.size ≥ 2 then
         let st1 := match st.env[ins.operands[1]!]? with
           | none => st
           | some dM =>
               if dM.range.lo == 0 && dM.range.hi == 0 then
                 let detail := s!"provable division by zero in Triton address-sink `{op}` (divisor is identically 0)"
-                st.recordFinding ln 2 op .divByZero true detail
+                st.recordFinding ln op .divByZero true detail
               else if !dM.range.mayBeZero then
                 let stB := st.recordBound ln op .nonZero dM.range.lo dM.range.hi
-                let (dvId, ir1) := stB.ir.intern ins.operands[1]!
-                { stB with ir := ir1.push (.checkNonZero dvId) }
+                let (dvId, ir1) := stB.acc.ir.intern ins.operands[1]!
+                { stB with acc := { stB.acc with ir := ir1.push (.checkNonZero dvId) } }
               else if dM.paramNames.isEmpty && !dM.usesGrid && dM.range.lo ≤ 0 && dM.range.hi ≥ 0 && dM.range.hi ≤ 1024 then
                 let detail := s!"unguarded Triton address-sink `{op}`: divisor `{ins.operands[1]!}` range [{dM.range.lo}, {dM.range.hi}] includes 0"
-                st.recordFinding ln 2 op .divByZero false detail
+                st.recordFinding ln op .divByZero false detail
               else st
         if (op == "arith.remsi" || op == "arith.remui") then
           match st1.env[ins.operands[0]!]?, st1.env[ins.operands[1]!]? with
           | some aM, some dM =>
-              if isConstTtgirMeta dM && dM.range.lo > 0 then
+              if dM.isConst && dM.range.lo > 0 then
                 let mVal := dM.range.lo.toNat
-                let (aId, ir1) := st1.ir.intern ins.operands[0]!
+                let (aId, ir1) := st1.acc.ir.intern ins.operands[0]!
                 let (dId, ir2) := ir1.intern dst
                 let ir3 := if aM.range.fitsU32 && 0 < mVal then ir2.push (.modConst dId aId mVal) else ir2.push (.kill dId)
                 { st1 with
                   env := st1.env.insert dst { range := IntRange.modConstNonneg aM.range mVal, paramNames := aM.paramNames, usesGrid := aM.usesGrid, bitWidth := bw },
-                  ir := ir3 }
+                  acc := { st1.acc with ir := ir3 } }
               else st1.killSsa dst
           | _, _ => st1.killSsa dst
         else st1.killSsa dst
-      -- 9. Add / Sub (`arith.addi`, `arith.subi`)
       else if (op == "arith.addi" || op == "arith.subi") && ins.operands.size ≥ 2 then
         match st.env[ins.operands[0]!]?, st.env[ins.operands[1]!]? with
         | some m0, some m1 =>
-            let rng := if op == "arith.addi" then IntRange.add m0.range m1.range else IntRange.sub m0.range m1.range
-            let carry := if m0.mul32Depth ≥ m1.mul32Depth then m0 else m1
-            let (aId, ir1) := st.ir.intern ins.operands[0]!
+            let isSub := op == "arith.subi"
+            let (aId, ir1) := st.acc.ir.intern ins.operands[0]!
             let (bId, ir2) := ir1.intern ins.operands[1]!
             let (dId, ir3) := ir2.intern dst
-            let irIns := if op == "arith.addi" then AddrIrInstr.add dId aId bId else AddrIrInstr.sub dId aId bId
+            let irIns := if isSub then AddrIrInstr.sub dId aId bId else AddrIrInstr.add dId aId bId
             { st with
-              env := st.env.insert dst {
-                range := rng,
-                paramNames := mergeTtgirParams m0.paramNames m1.paramNames,
-                usesGrid := m0.usesGrid || m1.usesGrid,
-                mul32Depth := max m0.mul32Depth m1.mul32Depth,
-                mulByParam := m0.mulByParam || m1.mulByParam,
-                bitWidth := bw, srcLine := carry.srcLine, srcOp := carry.srcOp
-              },
-              ir := ir3.push irIns }
-        | _, _ => st
-      -- 10. Multiply (`arith.muli`)
+              env := st.env.insert dst (OvMeta.combineAddSub isSub m0 m1 bw),
+              acc := { st.acc with ir := ir3.push irIns } }
+        | _, _ => st.killSsa dst
       else if op == "arith.muli" && ins.operands.size ≥ 2 then
         match st.env[ins.operands[0]!]?, st.env[ins.operands[1]!]? with
         | some m0, some m1 =>
-            let isZero0 := isConstTtgirMeta m0 && m0.range.lo == 0
-            let isZero1 := isConstTtgirMeta m1 && m1.range.lo == 0
-            if isZero0 || isZero1 then
-              let (dId, ir1) := st.ir.intern dst
-              { st with env := st.env.insert dst { range := IntRange.const 0, bitWidth := bw }, ir := ir1.push (.movConst dId 0) }
+            if (m0.isConst && m0.range.lo == 0) || (m1.isConst && m1.range.lo == 0) then
+              let (dId, ir1) := st.acc.ir.intern dst
+              { st with env := st.env.insert dst { range := IntRange.const 0, bitWidth := bw }, acc := { st.acc with ir := ir1.push (.movConst dId 0) } }
             else
-              let is32 := bw == 32
-              let isTrivial := (isConstTtgirMeta m0 && m0.range.lo == 1) || (isConstTtgirMeta m1 && m1.range.lo == 1)
-              let prod := IntRange.mul m0.range m1.range
-              let mulP :=
-                if !is32 then false
-                else if isTrivial then m0.mulByParam || m1.mulByParam
-                else m0.mulByParam || m1.mulByParam ||
-                     ((!m0.paramNames.isEmpty && !isConstTtgirMeta m1) || (!m1.paramNames.isEmpty && !isConstTtgirMeta m0))
-              let depth :=
-                if !is32 then 0
-                else if isTrivial then max m0.mul32Depth m1.mul32Depth
-                else max m0.mul32Depth m1.mul32Depth + 1
-              let (aId, ir1) := st.ir.intern ins.operands[0]!
+              let (aId, ir1) := st.acc.ir.intern ins.operands[0]!
               let (bId, ir2) := ir1.intern ins.operands[1]!
               let (dId, ir3) := ir2.intern dst
               { st with
-                env := st.env.insert dst {
-                  range := prod,
-                  paramNames := mergeTtgirParams m0.paramNames m1.paramNames,
-                  usesGrid := m0.usesGrid || m1.usesGrid,
-                  mul32Depth := depth, mulByParam := mulP,
-                  bitWidth := bw, srcLine := ln, srcOp := op
-                },
-                ir := ir3.push (.mul dId aId bId) }
+                env := st.env.insert dst (OvMeta.combineMul (bw == 32) false ln op m0 m1 none bw),
+                acc := { st.acc with ir := ir3.push (.mul dId aId bId) } }
         | _, _ => st.killSsa dst
-      -- Any unmodeled MLIR op redefining `dst` (e.g. `arith.select`, `arith.maxsi`, `scf.for`)
-      -- strictly invalidates `dst` so stale ranges can never leak.
       else st.killSsa dst
 
 /-- Analyze an entire Triton `.ttgir` text module for address-sink 32-bit integer overflow,
@@ -533,7 +460,7 @@ def auditTtgirAddressOverflowFull (ttgir : String) :
       st := stepTtgirOvInst st insts[idx]!
     else if let some d := insts[idx]!.defSsa? then
       st := st.killSsa d
-  let finalIr := if !st.bestFinalIr.isEmpty then st.bestFinalIr else st.ir.finalize
-  return (st.findings, st.verifiedBounds, finalIr)
+  let finalIr := if !st.bestFinalIr.isEmpty then st.bestFinalIr else st.acc.ir.finalize
+  return (st.acc.findings, st.acc.verifiedBounds, finalIr)
 
 end TileCert.Isa.Ttgir

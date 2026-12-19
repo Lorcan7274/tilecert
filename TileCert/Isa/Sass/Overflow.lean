@@ -20,7 +20,7 @@
 import Std.Data.HashMap
 import Std.Data.HashSet
 import TileCert.Hardware.IntRangeModel
-import TileCert.Isa.OverflowSoundness
+import TileCert.Isa.OverflowCommon
 import TileCert.Isa.Sass.Types
 import TileCert.Isa.Sass.Eval
 
@@ -180,32 +180,21 @@ def computeSassAddressSinkPcs (instrs : Array SassInstr) : Array Bool := Id.run 
             sinkRegs := sinkRegs.insert r
   return sinkPcs
 
-private structure SassOverflowMeta where
-  range      : IntRange
-  paramNames : List String := []
-  usesGrid   : Bool := false
-  mul32Depth : Nat := 0
-  mulByParam : Bool := false
-  srcPc      : Nat := 0
-  srcOp      : String := ""
-  deriving Repr
-
 private structure SassOvState where
-  env            : Std.HashMap String SassOverflowMeta := {}
-  carrySrc       : Std.HashMap String (String × SassOverflowMeta) := {}
-  mulLoByPair    : Std.HashMap (String × String) String := {}
-  mulHiPairs     : Std.HashSet (String × String) := {}
-  findings       : Array IsaOverflowFinding := #[]
-  verifiedBounds : Array VerifiedAddressBound := #[]
-  seenKeys       : Std.HashSet (Nat × Nat) := {}
-  ir             : AddrIrBuilder := {}
+  env          : Std.HashMap String OvMeta := {}
+  carrySrc     : Std.HashMap String (String × OvMeta) := {}
+  mulLoByPair  : Std.HashMap (String × String) String := {}
+  mulHiPairs   : Std.HashSet (String × String) := {}
+  acc          : OvAccum := {}
+
+private def sassDiagCfg : OvDiagCfg := { hexPc := true }
 
 private def killSassIr (ir : AddrIrBuilder) (r : String) : AddrIrBuilder :=
   match ir.regIds[r]? with
   | some id => ir.push (.kill id)
   | none    => ir
 
-private def evalSassConstBank? (tok : String) : Option SassOverflowMeta :=
+private def evalSassConstBank? (tok : String) : Option OvMeta :=
   let t := trimStr tok
   if !(t.startsWith "c[" || t.startsWith "C[") then none
   else match t.splitOn "][" with
@@ -257,19 +246,8 @@ private def matSassIrOp (ir : AddrIrBuilder) (rawTok : String) : Nat × AddrIrBu
               let (id, ir1) := ir.fresh
               (id, ir1.push (.kill id))
 
-private def canonSassMulPair (a b : String) : String × String :=
-  let ta := trimStr a
-  let tb := trimStr b
-  if ta ≤ tb then (ta, tb) else (tb, ta)
-
-private def isConstSassMeta (m : SassOverflowMeta) : Bool :=
-  m.range.lo == m.range.hi && m.paramNames.isEmpty && !m.usesGrid
-
-private def mergeSassParams (a b : List String) : List String :=
-  b.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) a
-
-private def evalSassOperand (env : Std.HashMap String SassOverflowMeta) (rawTok : String) :
-    Option SassOverflowMeta :=
+private def evalSassOperand (env : Std.HashMap String OvMeta) (rawTok : String) :
+    Option OvMeta :=
   let t0 := trimStr rawTok
   if t0.isEmpty then none
   else
@@ -298,49 +276,31 @@ private def isUnsignedSassOp (op : String) : Bool :=
 private def sassOpBitWidth (op : String) : Nat :=
   if fastHasSub op ".64" || fastHasSub op ".U64" || fastHasSub op ".S64" then 64 else 32
 
-private def SassOvState.recordFinding (st : SassOvState) (pc ktag : Nat) (op : String)
+private def SassOvState.withIr (st : SassOvState) (ir' : AddrIrBuilder) : SassOvState :=
+  { st with acc := { st.acc with ir := ir' } }
+
+private def SassOvState.recordFinding (st : SassOvState) (pc : Nat) (op : String)
     (kind : OverflowFindingKind) (proved : Bool) (detail : String)
     (sf : Option String) (sl : Option Nat) : SassOvState :=
-  if st.seenKeys.contains (pc, ktag) then st
-  else
-    { st with
-      findings := st.findings.push { pc, opcode := op, kind, proved, detail, sourceFile := sf, sourceLine := sl },
-      seenKeys := st.seenKeys.insert (pc, ktag) }
+  { st with acc := st.acc.recordFinding pc op kind proved detail sf sl }
 
 private def SassOvState.recordBound (st : SassOvState) (pc : Nat) (op : String)
     (kind : VerifiedBoundKind) (lo hi : Int) : SassOvState :=
-  { st with verifiedBounds := st.verifiedBounds.push { pc, opcode := op, kind, lo, hi } }
+  { st with acc := st.acc.recordBound pc op kind lo hi }
 
 private def SassOvState.checkWidening (st : SassOvState) (pc : Nat) (op : String) (isU : Bool)
-    (mIn : SassOverflowMeta) (sf : Option String) (sl : Option Nat)
+    (mIn : OvMeta) (sf : Option String) (sl : Option Nat)
     (srcTok? : Option String := none) : SassOvState :=
   let fits := if isU then mIn.range.fitsU32 else mIn.range.fitsS32
-  let st1 :=
+  let (st0, sId?) :=
     if fits && mIn.paramNames.isEmpty && !mIn.usesGrid then
-      let stB := st.recordBound pc op (if isU then .fitsU32 else .fitsS32) mIn.range.lo mIn.range.hi
       match srcTok? with
       | some tok =>
-          let (sId, ir1) := matSassIrOp stB.ir tok
-          { stB with ir := ir1.push (if isU then .checkFitsU32 sId else .checkFitsS32 sId) }
-      | none => stB
-    else st
-  if !fits && mIn.mul32Depth > 0 then
-    let concreteOverflow :=
-      mIn.paramNames.isEmpty && !mIn.usesGrid &&
-      (if isU then U32_MAX < mIn.range.hi else (mIn.range.lo < S32_MIN || S32_MAX < mIn.range.hi))
-    let paramProductRisk :=
-      mIn.mulByParam && (mIn.mul32Depth ≥ 2 || mIn.usesGrid || mIn.paramNames.length ≥ 2)
-    if concreteOverflow then
-      let detail := s!"provable 32-bit offset overflow widened by `{op}`: exact range [{mIn.range.lo}, {mIn.range.hi}] wraps {if isU then "u32" else "s32"} (origin pc=0x{toHexStr mIn.srcPc} `{mIn.srcOp}`)"
-      st1.recordFinding pc 0 op .int32OffsetOverflow true detail sf sl
-    else if paramProductRisk then
-      let syms := (if mIn.usesGrid then ["ctaid"] else []) ++ mIn.paramNames
-      let exprDesc := String.intercalate " * " syms
-      let lim := if isU then "2^32" else "2^31"
-      let detail := s!"32-bit `{mIn.srcOp}` (pc=0x{toHexStr mIn.srcPc}) widened by `{op}`: wraps {if isU then "u32" else "s32"} when ({exprDesc}) >= {lim}; widen to int64_t before multiplying"
-      st1.recordFinding pc 0 op .int32OffsetOverflow false detail sf sl
-    else st1
-  else st1
+          let (sId, ir1) := matSassIrOp st.acc.ir tok
+          (st.withIr ir1, some sId)
+      | none => (st, none)
+    else (st, none)
+  { st0 with acc := st0.acc.checkWidening sassDiagCfg pc op isU mIn sf sl true sId? }
 
 private def stepSassShift (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst : String) : SassOvState :=
   let b := ins.baseOp
@@ -361,63 +321,63 @@ private def stepSassShift (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst
   if isShf && isRight && isHi && fastHasSub op ".S32" then
     match mSh?, mHi?, hiIdx? with
     | some mSh, some mHi, some hiI =>
-        if isConstSassMeta mSh && mSh.range.lo == 31 then
+        if mSh.isConst && mSh.range.lo == 31 then
           let st1 := st.checkWidening pc op false mHi ins.sourceFile ins.sourceLine (some ins.operands[hiI]!)
-          let (dId, ir1) := st1.ir.intern dst
-          { st1 with env := st1.env.insert dst { range := ⟨-1, 0⟩ }, ir := ir1.push (.movParam dId (-1) 0) }
-        else { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
-    | _, _, _ => { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+          let (dId, ir1) := st1.acc.ir.intern dst
+          { st1.withIr (ir1.push (.movParam dId (-1) 0)) with env := st1.env.insert dst { range := ⟨-1, 0⟩ } }
+        else { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
+    | _, _, _ => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
   else
     match mSh? with
-    | none => { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+    | none => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
     | some shM =>
-        let isLegalHiExtract := isShf && isHi && isConstSassMeta shM && shM.range.lo == 32
+        let isLegalHiExtract := isShf && isHi && shM.isConst && shM.range.lo == 32
         if shM.range.provablyShiftUb w && !isLegalHiExtract then
           let detail := s!"provable shift UB on {w}-bit SASS `{op}`: shift amount in [{shM.range.lo}, {shM.range.hi}] is outside [0, {w - 1}]"
-          let st1 := st.recordFinding pc 1 op .shiftUb true detail ins.sourceFile ins.sourceLine
-          { st1 with env := st1.env.erase dst, ir := killSassIr st1.ir dst }
+          let st1 := st.recordFinding pc op .shiftUb true detail ins.sourceFile ins.sourceLine
+          { st1.withIr (killSassIr st1.acc.ir dst) with env := st1.env.erase dst }
         else
           let st1 :=
             if shM.range.shiftSafe w then
               let stB := st.recordBound pc op (.shiftSafe w) shM.range.lo shM.range.hi
-              let (shId, ir1) := matSassIrOp stB.ir ins.operands[shIdx]!
-              { stB with ir := ir1.push (.checkShiftSafe shId w) }
+              let (shId, ir1) := matSassIrOp stB.acc.ir ins.operands[shIdx]!
+              stB.withIr (ir1.push (.checkShiftSafe shId w))
             else st
-          if isLeft && !isHi && isConstSassMeta shM && shM.range.lo ≥ 0 && shM.range.lo < w then
+          if isLeft && !isHi && shM.isConst && shM.range.lo ≥ 0 && shM.range.lo < w then
             let kSh := shM.range.lo.toNat
             match mBase? with
-            | none => { st1 with env := st1.env.erase dst, ir := killSassIr st1.ir dst }
+            | none => { st1.withIr (killSassIr st1.acc.ir dst) with env := st1.env.erase dst }
             | some baseM =>
                 let newRng := IntRange.shlConst baseM.range kSh
                 let is32 := w == 32
                 let newDepth := if is32 && kSh > 0 then baseM.mul32Depth + 1 else baseM.mul32Depth
                 let srcPc := if baseM.srcPc != 0 then baseM.srcPc else pc
                 let srcOp := if !baseM.srcOp.isEmpty then baseM.srcOp else op
-                let mRes : SassOverflowMeta := {
+                let mRes : OvMeta := {
                   range := newRng, paramNames := baseM.paramNames, usesGrid := baseM.usesGrid,
                   mul32Depth := newDepth, mulByParam := baseM.mulByParam,
                   srcPc := srcPc, srcOp := srcOp
                 }
-                let (aId, ir1) := matSassIrOp st1.ir ins.operands[baseIdx]!
+                let (aId, ir1) := matSassIrOp st1.acc.ir ins.operands[baseIdx]!
                 let (dId, ir2) := ir1.intern dst
-                { st1 with env := st1.env.insert dst mRes, ir := ir2.push (.shlConst dId aId kSh) }
-          else if isRight && isConstSassMeta shM && shM.range.lo ≥ 0 && shM.range.lo < w then
+                { st1.withIr (ir2.push (.shlConst dId aId kSh)) with env := st1.env.insert dst mRes }
+          else if isRight && shM.isConst && shM.range.lo ≥ 0 && shM.range.lo < w then
             let kSh := shM.range.lo.toNat
             let srcM? := if isShf && isHi then mHi? else mBase?
             let srcTok? := if isShf && isHi then hiIdx?.map (fun hiI => ins.operands[hiI]!) else some ins.operands[baseIdx]!
             match srcM?, srcTok? with
             | some baseM, some sTok =>
-                let mRes : SassOverflowMeta := {
+                let mRes : OvMeta := {
                   range := IntRange.shrNatConst baseM.range kSh,
                   paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
                 }
-                let (aId, ir1) := matSassIrOp st1.ir sTok
+                let (aId, ir1) := matSassIrOp st1.acc.ir sTok
                 let (dId, ir2) := ir1.intern dst
                 let ir3 := if baseM.range.fitsU32 then ir2.push (.shrNatConst dId aId kSh) else killSassIr ir2 dst
-                { st1 with env := st1.env.insert dst mRes, ir := ir3 }
-            | _, _ => { st1 with env := st1.env.erase dst, ir := killSassIr st1.ir dst }
+                { st1.withIr ir3 with env := st1.env.insert dst mRes }
+            | _, _ => { st1.withIr (killSassIr st1.acc.ir dst) with env := st1.env.erase dst }
           else
-            { st1 with env := st1.env.erase dst, ir := killSassIr st1.ir dst }
+            { st1.withIr (killSassIr st1.acc.ir dst) with env := st1.env.erase dst }
 
 private def stepSassImad (st : SassOvState) (ins : SassInstr) (offP : Nat) (dstRg : SassReg) (dst : String) : SassOvState :=
   let op := ins.opcode
@@ -433,99 +393,67 @@ private def stepSassImad (st : SassOvState) (ins : SassInstr) (offP : Nat) (dstR
       | some m0, some m1 =>
           let prod := IntRange.mul m0.range m1.range
           let rng := match m2? with | some m2 => IntRange.add prod m2.range | none => prod
-          let (aId, i1) := matSassIrOp st2.ir ins.operands[offP + 1]!
+          let (aId, i1) := matSassIrOp st2.acc.ir ins.operands[offP + 1]!
           let (bId, i2) := matSassIrOp i1 ins.operands[offP + 2]!
           let (dId, i3) := i2.intern dst
           let i4 := match m2? with
             | some _ => let (cId, i3a) := matSassIrOp i3 ins.operands[offP + 3]!; i3a.push (.mad dId aId bId cId)
             | none   => i3.push (.mul dId aId bId)
-          (st2.env.insert dst { range := rng, paramNames := mergeSassParams m0.paramNames m1.paramNames, usesGrid := m0.usesGrid || m1.usesGrid }, i4)
-      | _, _ => (st2.env.erase dst, killSassIr st2.ir dst)
+          (st2.env.insert dst { range := rng, paramNames := mergeUniqueParams m0.paramNames m1.paramNames, usesGrid := m0.usesGrid || m1.usesGrid }, i4)
+      | _, _ => (st2.env.erase dst, killSassIr st2.acc.ir dst)
     let (env2, ir2) := match sassOvRegKeyNext dstRg with | some d2 => (env1.erase d2, killSassIr ir1 d2) | none => (env1, ir1)
-    { st2 with env := env2, ir := ir2 }
+    { st2.withIr ir2 with env := env2 }
   else if fastHasSub op ".HI" then
-    let pairKey := canonSassMulPair ins.operands[offP + 1]! ins.operands[offP + 2]!
+    let pairKey := canonOvPair (trimStr ins.operands[offP + 1]!) (trimStr ins.operands[offP + 2]!)
     let env1 := match st.mulLoByPair[pairKey]? with
       | some loR =>
           match st.env[loR]? with
           | some lm => st.env.insert loR { lm with mul32Depth := 0, mulByParam := false }
           | none => st.env
       | none => st.env
-    { st with env := env1.erase dst, ir := killSassIr st.ir dst, mulHiPairs := st.mulHiPairs.insert pairKey }
+    { st.withIr (killSassIr st.acc.ir dst) with env := env1.erase dst, mulHiPairs := st.mulHiPairs.insert pairKey }
   else if fastHasSub op ".MOV" then
     match m2? with
     | some m2 =>
-        let (sId, ir1) := matSassIrOp st.ir ins.operands[offP + 3]!
+        let (sId, ir1) := matSassIrOp st.acc.ir ins.operands[offP + 3]!
         let (dId, ir2) := ir1.intern dst
-        { st with env := st.env.insert dst m2, ir := ir2.push (.movReg dId sId) }
-    | none => { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+        { st.withIr (ir2.push (.movReg dId sId)) with env := st.env.insert dst m2 }
+    | none => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
   else if fastHasSub op ".IADD" then
     match m0?, m2? with
     | some m0, some m2 =>
-        let carry := if m0.mul32Depth ≥ m2.mul32Depth then m0 else m2
-        let mRes : SassOverflowMeta := {
-          range := IntRange.add m0.range m2.range,
-          paramNames := mergeSassParams m0.paramNames m2.paramNames,
-          usesGrid := m0.usesGrid || m2.usesGrid,
-          mul32Depth := max m0.mul32Depth m2.mul32Depth,
-          mulByParam := m0.mulByParam || m2.mulByParam,
-          srcPc := carry.srcPc, srcOp := carry.srcOp
-        }
-        let (aId, ir1) := matSassIrOp st.ir ins.operands[offP + 1]!
+        let mRes := OvMeta.combineAddSub false m0 m2
+        let (aId, ir1) := matSassIrOp st.acc.ir ins.operands[offP + 1]!
         let (cId, ir2) := matSassIrOp ir1 ins.operands[offP + 3]!
         let (dId, ir3) := ir2.intern dst
-        { st with env := st.env.insert dst mRes, ir := ir3.push (.add dId aId cId) }
-    | _, _ => { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+        { st.withIr (ir3.push (.add dId aId cId)) with env := st.env.insert dst mRes }
+    | _, _ => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
   else
-    let isZero0 := match m0? with | some m => isConstSassMeta m && m.range.lo == 0 | none => false
-    let isZero1 := match m1? with | some m => isConstSassMeta m && m.range.lo == 0 | none => false
+    let isZero0 := match m0? with | some m => m.isConst && m.range.lo == 0 | none => false
+    let isZero1 := match m1? with | some m => m.isConst && m.range.lo == 0 | none => false
     if isZero0 || isZero1 then
       match m2? with
       | some m2 =>
-          let (sId, ir1) := matSassIrOp st.ir ins.operands[offP + 3]!
+          let (sId, ir1) := matSassIrOp st.acc.ir ins.operands[offP + 3]!
           let (dId, ir2) := ir1.intern dst
-          { st with env := st.env.insert dst m2, ir := ir2.push (.movReg dId sId) }
-      | none => { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+          { st.withIr (ir2.push (.movReg dId sId)) with env := st.env.insert dst m2 }
+      | none => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
     else
       match m0?, m1? with
       | some m0, some m1 =>
-          let pairKey := canonSassMulPair ins.operands[offP + 1]! ins.operands[offP + 2]!
+          let pairKey := canonOvPair (trimStr ins.operands[offP + 1]!) (trimStr ins.operands[offP + 2]!)
           let alreadyHasHi := st.mulHiPairs.contains pairKey
-          let isOne0 := isConstSassMeta m0 && m0.range.lo == 1
-          let isOne1 := isConstSassMeta m1 && m1.range.lo == 1
-          let prod := IntRange.mul m0.range m1.range
-          let rng := match m2? with | some m2 => IntRange.add prod m2.range | none => prod
-          let p01 := mergeSassParams m0.paramNames m1.paramNames
-          let params := match m2? with | some m2 => mergeSassParams p01 m2.paramNames | none => p01
-          let grid := m0.usesGrid || m1.usesGrid || (match m2? with | some m2 => m2.usesGrid | none => false)
-          let isTrivialMul := isOne0 || isOne1
-          let mulP :=
-            if alreadyHasHi then false
-            else if isTrivialMul then
-              m0.mulByParam || m1.mulByParam || (match m2? with | some m2 => m2.mulByParam | none => false)
-            else
-              m0.mulByParam || m1.mulByParam ||
-              ((!m0.paramNames.isEmpty && !isConstSassMeta m1) || (!m1.paramNames.isEmpty && !isConstSassMeta m0))
-          let depth :=
-            if alreadyHasHi then 0
-            else if isTrivialMul then
-              max (max m0.mul32Depth m1.mul32Depth) (match m2? with | some m2 => m2.mul32Depth | none => 0)
-            else
-              max m0.mul32Depth m1.mul32Depth + 1
-          let mRes : SassOverflowMeta := {
-            range := rng, paramNames := params, usesGrid := grid,
-            mul32Depth := depth, mulByParam := mulP,
-            srcPc := pc, srcOp := op
-          }
-          let (aId, ir1) := matSassIrOp st.ir ins.operands[offP + 1]!
+          let isTrivialMul := (m0.isConst && m0.range.lo == 1) || (m1.isConst && m1.range.lo == 1)
+          let mRes := OvMeta.combineMul true alreadyHasHi pc op m0 m1 m2?
+          let (aId, ir1) := matSassIrOp st.acc.ir ins.operands[offP + 1]!
           let (bId, ir2) := matSassIrOp ir1 ins.operands[offP + 2]!
           let (dId, ir3) := ir2.intern dst
           let ir4 := match m2? with
             | some _ => let (cId, ir3a) := matSassIrOp ir3 ins.operands[offP + 3]!; ir3a.push (.mad dId aId bId cId)
             | none   => ir3.push (.mul dId aId bId)
           let ml' := if !alreadyHasHi && !isTrivialMul then st.mulLoByPair.insert pairKey dst else st.mulLoByPair
-          { st with env := st.env.insert dst mRes, mulLoByPair := ml', ir := ir4 }
-      | _, _ => { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+          { st.withIr ir4 with env := st.env.insert dst mRes, mulLoByPair := ml' }
+      | _, _ => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
 
 private def stepSassLea (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst : String) : SassOvState :=
   let op := ins.opcode
@@ -541,7 +469,7 @@ private def stepSassLea (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst :
     let offHiIsZero :=
       if src0Idx + 2 < ins.operands.size then
         match evalSassOperand st.env ins.operands[src0Idx + 2]! with
-        | some mh => isConstSassMeta mh && mh.range.lo == 0
+        | some mh => mh.isConst && mh.range.lo == 0
         | none => false
       else true
     let st1 :=
@@ -550,7 +478,7 @@ private def stepSassLea (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst :
         | some mOff => st.checkWidening pc op (!isSx32 && isUnsignedSassOp op) mOff ins.sourceFile ins.sourceLine (some ins.operands[src0Idx]!)
         | none => st
       else st
-    { st1 with env := st1.env.erase dst, ir := killSassIr st1.ir dst }
+    { st1.withIr (killSassIr st1.acc.ir dst) with env := st1.env.erase dst }
   else if src0Idx + 2 < ins.operands.size then
     match evalSassOperand st.env ins.operands[src0Idx]!,
           evalSassOperand st.env ins.operands[src0Idx + 1]!,
@@ -559,7 +487,7 @@ private def stepSassLea (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst :
         if 0 ≤ sh && sh < 32 then
           let kSh := sh.toNat
           let st1 := st.recordBound pc op (.shiftSafe 32) sh sh
-          let (shId, ir0) := st1.ir.fresh
+          let (shId, ir0) := st1.acc.ir.fresh
           let ir1 := (ir0.push (.movConst shId sh)).push (.checkShiftSafe shId 32)
           let (aId, ir2) := matSassIrOp ir1 ins.operands[src0Idx]!
           let (bId, ir3) := matSassIrOp ir2 ins.operands[src0Idx + 1]!
@@ -569,9 +497,9 @@ private def stepSassLea (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst :
           let rng := IntRange.add (IntRange.shlConst mA.range kSh) mB.range
           let newDepth := if kSh > 0 then max mA.mul32Depth mB.mul32Depth + 1 else max mA.mul32Depth mB.mul32Depth
           let carry := if mA.mul32Depth ≥ mB.mul32Depth then mA else mB
-          let resMeta : SassOverflowMeta := {
+          let resMeta : OvMeta := {
             range := rng,
-            paramNames := mergeSassParams mA.paramNames mB.paramNames,
+            paramNames := mergeUniqueParams mA.paramNames mB.paramNames,
             usesGrid := mA.usesGrid || mB.usesGrid,
             mul32Depth := newDepth,
             mulByParam := mA.mulByParam || mB.mulByParam,
@@ -579,10 +507,10 @@ private def stepSassLea (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst :
             srcOp := if !carry.srcOp.isEmpty then carry.srcOp else op
           }
           let cs' := match carryPred? with | some cp => st1.carrySrc.insert cp (dst, mA) | none => st1.carrySrc
-          { st1 with env := st1.env.insert dst resMeta, carrySrc := cs', ir := ir6 }
-        else { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
-    | _, _, _ => { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
-  else { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+          { st1.withIr ir6 with env := st1.env.insert dst resMeta, carrySrc := cs' }
+        else { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
+    | _, _, _ => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
+  else { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
 
 private def stepSassIadd3 (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst : String) : SassOvState :=
   let op := ins.opcode
@@ -593,8 +521,8 @@ private def stepSassIadd3 (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst
         (if pIdx < 7 then some (if isU then s!"UP{pIdx}" else s!"P{pIdx}") else none, offP + 2)
     | none => (none, offP + 1)
   if fastHasSub op ".X" then
-    let carried? : Option (String × String × SassOverflowMeta) := Id.run do
-      let mut res : Option (String × String × SassOverflowMeta) := none
+    let carried? : Option (String × String × OvMeta) := Id.run do
+      let mut res : Option (String × String × OvMeta) := none
       for oi in [src0Idx:ins.operands.size] do
         if let some (_, isU, pIdx) := parsePredToken ins.operands[oi]! then
           if pIdx < 7 then
@@ -625,23 +553,15 @@ private def stepSassIadd3 (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst
     let m2? := if src0Idx + 2 < ins.operands.size then evalSassOperand st.env ins.operands[src0Idx + 2]! else some { range := IntRange.const 0 }
     match m0?, m1?, m2? with
     | some m0, some m1, some m2 =>
-        let rng := IntRange.add (IntRange.add m0.range m1.range) m2.range
         let best :=
           if m0.mul32Depth ≥ m1.mul32Depth && m0.mul32Depth ≥ m2.mul32Depth then m0
           else if m1.mul32Depth ≥ m2.mul32Depth then m1
           else m2
-        let resMeta : SassOverflowMeta := {
-          range := rng,
-          paramNames := mergeSassParams (mergeSassParams m0.paramNames m1.paramNames) m2.paramNames,
-          usesGrid := m0.usesGrid || m1.usesGrid || m2.usesGrid,
-          mul32Depth := max (max m0.mul32Depth m1.mul32Depth) m2.mul32Depth,
-          mulByParam := m0.mulByParam || m1.mulByParam || m2.mulByParam,
-          srcPc := best.srcPc, srcOp := best.srcOp
-        }
+        let resMeta := OvMeta.combineAddSub false (OvMeta.combineAddSub false m0 m1) m2
         let cs' := match carryPred? with
           | some cp => if best.mul32Depth > 0 then st.carrySrc.insert cp (dst, best) else st.carrySrc.erase cp
           | none => st.carrySrc
-        let (aId, ir1) := matSassIrOp st.ir ins.operands[src0Idx]!
+        let (aId, ir1) := matSassIrOp st.acc.ir ins.operands[src0Idx]!
         let (bId, ir2) := matSassIrOp ir1 ins.operands[src0Idx + 1]!
         let (dId, ir3) := ir2.intern dst
         let ir4 :=
@@ -650,11 +570,11 @@ private def stepSassIadd3 (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst
             let (cId, ir3b) := matSassIrOp ir3a ins.operands[src0Idx + 2]!
             (ir3b.push (.add tId aId bId)).push (.add dId tId cId)
           else ir3.push (.add dId aId bId)
-        { st with env := st.env.insert dst resMeta, carrySrc := cs', ir := ir4 }
+        { st.withIr ir4 with env := st.env.insert dst resMeta, carrySrc := cs' }
     | _, _, _ =>
         let cs' := match carryPred? with | some cp => st.carrySrc.erase cp | none => st.carrySrc
-        { st with env := st.env.erase dst, carrySrc := cs', ir := killSassIr st.ir dst }
-  else { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+        { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst, carrySrc := cs' }
+  else { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
 
 private def stepSassOvInst (st : SassOvState) (ins : SassInstr) : SassOvState :=
   let b := ins.baseOp
@@ -669,8 +589,8 @@ private def stepSassOvInst (st : SassOvState) (ins : SassInstr) : SassOvState :=
       | some dst =>
           if (b == "S2R" || b == "S2UR") && offP + 1 < ins.operands.size then
             let sr := trimStr ins.operands[offP + 1]!
-            let (dId, ir1) := st.ir.intern dst
-            let mRes? : Option (SassOverflowMeta × AddrIrInstr) :=
+            let (dId, ir1) := st.acc.ir.intern dst
+            let mRes? : Option (OvMeta × AddrIrInstr) :=
               if sr == "SR_LANEID" then some ({ range := IntRange.natRange 31 }, .movTid dId 32)
               else if sr == "SR_TID.X" then some ({ range := IntRange.natRange 1023 }, .movTid dId 1024)
               else if sr == "SR_TID.Y" || sr == "SR_TID.Z" then some ({ range := IntRange.natRange 63 }, .movTid dId 64)
@@ -678,34 +598,34 @@ private def stepSassOvInst (st : SassOvState) (ins : SassInstr) : SassOvState :=
               else if sr.startsWith "SR_NTID." then some ({ range := ⟨1, 1024⟩ }, .movParam dId 1 1024)
               else none
             match mRes? with
-            | some (mRes, irIns) => { st with env := st.env.insert dst mRes, ir := ir1.push irIns }
-            | none => { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+            | some (mRes, irIns) => { st.withIr (ir1.push irIns) with env := st.env.insert dst mRes }
+            | none => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
           else if (b == "MOV" || b == "UMOV" || b == "LDC" || b == "ULDC" || b == "MOV32I" || b == "UMOV32I") &&
               offP + 1 < ins.operands.size then
             if fastHasSub op ".64" then
               let env1 := st.env.erase dst
-              let ir1 := killSassIr st.ir dst
+              let ir1 := killSassIr st.acc.ir dst
               let (env2, ir2) := match sassOvRegKeyNext dstRg with
                 | some d2 => (env1.erase d2, killSassIr ir1 d2)
                 | none => (env1, ir1)
-              { st with env := env2, ir := ir2 }
+              { st.withIr ir2 with env := env2 }
             else match evalSassOperand st.env ins.operands[offP + 1]! with
             | some m =>
-                let (sId, ir1) := matSassIrOp st.ir ins.operands[offP + 1]!
+                let (sId, ir1) := matSassIrOp st.acc.ir ins.operands[offP + 1]!
                 let (dId, ir2) := ir1.intern dst
-                { st with env := st.env.insert dst m, ir := ir2.push (.movReg dId sId) }
-            | none => { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+                { st.withIr (ir2.push (.movReg dId sId)) with env := st.env.insert dst m }
+            | none => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
           else if (b == "LOP3" || b == "ULOP3") && offP + 4 < ins.operands.size then
             let m0? := evalSassOperand st.env ins.operands[offP + 1]!
             let m1? := evalSassOperand st.env ins.operands[offP + 2]!
             let m2? := evalSassOperand st.env ins.operands[offP + 3]!
             let lut? := parseSassInt ins.operands[offP + 4]!
-            let applyAnd (ma? mb? : Option SassOverflowMeta) : Option SassOverflowMeta :=
+            let applyAnd (ma? mb? : Option OvMeta) : Option OvMeta :=
               match ma?, mb? with
               | some ma, some mb =>
-                  if isConstSassMeta mb && mb.range.lo ≥ 0 then
+                  if mb.isConst && mb.range.lo ≥ 0 then
                     some { range := IntRange.andMaskNonneg ma.range mb.range.lo.toNat, paramNames := ma.paramNames, usesGrid := ma.usesGrid }
-                  else if isConstSassMeta ma && ma.range.lo ≥ 0 then
+                  else if ma.isConst && ma.range.lo ≥ 0 then
                     some { range := IntRange.andMaskNonneg mb.range ma.range.lo.toNat, paramNames := mb.paramNames, usesGrid := mb.usesGrid }
                   else none
               | _, _ => none
@@ -729,7 +649,7 @@ private def stepSassOvInst (st : SassOvState) (ins : SassInstr) : SassOvState :=
           else if (b == "IADD3" || b == "UIADD3") && offP + 2 < ins.operands.size then
             stepSassIadd3 st ins offP dst
           else
-            { st with env := st.env.erase dst, ir := killSassIr st.ir dst }
+            { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
 
 /-- Analyze parsed NVIDIA SASS instructions for address-sink 32-bit integer offset overflow
     and provable shift-amount UB, returning `(findings, verifiedBounds, verifiedAddrIr)`. -/
@@ -747,9 +667,9 @@ def auditSassAddressOverflowFull (instrs : Array SassInstr) :
         let (written, _) := sassInstrWrittenRegs ins
         if !written.isEmpty then
           let env' := written.foldl (fun e r => e.erase r) st.env
-          let ir' := written.foldl (fun b r => killSassIr b r) st.ir
-          st := { st with env := env', ir := ir' }
-  return (st.findings, st.verifiedBounds, st.ir.finalize)
+          let ir' := written.foldl (fun b r => killSassIr b r) st.acc.ir
+          st := { st.withIr ir' with env := env' }
+  return (st.acc.findings, st.acc.verifiedBounds, st.acc.ir.finalize)
 
 def auditSassAddressOverflowWithBounds (instrs : Array SassInstr) :
     Array IsaOverflowFinding × Array VerifiedAddressBound :=
