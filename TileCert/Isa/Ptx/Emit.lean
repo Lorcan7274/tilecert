@@ -109,25 +109,13 @@ private def ptxParamSiteToJson (p : PtxParamSiteResult) : String :=
     p.modulus p.alignStep p.periodicityProved p.proofMethod p.verdict.toStr p.precondition
     p.goodResidues p.badResidues p.worstWay p.worstWitness p.sourceFile p.sourceLine
 
-private def ptxOverflowFindingToJson (ov : PtxOverflowFinding) : String :=
-  "{" ++ String.intercalate "," [
-    s!"\"pc\":{ov.pc}",
-    s!"\"opcode\":{ptxJsonStr ov.opcode}",
-    s!"\"kind\":{ptxJsonStr ov.kind.tag}",
-    s!"\"rule_id\":{ptxJsonStr ov.kind.sarifRuleId}",
-    s!"\"proved\":{ov.proved}",
-    s!"\"detail\":{ptxJsonStr ov.detail}",
-    s!"\"source_file\":{jsonOptStr ov.sourceFile}",
-    s!"\"source_line\":{jsonOptNat ov.sourceLine}"
-  ] ++ "}"
-
 def ptxKernelResultToJson (k : PtxKernelResult) : String :=
   let sitesJson := "[" ++ String.intercalate "," (k.sites.toList.map ptxSiteToJson) ++ "]"
   let paramSitesJson := "[" ++ String.intercalate "," (k.parametricSites.toList.map ptxParamSiteToJson) ++ "]"
   let globalSitesJson := "[" ++ String.intercalate "," (k.globalSites.toList.map ptxGlobalSiteToJson) ++ "]"
   let wgmmaDescsJson := "[" ++ String.intercalate "," (k.wgmmaDescReports.toList.map ptxWgmmaDescToJson) ++ "]"
   let ummaDescsJson := "[" ++ String.intercalate "," (k.ummaDescReports.toList.map ptxUmmaDescToJson) ++ "]"
-  let overflowJson := "[" ++ String.intercalate "," (k.overflowFindings.toList.map ptxOverflowFindingToJson) ++ "]"
+  let overflowJson := "[" ++ String.intercalate "," (k.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
   let resolvedTotal := k.smemSitesSliced + k.parametricSites.size
   let boundaryJson := jsonVerificationBoundary
     ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub"]
@@ -246,11 +234,14 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
       ps.affineColBase?.isNone && ps.verdict == .alwaysBcf && ps.kind != .atomic &&
       ps.bvCertExpr?.isSome &&
       (match ps.accessWidth with | .b8 | .b16 | .b32 | .b64 | .b128 => true | _ => false)
+  let hasOverflowBounds := ks.any fun k => !k.verifiedAddressBounds.isEmpty
   let mut lines : Array String := #[
     "import TileCert.Hardware.BankModel",
     "import TileCert.Hardware.Parametric",
     "import TileCert.Isa.Soundness"
   ]
+  if hasOverflowBounds then
+    lines := lines.push "import TileCert.Hardware.IntRangeModel"
   if hasBvCert then
     lines := lines.push "import Std.Tactic.BVDecide"
   lines := lines ++ #[
@@ -540,6 +531,8 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
                   lines := lines.push ""
                   paramEmitted := paramEmitted + 1
             | none => pure ()
+    if !k.verifiedAddressBounds.isEmpty then
+      lines := lines ++ emitVerifiedBoundsCertLines kIdx kTag "NVPTX" k.verifiedAddressBounds maxCertSites
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.Ptx"
   return String.intercalate "\n" lines.toList ++ "\n"

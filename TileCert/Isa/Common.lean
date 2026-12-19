@@ -584,4 +584,123 @@ def computeNaturalLoops (succs : Array (Array Nat)) :
       bbLoopDepth := bbLoopDepth.set! b (bbLoopDepth[b]! + 1)
   return (bbIdom, loopHdrs, bbLoopDepth)
 
+/-! ### Shared Address-Sink Integer Overflow / Shift-UB / Div-by-Zero Types & Cert Helpers -/
+
+/-- Category of address-sink integer safety finding (shared across PTX, SASS, and AMDGPU). -/
+inductive OverflowFindingKind where
+  | int32OffsetOverflow
+  | shiftUb
+  | divByZero
+  deriving Repr, BEq, DecidableEq
+
+def OverflowFindingKind.tag : OverflowFindingKind → String
+  | .int32OffsetOverflow => "INT32-OFFSET-OVERFLOW"
+  | .shiftUb             => "SHIFT-UB"
+  | .divByZero           => "DIV-BY-ZERO"
+
+def OverflowFindingKind.sarifRuleId : OverflowFindingKind → String
+  | .int32OffsetOverflow => "tilecert/int32-offset-overflow"
+  | .shiftUb             => "tilecert/shift-ub"
+  | .divByZero           => "tilecert/div-by-zero"
+
+/-- Single address-sink integer overflow / shift-UB / div-by-zero finding (PTX, SASS, AMDGPU). -/
+structure IsaOverflowFinding where
+  pc         : Nat
+  opcode     : String
+  kind       : OverflowFindingKind
+  proved     : Bool
+  detail     : String
+  sourceFile : Option String := none
+  sourceLine : Option Nat := none
+  deriving Repr, BEq
+
+/-- Shared JSON serializer for address-sink overflow / shift-UB / div-by-zero findings. -/
+def jsonOverflowFinding (ov : IsaOverflowFinding) : String :=
+  "{" ++ String.intercalate "," [
+    s!"\"pc\":{ov.pc}",
+    s!"\"opcode\":{jsonStr ov.opcode}",
+    s!"\"kind\":{jsonStr ov.kind.tag}",
+    s!"\"rule_id\":{jsonStr ov.kind.sarifRuleId}",
+    s!"\"proved\":{ov.proved}",
+    s!"\"detail\":{jsonStr ov.detail}",
+    s!"\"source_file\":{jsonOptStr ov.sourceFile}",
+    s!"\"source_line\":{jsonOptNat ov.sourceLine}"
+  ] ++ "}"
+
+/-- Kind of proved safe address-sink integer bound eligible for `--emit-cert`. -/
+inductive VerifiedBoundKind where
+  | fitsS32
+  | fitsU32
+  | shiftSafe (width : Nat)
+  | nonZero
+  deriving Repr, BEq, DecidableEq
+
+/-- A verified safe address-sink bound proved by `TileCert.Hardware.IntRangeModel`. -/
+structure VerifiedAddressBound where
+  pc     : Nat
+  opcode : String
+  kind   : VerifiedBoundKind
+  lo     : Int
+  hi     : Int
+  deriving Repr, BEq
+
+private def fmtIntLean (v : Int) : String :=
+  if v < 0 then s!"({v})" else s!"{v}"
+
+/-- Emit kernel-checkable Lean 4 theorems (backed by `TileCert.Hardware.IntRangeModel`)
+    certifying verified safe address-sink bounds (zero `sorry`, zero `native_decide`,
+    standard Lean axioms only). -/
+def emitVerifiedBoundsCertLines (kIdx : Nat) (kTag isaLabel : String)
+    (bounds : Array VerifiedAddressBound) (maxSites : Nat := 16) : Array String := Id.run do
+  let mut lines : Array String := #[]
+  let mut emitted := 0
+  let mut bIdx := 0
+  for b in bounds do
+    if emitted ≥ maxSites then break
+    let opDoc := sanitizeCommentStr b.opcode
+    let loS := fmtIntLean b.lo
+    let hiS := fmtIntLean b.hi
+    match b.kind with
+    | .fitsS32 =>
+        if (-2147483648 : Int) ≤ b.lo && b.hi ≤ 2147483647 then
+          let nm := s!"k{kIdx}_{kTag}_pc{b.pc}_b{bIdx}_s32_bound"
+          lines := lines.push s!"/-- Verified {isaLabel} address-sink signed 32-bit overflow-freedom for `{opDoc}` at pc={b.pc} (range [{b.lo}, {b.hi}]). -/"
+          lines := lines.push s!"theorem {nm} (x : Nat) (hx : (⟨{loS}, {hiS}⟩ : IntRange).Mem (x : Int)) :"
+          lines := lines.push "    NoOverflowI32 x :="
+          lines := lines.push s!"  IntRange.fitsS32_sound ⟨{loS}, {hiS}⟩ x (by decide) hx"
+          lines := lines.push ""
+          emitted := emitted + 1
+          bIdx := bIdx + 1
+    | .fitsU32 =>
+        if 0 ≤ b.lo && b.hi ≤ 4294967295 then
+          let nm := s!"k{kIdx}_{kTag}_pc{b.pc}_b{bIdx}_u32_bound"
+          lines := lines.push s!"/-- Verified {isaLabel} address-sink unsigned 32-bit overflow-freedom for `{opDoc}` at pc={b.pc} (range [{b.lo}, {b.hi}]). -/"
+          lines := lines.push s!"theorem {nm} (x : Nat) (hx : (⟨{loS}, {hiS}⟩ : IntRange).Mem (x : Int)) :"
+          lines := lines.push "    NoOverflowU32 x :="
+          lines := lines.push s!"  IntRange.fitsU32_sound ⟨{loS}, {hiS}⟩ x (by decide) hx"
+          lines := lines.push ""
+          emitted := emitted + 1
+          bIdx := bIdx + 1
+    | .shiftSafe w =>
+        if 0 ≤ b.lo && b.hi < (w : Int) then
+          let nm := s!"k{kIdx}_{kTag}_pc{b.pc}_b{bIdx}_shift_safe"
+          lines := lines.push s!"/-- Verified {isaLabel} address-sink {w}-bit shift safety for `{opDoc}` at pc={b.pc} (shift in [{b.lo}, {b.hi}]). -/"
+          lines := lines.push s!"theorem {nm} (s : Int) (hs : (⟨{loS}, {hiS}⟩ : IntRange).Mem s) :"
+          lines := lines.push s!"    0 ≤ s ∧ s < ({w} : Int) :="
+          lines := lines.push s!"  IntRange.shiftSafe_sound {w} ⟨{loS}, {hiS}⟩ s (by decide) hs"
+          lines := lines.push ""
+          emitted := emitted + 1
+          bIdx := bIdx + 1
+    | .nonZero =>
+        if !(b.lo ≤ 0 && 0 ≤ b.hi) then
+          let nm := s!"k{kIdx}_{kTag}_pc{b.pc}_b{bIdx}_nonzero"
+          lines := lines.push s!"/-- Verified {isaLabel} address-sink non-zero divisor for `{opDoc}` at pc={b.pc} (divisor in [{b.lo}, {b.hi}]). -/"
+          lines := lines.push s!"theorem {nm} (d : Int) (hd : (⟨{loS}, {hiS}⟩ : IntRange).Mem d) :"
+          lines := lines.push "    d ≠ 0 :="
+          lines := lines.push s!"  IntRange.not_mayBeZero_sound ⟨{loS}, {hiS}⟩ d (by decide) hd"
+          lines := lines.push ""
+          emitted := emitted + 1
+          bIdx := bIdx + 1
+  return lines
+
 end TileCert.Isa

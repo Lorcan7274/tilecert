@@ -51,11 +51,14 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
     tm.ok && tm.inBounds == some true && tm.rawAddr.isSome && tm.shape.isSome
   let hasDescCert := ks.any fun k => k.descSites.any fun d =>
     (d.status == "certified" || d.status == "verified_hi32") && d.ok
+  let hasOverflowBounds := ks.any fun k => !k.verifiedAddressBounds.isEmpty
   let needsSoundness := hasIdemSts || hasTmaCert || hasTmemCert
   let needsIsa := needsSoundness || hasDescCert
   let mut lines : Array String := #[
     "import TileCert.Hardware.BankModel"
   ]
+  if hasOverflowBounds then
+    lines := lines.push "import TileCert.Hardware.IntRangeModel"
   if needsSoundness then
     lines := lines.push "import TileCert.Isa.Soundness"
   else if hasDescCert then
@@ -207,6 +210,9 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
       lines := lines.push ""
       tmemEmitted := tmemEmitted + 1
       tmIdx := tmIdx + 1
+    -- 6. Verified address-sink integer range & shift safety certificates
+    if !k.verifiedAddressBounds.isEmpty then
+      lines := lines ++ emitVerifiedBoundsCertLines kIdx kTag "SASS" k.verifiedAddressBounds maxCertSites
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.Sass"
   return String.intercalate "\n" lines.toList ++ "\n"
@@ -264,6 +270,10 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     let pcHex := String.ofList (Nat.toDigits 16 tm.pc)
     for e in tm.errors do
       errList := errList ++ [s!"pc=0x{pcHex} {e}"]
+  for ov in k.overflowFindings do
+    if ov.proved then
+      let pcHex := String.ofList (Nat.toDigits 16 ov.pc)
+      errList := errList ++ [s!"{ov.kind.tag} pc=0x{pcHex}: {ov.detail}"]
   let tmaJsons := k.tmaSites.toList.map fun t =>
     "{" ++
     s!"\"pc\":{t.pc}," ++
@@ -331,8 +341,8 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let totalSmemSites := k.sites.size + k.parametricSites.size
   let resolvedTotal := resolvedConcrete + k.parametricSites.size
   let boundaryJson := jsonVerificationBoundary
-    ["layout_bank_conflicts", "alignment", "write_race_idempotence", "known_bits_predicates", "tma_alignment", "wgmma_umma_descriptors", "tmem_bounds", "parametric_periodicity"]
-    ["hot_loop_ldl_stl_spills", "lds64_split_detection", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization", "opcode_histograms"]
+    ["layout_bank_conflicts", "alignment", "write_race_idempotence", "known_bits_predicates", "tma_alignment", "wgmma_umma_descriptors", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub"]
+    ["hot_loop_ldl_stl_spills", "lds64_split_detection", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization", "opcode_histograms", "parametric_int32_offset_overflow"]
   let statsJson :=
     "{" ++
     s!"\"lds_32\":{st.lds32},\"lds_64\":{st.lds64},\"lds_128\":{st.lds128}," ++
@@ -348,6 +358,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     "}"
   let sitesArr := "[" ++ String.intercalate "," siteJsons ++ "]"
   let paramArr := "[" ++ String.intercalate "," paramJsons ++ "]"
+  let overflowArr := "[" ++ String.intercalate "," (k.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
   return "{" ++
     s!"\"name\":{jsonStr k.name}," ++
     s!"\"arch\":{jsonStr k.arch}," ++
@@ -382,6 +393,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"tma_sites\":[{String.intercalate "," tmaJsons}]," ++
     s!"\"descriptor_sites\":[{String.intercalate "," descJsons}]," ++
     s!"\"tmem_sites\":[{String.intercalate "," tmemJsons}]," ++
+    s!"\"overflow_findings\":{overflowArr}," ++
     s!"\"warnings\":{jsonStrList k.warnings.toList}" ++
     "}"
 

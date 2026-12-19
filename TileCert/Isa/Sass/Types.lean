@@ -189,6 +189,8 @@ structure SassKernelResult where
   unresolvedSites  : Nat
   errorSites       : Nat
   warnings         : Array String
+  overflowFindings : Array IsaOverflowFinding := #[]
+  verifiedAddressBounds : Array VerifiedAddressBound := #[]
   deriving Repr
 
 /-! ### 3. Low-Level SASS Line & Operand Parsing -/

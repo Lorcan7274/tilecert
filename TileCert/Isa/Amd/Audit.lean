@@ -4,6 +4,7 @@
 -/
 import TileCert.Isa.NumericLint
 import TileCert.Isa.Amd.Symbolic
+import TileCert.Isa.Amd.Overflow
 
 namespace TileCert.Isa
 
@@ -1715,11 +1716,23 @@ def detectAmdNumericGuardrails (name : String) (lines : Array String) (depths : 
 def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKernelMeta)
     (lines : Array String) (fileTable : Std.HashMap Nat String := {})
     (constArgs : List (String × Nat) := [])
-    (alignedArgs : List (String × Nat) := []) : AmdKernelResult := Id.run do
+    (alignedArgs : List (String × Nat) := [])
+    (checkOverflow : Bool := false) : AmdKernelResult := Id.run do
   let instrs := lines.map parseAmdLine
   let loopInfo := computeLoopAnalysis instrs lines
   let (gDevecB, gDevecHotB, gDevecWarns) := detectAmdGlobalDevecBursts instrs loopInfo.depths
   let (numSlow, accFp64, intDiv, fp16Devec, numWarns) := detectAmdNumericGuardrails name lines loopInfo.depths
+  let (ovFindings, ovBounds) : Array IsaOverflowFinding × Array VerifiedAddressBound :=
+    if checkOverflow then auditAmdAddressOverflowWithBounds lines fileTable constArgs else (#[], #[])
+  let mut ovErrors : Array String := #[]
+  let mut ovWarns : Array String := #[]
+  for ov in ovFindings do
+    let loc := match ov.sourceFile, ov.sourceLine with
+      | some sf, some sl => s!" ({sf}:{sl})"
+      | _, _ => ""
+    let msg := s!"{ov.kind.tag} pc={ov.pc}{loc}: {ov.detail}"
+    if ov.proved then ovErrors := ovErrors.push msg
+    else ovWarns := ovWarns.push msg
   let (res0Raw, sawWaveSkip) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 0
   let res0 := { res0Raw with
     globalDevecBursts := gDevecB,
@@ -1728,7 +1741,10 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     hotAccidentalFp64 := accFp64,
     hotIntDivOps := intDiv,
     hotFp16ScalarOps := fp16Devec,
-    warnings := res0Raw.warnings ++ gDevecWarns ++ numWarns
+    overflowFindings := ovFindings,
+    verifiedAddressBounds := ovBounds,
+    errors := res0Raw.errors ++ ovErrors,
+    warnings := res0Raw.warnings ++ gDevecWarns ++ numWarns ++ ovWarns
   }
   let hasDeadSite := res0.sites.any (fun s => s.activeLanes == 0)
   if !sawWaveSkip && !hasDeadSite then
@@ -2028,7 +2044,8 @@ def splitAmdModule (text : String) : Array (String × AmdKernelMeta × Array Str
 def auditAmdAsmTextFiltered (text : String) (archOpt : Option AmdGpuArch := none)
     (constArgs : List (String × Nat) := [])
     (alignedArgs : List (String × Nat) := [])
-    (firstPartyOnly : Bool := false) : Array AmdKernelResult × Nat :=
+    (firstPartyOnly : Bool := false)
+    (checkOverflow : Bool := false) : Array AmdKernelResult × Nat :=
   let arch := archOpt.getD (detectAmdArch text)
   let lineArr := fastSplitLines text
   let fileTable := parseDwarfFileTable lineArr
@@ -2038,14 +2055,15 @@ def auditAmdAsmTextFiltered (text : String) (archOpt : Option AmdGpuArch := none
     else parsed
   let omitted := parsed.size - selected.size
   let res := parallelMapBalanced selected (fun (_, _, body) => body.size + 1) fun (nm, m, body) =>
-    auditAmdKernelLines nm arch m body fileTable constArgs alignedArgs
+    auditAmdKernelLines nm arch m body fileTable constArgs alignedArgs checkOverflow
   (res, omitted)
 
 /-- Audit an entire AMDGPU `.s` or `llvm-objdump` text natively in Lean 4 (zero Python). -/
 def auditAmdAsmText (text : String) (archOpt : Option AmdGpuArch := none)
     (constArgs : List (String × Nat) := [])
-    (alignedArgs : List (String × Nat) := []) : Array AmdKernelResult :=
-  (auditAmdAsmTextFiltered text archOpt constArgs alignedArgs false).1
+    (alignedArgs : List (String × Nat) := [])
+    (checkOverflow : Bool := false) : Array AmdKernelResult :=
+  (auditAmdAsmTextFiltered text archOpt constArgs alignedArgs false checkOverflow).1
 
 
 end TileCert.Isa

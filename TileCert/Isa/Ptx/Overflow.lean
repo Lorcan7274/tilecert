@@ -24,33 +24,8 @@ namespace TileCert.Isa
 
 open TileCert.Hardware
 
-/-- Category of address-sink integer safety finding. -/
-inductive OverflowFindingKind where
-  | int32OffsetOverflow
-  | shiftUb
-  | divByZero
-  deriving Repr, BEq, DecidableEq
-
-def OverflowFindingKind.tag : OverflowFindingKind → String
-  | .int32OffsetOverflow => "INT32-OFFSET-OVERFLOW"
-  | .shiftUb             => "SHIFT-UB"
-  | .divByZero           => "DIV-BY-ZERO"
-
-def OverflowFindingKind.sarifRuleId : OverflowFindingKind → String
-  | .int32OffsetOverflow => "tilecert/int32-offset-overflow"
-  | .shiftUb             => "tilecert/shift-ub"
-  | .divByZero           => "tilecert/div-by-zero"
-
-/-- Single address-sink integer overflow / shift-UB / div-by-zero finding. -/
-structure PtxOverflowFinding where
-  pc         : Nat
-  opcode     : String
-  kind       : OverflowFindingKind
-  proved     : Bool
-  detail     : String
-  sourceFile : Option String := none
-  sourceLine : Option Nat := none
-  deriving Repr, BEq
+/-- Compatibility alias for shared `IsaOverflowFinding`. -/
+abbrev PtxOverflowFinding := IsaOverflowFinding
 
 private def stripPtxReg (tok : String) : String :=
   let t := trimS tok
@@ -193,9 +168,10 @@ private def isUnsignedOp (op : String) : Bool :=
   hasSub op ".u32" || hasSub op ".u64" || hasSub op ".u16"
 
 /-- Analyze a parsed NVPTX kernel for address-sink 32-bit integer offset overflow,
-    provable shift-amount UB, and unguarded address-calculation division by zero. -/
-def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
-    Array PtxOverflowFinding := Id.run do
+    provable shift-amount UB, and unguarded address-calculation division by zero,
+    returning `(findings, verifiedBounds)` for `--emit-cert`. -/
+def auditPtxAddressOverflowWithBounds (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
+    Array IsaOverflowFinding × Array VerifiedAddressBound := Id.run do
   let insts := k.insts
   let n := insts.size
   let sinkPcs := computeAddressSinkPcs insts
@@ -205,13 +181,14 @@ def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × N
   let mut env : Std.HashMap String RegOverflowMeta := {}
   let mut nonzeroRegs : Std.HashSet String := {}
   let mut predNonzero : Std.HashMap String (String × Bool) := {} -- pred -> (reg, trueIfPosGuardMeansNonZero)
-  let mut findings : Array PtxOverflowFinding := #[]
+  let mut findings : Array IsaOverflowFinding := #[]
+  let mut verifiedBounds : Array VerifiedAddressBound := #[]
   let mut seenKeys : Std.HashSet (Nat × Nat) := {}
 
   let record (pc : Nat) (op : String) (kind : OverflowFindingKind) (proved : Bool)
       (detail : String) (sf : Option String) (sl : Option Nat)
-      (fArr : Array PtxOverflowFinding) (sk : Std.HashSet (Nat × Nat)) :
-      Array PtxOverflowFinding × Std.HashSet (Nat × Nat) :=
+      (fArr : Array IsaOverflowFinding) (sk : Std.HashSet (Nat × Nat)) :
+      Array IsaOverflowFinding × Std.HashSet (Nat × Nat) :=
     let ktag := match kind with | .int32OffsetOverflow => 0 | .shiftUb => 1 | .divByZero => 2
     if sk.contains (pc, ktag) then (fArr, sk)
     else (fArr.push { pc, opcode := op, kind, proved, detail, sourceFile := sf, sourceLine := sl }, sk.insert (pc, ktag))
@@ -312,7 +289,7 @@ def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × N
             let rng := IntRange.andMaskNonneg m1.range mask
             env := env.insert dst { range := rng, paramNames := m1.paramNames, usesGrid := m1.usesGrid }
           else
-            env := env.insert dst { range := IntRange.u32Full }
+            env := env.erase dst
       | _, _ => pure ()
       continue
 
@@ -326,33 +303,36 @@ def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × N
           let detail := s!"provable shift UB on {w}-bit `{op}`: shift amount in [{shM.range.lo}, {shM.range.hi}] is outside [0, {w - 1}]"
           let (f', sk') := record pc op .shiftUb true detail inst.sourceFile inst.sourceLine findings seenKeys
           findings := f'; seenKeys := sk'
-        else if op.startsWith "shl." && isConstMeta shM && shM.range.lo ≥ 0 && shM.range.lo < w then
-          let kSh := shM.range.lo.toNat
-          if let some baseM := m0? then
-            let newRng := IntRange.shlConst baseM.range kSh
-            let is32 := w == 32
-            let newDepth := if is32 && kSh > 0 then baseM.mul32Depth + 1 else baseM.mul32Depth
-            let newMulConst := if is32 then baseM.mulByConst * (2 ^ kSh) else baseM.mulByConst
-            let srcPc := if baseM.srcPc != 0 then baseM.srcPc else pc
-            let srcOp := if !baseM.srcOp.isEmpty then baseM.srcOp else op
-            env := env.insert dst {
-              range := newRng, paramNames := baseM.paramNames, usesGrid := baseM.usesGrid,
-              mul32Depth := newDepth, mulByParam := baseM.mulByParam,
-              mulByConst := newMulConst, srcPc := srcPc, srcOp := srcOp
-            }
-            -- Concrete provable overflow on 32-bit `shl.b32` with bounded inputs
-            -- (only when magnitude exceeds BOTH s32 and u32, never small signed offsets like [-508, 12])
-            if is32 && baseM.paramNames.isEmpty && !baseM.usesGrid && !newRng.fitsS32 && !newRng.fitsU32 then
-              let detail := s!"provable 32-bit shift overflow in `{op}`: exact range [{newRng.lo}, {newRng.hi}] exceeds 32-bit range"
-              let (f', sk') := record pc op .int32OffsetOverflow true detail inst.sourceFile inst.sourceLine findings seenKeys
-              findings := f'; seenKeys := sk'
-        else if op.startsWith "shr." && isConstMeta shM && shM.range.lo ≥ 0 && shM.range.lo < w then
-          let kSh := shM.range.lo.toNat
-          if let some baseM := m0? then
-            env := env.insert dst {
-              range := IntRange.shrNatConst baseM.range kSh,
-              paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
-            }
+        else
+          if shM.range.shiftSafe w then
+            verifiedBounds := verifiedBounds.push { pc, opcode := op, kind := .shiftSafe w, lo := shM.range.lo, hi := shM.range.hi }
+          if op.startsWith "shl." && isConstMeta shM && shM.range.lo ≥ 0 && shM.range.lo < w then
+            let kSh := shM.range.lo.toNat
+            if let some baseM := m0? then
+              let newRng := IntRange.shlConst baseM.range kSh
+              let is32 := w == 32
+              let newDepth := if is32 && kSh > 0 then baseM.mul32Depth + 1 else baseM.mul32Depth
+              let newMulConst := if is32 then baseM.mulByConst * (2 ^ kSh) else baseM.mulByConst
+              let srcPc := if baseM.srcPc != 0 then baseM.srcPc else pc
+              let srcOp := if !baseM.srcOp.isEmpty then baseM.srcOp else op
+              env := env.insert dst {
+                range := newRng, paramNames := baseM.paramNames, usesGrid := baseM.usesGrid,
+                mul32Depth := newDepth, mulByParam := baseM.mulByParam,
+                mulByConst := newMulConst, srcPc := srcPc, srcOp := srcOp
+              }
+              -- Concrete provable overflow on 32-bit `shl.b32` with bounded inputs
+              -- (only when magnitude exceeds BOTH s32 and u32, never small signed offsets like [-508, 12])
+              if is32 && baseM.paramNames.isEmpty && !baseM.usesGrid && !newRng.fitsS32 && !newRng.fitsU32 then
+                let detail := s!"provable 32-bit shift overflow in `{op}`: exact range [{newRng.lo}, {newRng.hi}] exceeds 32-bit range"
+                let (f', sk') := record pc op .int32OffsetOverflow true detail inst.sourceFile inst.sourceLine findings seenKeys
+                findings := f'; seenKeys := sk'
+          else if op.startsWith "shr." && isConstMeta shM && shM.range.lo ≥ 0 && shM.range.lo < w then
+            let kSh := shM.range.lo.toNat
+            if let some baseM := m0? then
+              env := env.insert dst {
+                range := IntRange.shrNatConst baseM.range kSh,
+                paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
+              }
       continue
 
     -- 5. `div.*` / `rem.*`: check unguarded divisor zero (`mayBeZero`) via `IntRangeModel`.
@@ -365,6 +345,8 @@ def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × N
           let detail := s!"provable division by zero in address-sink `{op}` (divisor is identically 0)"
           let (f', sk') := record pc op .divByZero true detail inst.sourceFile inst.sourceLine findings seenKeys
           findings := f'; seenKeys := sk'
+        else if !dM.range.mayBeZero then
+          verifiedBounds := verifiedBounds.push { pc, opcode := op, kind := .nonZero, lo := dM.range.lo, hi := dM.range.hi }
         else if dM.range.mayBeZero && !(isPtxRegName divTok && instGuardedNz divTok) then
           -- Anti-FP rule: only warn on computed expressions whose bounded interval contains 0
           -- (e.g., `tid.x`, `n - k`, `x & mask`), never bare `ld.param` kernel dimensions unless `--assume p=0`.
@@ -480,6 +462,11 @@ def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × N
       if let some mIn := evalRegOrLit env constArgs ntidX ntidY inst.srcs[0]! then
         let isU := op.endsWith ".u32"
         let fits := if isU then mIn.range.fitsU32 else mIn.range.fitsS32
+        if fits && mIn.paramNames.isEmpty && !mIn.usesGrid then
+          verifiedBounds := verifiedBounds.push {
+            pc, opcode := op, kind := if isU then .fitsU32 else .fitsS32,
+            lo := mIn.range.lo, hi := mIn.range.hi
+          }
         if !fits && mIn.mul32Depth > 0 then
           let concreteOverflow :=
             mIn.paramNames.isEmpty && !mIn.usesGrid &&
@@ -502,6 +489,10 @@ def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × N
         env := env.insert dst { range := mIn.range, paramNames := mIn.paramNames, usesGrid := mIn.usesGrid }
       continue
 
-  return findings
+  return (findings, verifiedBounds)
+
+def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
+    Array IsaOverflowFinding :=
+  (auditPtxAddressOverflowWithBounds k constArgs).1
 
 end TileCert.Isa

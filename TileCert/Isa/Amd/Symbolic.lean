@@ -144,6 +144,8 @@ structure AmdKernelResult where
   constAssumptions     : List (String × Nat) := []
   alignedAssumptions   : List (String × Nat) := []
   parametricSites      : Array AmdParamSiteResult := #[]
+  overflowFindings     : Array IsaOverflowFinding := #[]
+  verifiedAddressBounds : Array VerifiedAddressBound := #[]
   deriving Repr
 
 def stripInlineComment (s : String) : String := Id.run do

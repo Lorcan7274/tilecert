@@ -3,6 +3,7 @@
 -/
 import TileCert.Isa.NumericLint
 import TileCert.Isa.Sass.Cfg
+import TileCert.Isa.Sass.Overflow
 
 namespace TileCert.Isa
 
@@ -11,7 +12,8 @@ open TileCert.Hardware
 /-! ### 6. Main SASS Kernel & File Auditor -/
 
 /-- Audit one parsed SASS function and produce bank-conflict, parametric, coalescing, and anti-pattern findings. -/
-def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal : Bool := false) :
+def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal : Bool := false)
+    (checkOverflow : Bool := false) :
     SassKernelResult := Id.run do
   let mut instrs : Array SassInstr := #[]
   let mut labelToPc : Std.HashMap String Nat := {}
@@ -575,21 +577,33 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
     hotFp16ScalarOps := nlCounts.hotFp16ScalarOps
   }
 
+  let (overflowFindings, verifiedAddressBounds) : Array IsaOverflowFinding × Array VerifiedAddressBound :=
+    if checkOverflow then auditSassAddressOverflowWithBounds instrs else (#[], #[])
+  for ov in overflowFindings do
+    let loc := match ov.sourceFile, ov.sourceLine with
+      | some sf, some sl => s!" ({sf}:{sl})"
+      | _, _ => ""
+    if ov.proved then
+      errorSites := errorSites + 1
+    else
+      warnings := warnings.push s!"{ov.kind.tag} pc=0x{toHexStr ov.pc}{loc}: {ov.detail}"
+
   return {
     name, arch, totalInstrs := instrs.size,
     sites, parametricSites, globalSites,
     tmaSites, descSites, tmemSites, stats,
-    conflictSites, unresolvedSites, errorSites, warnings
+    conflictSites, unresolvedSites, errorSites, warnings,
+    overflowFindings, verifiedAddressBounds
   }
 
 /-- Audit all functions in a `cuobjdump --dump-sass` / `nvdisasm` text dump. -/
 def auditSassText (text : String) (archOverride : Option String := none)
-    (checkGlobal : Bool := false) : Array SassKernelResult := Id.run do
+    (checkGlobal : Bool := false) (checkOverflow : Bool := false) : Array SassKernelResult := Id.run do
   let funcs := splitSassFunctions text
   let mut out : Array SassKernelResult := #[]
   for (detectedArch, fnName, bodyLines) in funcs do
     let arch := archOverride.getD detectedArch
-    out := out.push (auditSassFunction arch fnName bodyLines checkGlobal)
+    out := out.push (auditSassFunction arch fnName bodyLines checkGlobal checkOverflow)
   return out
 
 

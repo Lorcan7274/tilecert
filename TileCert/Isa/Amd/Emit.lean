@@ -73,13 +73,14 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
   let sitesJson := "[" ++ String.intercalate "," (k.sites.toList.map amdSiteToJson) ++ "]"
   let gsitesJson := "[" ++ String.intercalate "," (k.globalSites.toList.map amdGlobalSiteToJson) ++ "]"
   let psitesJson := "[" ++ String.intercalate "," (k.parametricSites.toList.map amdParamSiteToJson) ++ "]"
+  let overflowJson := "[" ++ String.intercalate "," (k.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
   let errsJson := jsonStrList k.errors.toList
   let warnsJson := jsonStrList k.warnings.toList
   let assumesJson := jsonStrList k.assumptions.toList
   let resolvedTotal := k.ldsSitesSliced + k.parametricSites.size
   let boundaryJson := jsonVerificationBoundary
-    ["cdna3_cdna4_lds_bank_conflicts", "alignment", "bounds", "exec_mask_pruning", "parametric_periodicity"]
-    ["hot_loop_scratch_spills", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization"]
+    ["cdna3_cdna4_lds_bank_conflicts", "alignment", "bounds", "exec_mask_pruning", "parametric_periodicity", "int_range_address_overflow_shift_ub"]
+    ["hot_loop_scratch_spills", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization", "parametric_int32_offset_overflow"]
   "{" ++ String.intercalate "," [
     s!"\"name\":{jsonStr k.name}",
     s!"\"arch\":{jsonStr (amdArchStr k.arch)}",
@@ -127,6 +128,7 @@ def amdKernelResultToJson (k : AmdKernelResult) : String :=
     s!"\"lds_site_reports\":{sitesJson}",
     s!"\"parametric_sites\":{psitesJson}",
     s!"\"global_site_reports\":{gsitesJson}",
+    s!"\"overflow_findings\":{overflowJson}",
     s!"\"errors\":{errsJson}",
     s!"\"warnings\":{warnsJson}"
   ] ++ "}"
@@ -173,11 +175,14 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
         | .cdna3, .b8 | .cdna3, .b16 | .cdna3, .b32 => true
         | .cdna4, .b8 | .cdna4, .b16 | .cdna4, .b32 | .cdna4, .b64 => true
         | _, _ => false)
+  let hasOverflowBounds := ks.any fun k => !k.verifiedAddressBounds.isEmpty
   let mut lines : Array String := #[
     "import TileCert.Hardware.AmdLdsModel",
     "import TileCert.Hardware.Parametric",
     "import TileCert.Isa.Soundness"
   ]
+  if hasOverflowBounds then
+    lines := lines.push "import TileCert.Hardware.IntRangeModel"
   if hasBvCert then
     lines := lines.push "import Std.Tactic.BVDecide"
   lines := lines ++ #[
@@ -397,6 +402,8 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
                   lines := lines.push ""
                   paramEmitted := paramEmitted + 1
             | none => pure ()
+    if !k.verifiedAddressBounds.isEmpty then
+      lines := lines ++ emitVerifiedBoundsCertLines kIdx kTag "AMDGPU" k.verifiedAddressBounds maxCertSites
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.AmdGpu"
   return String.intercalate "\n" lines.toList ++ "\n"
