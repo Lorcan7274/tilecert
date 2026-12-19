@@ -95,6 +95,7 @@ structure PtxKernelResult where
   parametricSites      : Array PtxParamSiteResult := #[]
   overflowFindings     : Array IsaOverflowFinding := #[]
   verifiedAddressBounds : Array VerifiedAddressBound := #[]
+  verifiedAddrIr       : List AddrIrInstr := []
   deriving Repr
 
 def smemLimitForArch (arch : String) : Nat :=
@@ -1608,8 +1609,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     | .b64 => smemOpsB64 := smemOpsB64 + 1
     | .b128 | .b256 | .ldmatrix_x1 | .ldmatrix_x2 | .ldmatrix_x4 => smemOpsB128 := smemOpsB128 + 1
 
-  let (overflowFindings, verifiedAddressBounds) : Array IsaOverflowFinding × Array VerifiedAddressBound :=
-    if checkOverflow then auditPtxAddressOverflowWithBounds k constArgs else (#[], #[])
+  let (overflowFindings, verifiedAddressBounds, verifiedAddrIr) : Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr :=
+    if checkOverflow then auditPtxAddressOverflowFull k constArgs else (#[], #[], [])
   for ov in overflowFindings do
     let loc := match ov.sourceFile, ov.sourceLine with
       | some sf, some sl => s!" ({sf}:{sl})"
@@ -1666,7 +1667,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     ptxasFusedGroups := ptxasFusedGroups,
     parametricSites := parametricSites,
     overflowFindings := overflowFindings,
-    verifiedAddressBounds := verifiedAddressBounds
+    verifiedAddressBounds := verifiedAddressBounds,
+    verifiedAddrIr := verifiedAddrIr
   }
 
 /-- Audit an entire NVPTX module natively in Lean 4 (parallelized across kernels, with optional

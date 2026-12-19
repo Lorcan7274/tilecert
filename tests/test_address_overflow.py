@@ -520,6 +520,8 @@ def test_emit_cert_verified_address_bounds_ptx_sass_amd(tmp_path: Path, verify_l
     ptx_txt = verify_lean_cert(ptx_cert)
     assert "IntRange.shiftSafe_sound" in ptx_txt
     assert "IntRange.fitsU32_sound" in ptx_txt
+    assert "AllAddrChecksSafe" in ptx_txt
+    assert "checkAddrProgSafe_sound" in ptx_txt
 
     sass = """\
 \tcode for sm_90a
@@ -542,6 +544,8 @@ def test_emit_cert_verified_address_bounds_ptx_sass_amd(tmp_path: Path, verify_l
     sass_txt = verify_lean_cert(sass_cert)
     assert "IntRange.shiftSafe_sound" in sass_txt
     assert "IntRange.fitsS32_sound" in sass_txt
+    assert "AllAddrChecksSafe" in sass_txt
+    assert "checkAddrProgSafe_sound" in sass_txt
 
     amd = """\
 .amdgcn_target "amdgcn-amd-amdhsa--gfx942"
@@ -568,6 +572,8 @@ cert_amd_bounds:
     amd_txt = verify_lean_cert(amd_cert)
     assert "IntRange.shiftSafe_sound" in amd_txt
     assert "IntRange.fitsS32_sound" in amd_txt
+    assert "AllAddrChecksSafe" in amd_txt
+    assert "checkAddrProgSafe_sound" in amd_txt
 
 
 # ---------------------------------------------------------------------------

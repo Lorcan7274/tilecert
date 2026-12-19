@@ -20,6 +20,7 @@
 import Std.Data.HashMap
 import Std.Data.HashSet
 import TileCert.Hardware.IntRangeModel
+import TileCert.Isa.OverflowSoundness
 import TileCert.Isa.Ptx.Parse
 
 namespace TileCert.Isa
@@ -130,6 +131,58 @@ private structure PtxOvState where
   findings       : Array IsaOverflowFinding := #[]
   verifiedBounds : Array VerifiedAddressBound := #[]
   seenKeys       : Std.HashSet (Nat × Nat) := {}
+  ir             : AddrIrBuilder := {}
+
+private def lookupConstAssume (constArgs : List (String × Nat)) (name : String) : Option Nat :=
+  (constArgs.find? (fun kv => kv.1 == name || name.endsWith ("_" ++ kv.1))).map Prod.snd
+
+private def matPtxIrOp (ir : AddrIrBuilder) (constArgs : List (String × Nat))
+    (ntidX ntidY : Nat) (tok : String) : Nat × AddrIrBuilder :=
+  let t := stripPtxReg tok
+  if let some c := parseIntConst? t then
+    let (id, ir1) := ir.fresh
+    (id, ir1.push (.movConst id c))
+  else if t == "%tid.x" then
+    let lim := (lookupConstAssume constArgs "ntid.x").getD ntidX
+    let (id, ir1) := ir.fresh
+    (id, ir1.push (.movTid id lim))
+  else if t == "%tid.y" then
+    let lim := (lookupConstAssume constArgs "ntid.y").getD ntidY
+    let (id, ir1) := ir.fresh
+    (id, ir1.push (.movTid id lim))
+  else if t == "%tid.z" then
+    let (id, ir1) := ir.fresh
+    (id, ir1.push (.movTid id 64))
+  else if t == "%laneid" then
+    let (id, ir1) := ir.fresh
+    (id, ir1.push (.movTid id 32))
+  else if t == "%ntid.x" then
+    let (id, ir1) := ir.fresh
+    match lookupConstAssume constArgs "ntid.x" with
+    | some v => (id, ir1.push (.movConst id (v : Int)))
+    | none   => (id, ir1.push (.movParam id 1 (ntidX : Int)))
+  else if t == "%ntid.y" then
+    let (id, ir1) := ir.fresh
+    match lookupConstAssume constArgs "ntid.y" with
+    | some v => (id, ir1.push (.movConst id (v : Int)))
+    | none   => (id, ir1.push (.movParam id 1 (ntidY : Int)))
+  else if t == "%ntid.z" then
+    let (id, ir1) := ir.fresh
+    (id, ir1.push (.movParam id 1 64))
+  else if t == "%ctaid.x" || t == "%ctaid.y" || t == "%ctaid.z" then
+    let key := if t == "%ctaid.x" then "nctaid.x" else if t == "%ctaid.y" then "nctaid.y" else "nctaid.z"
+    let (id, ir1) := ir.fresh
+    match lookupConstAssume constArgs key with
+    | some v => (id, ir1.push (.movTid id v))
+    | none   => (id, ir1.push (.movParam id 0 U32_MAX))
+  else if t == "%nctaid.x" || t == "%nctaid.y" || t == "%nctaid.z" then
+    let key := (t.drop 1).toString
+    let (id, ir1) := ir.fresh
+    match lookupConstAssume constArgs key with
+    | some v => (id, ir1.push (.movConst id (v : Int)))
+    | none   => (id, ir1.push (.movParam id 1 U32_MAX))
+  else
+    ir.intern t
 
 private def canonPtxMulPair (a b : String) : String × String :=
   let ta := stripPtxReg a
@@ -143,9 +196,6 @@ private def shortPtxParamName (name : String) : String :=
 
 private def mergeParamNames (a b : List String) : List String :=
   b.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) a
-
-private def lookupConstAssume (constArgs : List (String × Nat)) (name : String) : Option Nat :=
-  (constArgs.find? (fun kv => kv.1 == name || name.endsWith ("_" ++ kv.1))).map Prod.snd
 
 private def evalRegOrLit (env : Std.HashMap String RegOverflowMeta)
     (constArgs : List (String × Nat)) (ntidX ntidY : Nat) (tok : String) : Option RegOverflowMeta :=
@@ -218,7 +268,10 @@ private def PtxOvState.recordBound (st : PtxOvState) (pc : Nat) (op : String)
   { st with verifiedBounds := st.verifiedBounds.push { pc, opcode := op, kind, lo, hi } }
 
 private def PtxOvState.killReg (st : PtxOvState) (dst : String) : PtxOvState :=
-  { st with env := st.env.erase dst, nonzeroRegs := st.nonzeroRegs.erase dst }
+  let ir1 := match st.ir.regIds[dst]? with
+    | some dId => st.ir.push (.kill dId)
+    | none     => st.ir
+  { st with env := st.env.erase dst, nonzeroRegs := st.nonzeroRegs.erase dst, ir := ir1 }
 
 private def PtxOvState.setReg (st : PtxOvState) (dst : String) (m : RegOverflowMeta)
     (preserveNz : Bool := false) : PtxOvState :=
@@ -230,11 +283,19 @@ private def PtxOvState.setReg (st : PtxOvState) (dst : String) (m : RegOverflowM
 
 private def PtxOvState.checkWidening (st : PtxOvState) (pc : Nat) (op : String)
     (isU : Bool) (mIn : RegOverflowMeta) (sf : Option String) (sl : Option Nat)
-    (recordVerified : Bool := true) : PtxOvState :=
+    (recordVerified : Bool := true) (srcTok? : Option String := none) : PtxOvState :=
   let fits := if isU then mIn.range.fitsU32 else mIn.range.fitsS32
   let st1 :=
     if recordVerified && fits && mIn.paramNames.isEmpty && !mIn.usesGrid then
-      st.recordBound pc op (if isU then .fitsU32 else .fitsS32) mIn.range.lo mIn.range.hi
+      let stB := st.recordBound pc op (if isU then .fitsU32 else .fitsS32) mIn.range.lo mIn.range.hi
+      match srcTok? with
+      | some tok =>
+          let t := stripPtxReg tok
+          if isPtxRegName t then
+            let (sId, ir1) := stB.ir.intern t
+            { stB with ir := ir1.push (if isU then .checkFitsU32 sId else .checkFitsS32 sId) }
+          else stB
+      | none => stB
     else st
   if !fits && mIn.mul32Depth > 0 then
     let concreteOverflow :=
@@ -269,7 +330,9 @@ private def stepPtxShift (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
       else
         let st1 :=
           if shM.range.shiftSafe w then
-            st.recordBound pc op (.shiftSafe w) shM.range.lo shM.range.hi
+            let stB := st.recordBound pc op (.shiftSafe w) shM.range.lo shM.range.hi
+            let (shId, ir1) := matPtxIrOp stB.ir constArgs ntidX ntidY inst.srcs[1]!
+            { stB with ir := ir1.push (.checkShiftSafe shId w) }
           else st
         if op.startsWith "shl." && isConstMeta shM && shM.range.lo ≥ 0 && shM.range.lo < w then
           let kSh := shM.range.lo.toNat
@@ -287,7 +350,9 @@ private def stepPtxShift (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
                 mul32Depth := newDepth, mulByParam := baseM.mulByParam,
                 mulByConst := newMulConst, srcPc := srcPc, srcOp := srcOp
               }
-              let st2 := st1.setReg dst mRes
+              let (aId, ir1) := matPtxIrOp st1.ir constArgs ntidX ntidY inst.srcs[0]!
+              let (dId, ir2) := ir1.intern dst
+              let st2 := { st1.setReg dst mRes with ir := ir2.push (.shlConst dId aId kSh) }
               if is32 && baseM.paramNames.isEmpty && !baseM.usesGrid && !newRng.fitsS32 && !newRng.fitsU32 then
                 let detail := s!"provable 32-bit shift overflow in `{op}`: exact range [{newRng.lo}, {newRng.hi}] exceeds 32-bit range"
                 st2.recordFinding pc op .int32OffsetOverflow true detail inst.sourceFile inst.sourceLine
@@ -296,10 +361,13 @@ private def stepPtxShift (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
           let kSh := shM.range.lo.toNat
           match m0? with
           | some baseM =>
-              st1.setReg dst {
+              let (aId, ir1) := matPtxIrOp st1.ir constArgs ntidX ntidY inst.srcs[0]!
+              let (dId, ir2) := ir1.intern dst
+              let ir3 := if 0 ≤ baseM.range.lo then ir2.push (.shrNatConst dId aId kSh) else ir2.push (.kill dId)
+              { st1.setReg dst {
                 range := IntRange.shrNatConst baseM.range kSh,
                 paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
-              }
+              } with ir := ir3 }
           | none => st1.killReg dst
         else st1.killReg dst
 
@@ -326,7 +394,9 @@ private def stepPtxDivRem (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
           let detail := s!"provable division by zero in address-sink `{op}` (divisor is identically 0)"
           st.recordFinding pc op .divByZero true detail inst.sourceFile inst.sourceLine
         else if !dM.range.mayBeZero then
-          st.recordBound pc op .nonZero dM.range.lo dM.range.hi
+          let stB := st.recordBound pc op .nonZero dM.range.lo dM.range.hi
+          let (dvId, ir1) := matPtxIrOp stB.ir constArgs ntidX ntidY inst.srcs[1]!
+          { stB with ir := ir1.push (.checkNonZero dvId) }
         else if dM.range.mayBeZero && !(isPtxRegName divTok && instGuardedNz divTok) then
           if dM.paramNames.isEmpty && !dM.usesGrid && dM.range.lo ≤ 0 && dM.range.hi ≥ 0 && dM.range.hi ≤ 1024 then
             let detail := s!"unguarded address-sink `{op}`: divisor `{divTok}` range [{dM.range.lo}, {dM.range.hi}] includes 0 without dominating zero-guard"
@@ -336,10 +406,14 @@ private def stepPtxDivRem (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
   match m0?, m1? with
   | some aM, some dM =>
       if op.startsWith "rem." && isConstMeta dM && dM.range.lo > 0 then
-        st1.setReg dst {
-          range := IntRange.modConstNonneg aM.range dM.range.lo.toNat,
+        let (aId, ir1) := matPtxIrOp st1.ir constArgs ntidX ntidY inst.srcs[0]!
+        let (dId, ir2) := ir1.intern dst
+        let mVal := dM.range.lo.toNat
+        let ir3 := if 0 ≤ aM.range.lo && 0 < mVal then ir2.push (.modConst dId aId mVal) else ir2.push (.kill dId)
+        { st1.setReg dst {
+          range := IntRange.modConstNonneg aM.range mVal,
           paramNames := aM.paramNames, usesGrid := aM.usesGrid
-        }
+        } with ir := ir3 }
       else st1.killReg dst
   | _, _ => st1.killReg dst
 
@@ -392,21 +466,24 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
         else if op.startsWith "ld.param." && inst.srcs.size ≥ 1 then
           let pname := stripPtxReg inst.srcs[0]!
           let w := opBitWidth op
+          let (dId, ir1) := st.ir.intern dst
           match lookupConstAssume constArgs pname with
           | some v =>
-              st.setReg dst { range := IntRange.const (v : Int) }
+              { st.setReg dst { range := IntRange.const (v : Int) } with ir := ir1.push (.movConst dId (v : Int)) }
           | none =>
               let rng :=
                 if w == 64 then (if isUnsignedOp op then IntRange.u64Full else IntRange.s64Full)
                 else if isUnsignedOp op then IntRange.u32Full
                 else IntRange.s32Full
-              st.setReg dst { range := rng, paramNames := [pname] }
+              { st.setReg dst { range := rng, paramNames := [pname] } with ir := ir1.push (.movParam dId rng.lo rng.hi) }
         -- 2. `mov.* %d, %s`
         else if op.startsWith "mov." && inst.srcs.size ≥ 1 then
           match evalRegOrLit st.env constArgs ntidX ntidY inst.srcs[0]! with
           | some m =>
               let srcTok := stripPtxReg inst.srcs[0]!
-              let st1 := st.setReg dst m
+              let (sId, ir1) := matPtxIrOp st.ir constArgs ntidX ntidY inst.srcs[0]!
+              let (dId, ir2) := ir1.intern dst
+              let st1 := { st.setReg dst m with ir := ir2.push (.movReg dId sId) }
               if isPtxRegName srcTok && st.nonzeroRegs.contains srcTok then
                 { st1 with nonzeroRegs := st1.nonzeroRegs.insert dst }
               else st1
@@ -417,9 +494,17 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
                 evalRegOrLit st.env constArgs ntidX ntidY inst.srcs[1]! with
           | some m0, some m1 =>
               if isConstMeta m1 && m1.range.lo ≥ 0 then
-                st.setReg dst { range := IntRange.andMaskNonneg m0.range m1.range.lo.toNat, paramNames := m0.paramNames, usesGrid := m0.usesGrid }
+                let mask := m1.range.lo.toNat
+                let (aId, ir1) := matPtxIrOp st.ir constArgs ntidX ntidY inst.srcs[0]!
+                let (dId, ir2) := ir1.intern dst
+                let ir3 := if 0 ≤ m0.range.lo then ir2.push (.andMask dId aId mask) else ir2.push (.kill dId)
+                { st.setReg dst { range := IntRange.andMaskNonneg m0.range mask, paramNames := m0.paramNames, usesGrid := m0.usesGrid } with ir := ir3 }
               else if isConstMeta m0 && m0.range.lo ≥ 0 then
-                st.setReg dst { range := IntRange.andMaskNonneg m1.range m0.range.lo.toNat, paramNames := m1.paramNames, usesGrid := m1.usesGrid }
+                let mask := m0.range.lo.toNat
+                let (aId, ir1) := matPtxIrOp st.ir constArgs ntidX ntidY inst.srcs[1]!
+                let (dId, ir2) := ir1.intern dst
+                let ir3 := if 0 ≤ m1.range.lo then ir2.push (.andMask dId aId mask) else ir2.push (.kill dId)
+                { st.setReg dst { range := IntRange.andMaskNonneg m1.range mask, paramNames := m1.paramNames, usesGrid := m1.usesGrid } with ir := ir3 }
               else st.killReg dst
           | _, _ => st.killReg dst
         -- 4. `shl.*` / `shr.*`
@@ -435,7 +520,11 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
           | some m0, some m1 =>
               let rng := if op.startsWith "add." then IntRange.add m0.range m1.range else IntRange.sub m0.range m1.range
               let carry := if m0.mul32Depth ≥ m1.mul32Depth then m0 else m1
-              st.setReg dst {
+              let (aId, ir1) := matPtxIrOp st.ir constArgs ntidX ntidY inst.srcs[0]!
+              let (bId, ir2) := matPtxIrOp ir1 constArgs ntidX ntidY inst.srcs[1]!
+              let (dId, ir3) := ir2.intern dst
+              let irIns := if op.startsWith "add." then AddrIrInstr.add dId aId bId else AddrIrInstr.sub dId aId bId
+              { st.setReg dst {
                 range := rng,
                 paramNames := mergeParamNames m0.paramNames m1.paramNames,
                 usesGrid := m0.usesGrid || m1.usesGrid,
@@ -443,7 +532,7 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
                 mulByParam := m0.mulByParam || m1.mulByParam,
                 mulByConst := max m0.mulByConst m1.mulByConst,
                 srcPc := carry.srcPc, srcOp := carry.srcOp
-              }
+              } with ir := ir3.push irIns }
           | _, _ => st.killReg dst
         -- 7. `mul.wide.{s32,u32}` / `mad.wide.{s32,u32}`: safe 64-bit widening
         else if (op.startsWith "mul.wide." || op.startsWith "mad.wide.") && inst.srcs.size ≥ 2 then
@@ -457,11 +546,19 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
           | some m0, some m1 =>
               let prod := IntRange.mul m0.range m1.range
               let rng := match m2? with | some m2 => IntRange.add prod m2.range | none => prod
-              st2.setReg dst {
+              let (aId, ir1) := matPtxIrOp st2.ir constArgs ntidX ntidY inst.srcs[0]!
+              let (bId, ir2) := matPtxIrOp ir1 constArgs ntidX ntidY inst.srcs[1]!
+              let (dId, ir3) := ir2.intern dst
+              let ir4 :=
+                if inst.srcs.size ≥ 3 && m2?.isSome then
+                  let (cId, ir3') := matPtxIrOp ir3 constArgs ntidX ntidY inst.srcs[2]!
+                  ir3'.push (.mad dId aId bId cId)
+                else ir3.push (.mul dId aId bId)
+              { st2.setReg dst {
                 range := rng,
                 paramNames := mergeParamNames m0.paramNames m1.paramNames,
                 usesGrid := m0.usesGrid || m1.usesGrid
-              }
+              } with ir := ir4 }
           | _, _ => st2.killReg dst
         -- 8. `mul.hi.{s32,u32}` / `mad.hi.{s32,u32}`: pair with matching `mul.lo` for 64-bit products
         else if (op.startsWith "mul.hi." || op.startsWith "mad.hi.") && inst.srcs.size ≥ 2 then
@@ -487,8 +584,13 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
           let isZero1 := match m1? with | some m => isConstMeta m && m.range.lo == 0 | none => false
           if isZero0 || isZero1 then
             match m2? with
-            | some m2 => st.setReg dst m2
-            | none    => st.setReg dst { range := IntRange.const 0 }
+            | some m2 =>
+                let (cId, ir1) := matPtxIrOp st.ir constArgs ntidX ntidY inst.srcs[2]!
+                let (dId, ir2) := ir1.intern dst
+                { st.setReg dst m2 with ir := ir2.push (.movReg dId cId) }
+            | none =>
+                let (dId, ir1) := st.ir.intern dst
+                { st.setReg dst { range := IntRange.const 0 } with ir := ir1.push (.movConst dId 0) }
           else
             match m0?, m1? with
             | some m0, some m1 =>
@@ -516,12 +618,20 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
                   if isConstMeta m0 && m0.range.lo ≥ 0 then m0.range.lo.toNat
                   else if isConstMeta m1 && m1.range.lo ≥ 0 then m1.range.lo.toNat
                   else 1
-                let st1 := st.setReg dst {
+                let (aId, ir1) := matPtxIrOp st.ir constArgs ntidX ntidY inst.srcs[0]!
+                let (bId, ir2) := matPtxIrOp ir1 constArgs ntidX ntidY inst.srcs[1]!
+                let (dId, ir3) := ir2.intern dst
+                let ir4 :=
+                  if inst.srcs.size ≥ 3 && m2?.isSome then
+                    let (cId, ir3') := matPtxIrOp ir3 constArgs ntidX ntidY inst.srcs[2]!
+                    ir3'.push (.mad dId aId bId cId)
+                  else ir3.push (.mul dId aId bId)
+                let st1 := { st.setReg dst {
                   range := rng, paramNames := params, usesGrid := grid,
                   mul32Depth := depth, mulByParam := mulP,
                   mulByConst := max (max m0.mulByConst m1.mulByConst) cFac,
                   srcPc := pc, srcOp := op
-                }
+                } with ir := ir4 }
                 if is32 && !alreadyHasHi && !isTrivialMul then
                   { st1 with mulLoByPair := st1.mulLoByPair.insert pairKey dst }
                 else st1
@@ -533,17 +643,20 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
           | none => st.killReg dst
           | some mIn =>
               let isU := op.endsWith ".u32"
-              let st1 := st.checkWidening pc op isU mIn inst.sourceFile inst.sourceLine true
-              st1.setReg dst { range := mIn.range, paramNames := mIn.paramNames, usesGrid := mIn.usesGrid }
+              let st1 := st.checkWidening pc op isU mIn inst.sourceFile inst.sourceLine true (some inst.srcs[0]!)
+              let (sId, ir1) := matPtxIrOp st1.ir constArgs ntidX ntidY inst.srcs[0]!
+              let (dId, ir2) := ir1.intern dst
+              { st1.setReg dst { range := mIn.range, paramNames := mIn.paramNames, usesGrid := mIn.usesGrid } with
+                ir := ir2.push (.movReg dId sId) }
         -- 11. Any other instruction redefining `dst` invalidates stale metadata & nonzero proof.
         else
           st.killReg dst
 
 /-- Analyze a parsed NVPTX kernel for address-sink 32-bit integer offset overflow,
     provable shift-amount UB, and unguarded address-calculation division by zero,
-    returning `(findings, verifiedBounds)` for `--emit-cert`. -/
-def auditPtxAddressOverflowWithBounds (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
-    Array IsaOverflowFinding × Array VerifiedAddressBound := Id.run do
+    returning `(findings, verifiedBounds, verifiedAddrIr)` for `--emit-cert`. -/
+def auditPtxAddressOverflowFull (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
+    Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
   let insts := k.insts
   let sinkPcs := computeAddressSinkPcs insts
   let ntidX := k.ntidX?.getD 1024
@@ -551,7 +664,12 @@ def auditPtxAddressOverflowWithBounds (k : ParsedPtxKernel) (constArgs : List (S
   let mut st : PtxOvState := {}
   for pc in [0:insts.size] do
     st := stepPtxOvInst st pc insts[pc]! sinkPcs[pc]! constArgs ntidX ntidY
-  return (st.findings, st.verifiedBounds)
+  return (st.findings, st.verifiedBounds, st.ir.finalize)
+
+def auditPtxAddressOverflowWithBounds (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
+    Array IsaOverflowFinding × Array VerifiedAddressBound :=
+  let (f, b, _) := auditPtxAddressOverflowFull k constArgs
+  (f, b)
 
 def auditPtxAddressOverflow (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
     Array IsaOverflowFinding :=

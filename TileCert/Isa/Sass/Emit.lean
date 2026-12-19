@@ -52,13 +52,16 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
   let hasDescCert := ks.any fun k => k.descSites.any fun d =>
     (d.status == "certified" || d.status == "verified_hi32") && d.ok
   let hasOverflowBounds := ks.any fun k => !k.verifiedAddressBounds.isEmpty
+  let hasAddrIr := ks.any fun k => !k.verifiedAddrIr.isEmpty
   let needsSoundness := hasIdemSts || hasTmaCert || hasTmemCert
-  let needsIsa := needsSoundness || hasDescCert
+  let needsIsa := needsSoundness || hasDescCert || hasAddrIr
   let mut lines : Array String := #[
     "import TileCert.Hardware.BankModel"
   ]
   if hasOverflowBounds then
     lines := lines.push "import TileCert.Hardware.IntRangeModel"
+  if hasAddrIr then
+    lines := lines.push "import TileCert.Isa.OverflowSoundness"
   if needsSoundness then
     lines := lines.push "import TileCert.Isa.Soundness"
   else if hasDescCert then
@@ -213,6 +216,8 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
     -- 6. Verified address-sink integer range & shift safety certificates
     if !k.verifiedAddressBounds.isEmpty then
       lines := lines ++ emitVerifiedBoundsCertLines kIdx kTag "SASS" k.verifiedAddressBounds maxCertSites
+    if !k.verifiedAddrIr.isEmpty then
+      lines := lines ++ emitAddrIrCertLines kIdx kTag "SASS" k.verifiedAddrIr
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.Sass"
   return String.intercalate "\n" lines.toList ++ "\n"

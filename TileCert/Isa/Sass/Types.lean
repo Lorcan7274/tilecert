@@ -9,6 +9,7 @@ import TileCert.Hardware.TmemModel
 import TileCert.Hardware.OptimizerModel
 import TileCert.Hardware.Parametric
 import TileCert.Isa.Common
+import TileCert.Isa.OverflowSoundness
 import TileCert.Isa.Sass.Semantics
 
 namespace TileCert.Isa
@@ -191,6 +192,7 @@ structure SassKernelResult where
   warnings         : Array String
   overflowFindings : Array IsaOverflowFinding := #[]
   verifiedAddressBounds : Array VerifiedAddressBound := #[]
+  verifiedAddrIr   : List AddrIrInstr := []
   deriving Repr
 
 /-! ### 3. Low-Level SASS Line & Operand Parsing -/

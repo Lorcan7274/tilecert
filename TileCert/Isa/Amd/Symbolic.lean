@@ -4,6 +4,7 @@
 -/
 import Std.Data.HashSet
 import TileCert.Hardware.Parametric
+import TileCert.Isa.OverflowSoundness
 import TileCert.Isa.Amd.Parse
 
 namespace TileCert.Isa
@@ -146,6 +147,7 @@ structure AmdKernelResult where
   parametricSites      : Array AmdParamSiteResult := #[]
   overflowFindings     : Array IsaOverflowFinding := #[]
   verifiedAddressBounds : Array VerifiedAddressBound := #[]
+  verifiedAddrIr       : List AddrIrInstr := []
   deriving Repr
 
 def stripInlineComment (s : String) : String := Id.run do

@@ -176,6 +176,7 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
         | .cdna4, .b8 | .cdna4, .b16 | .cdna4, .b32 | .cdna4, .b64 => true
         | _, _ => false)
   let hasOverflowBounds := ks.any fun k => !k.verifiedAddressBounds.isEmpty
+  let hasAddrIr := ks.any fun k => !k.verifiedAddrIr.isEmpty
   let mut lines : Array String := #[
     "import TileCert.Hardware.AmdLdsModel",
     "import TileCert.Hardware.Parametric",
@@ -183,6 +184,8 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
   ]
   if hasOverflowBounds then
     lines := lines.push "import TileCert.Hardware.IntRangeModel"
+  if hasAddrIr then
+    lines := lines.push "import TileCert.Isa.OverflowSoundness"
   if hasBvCert then
     lines := lines.push "import Std.Tactic.BVDecide"
   lines := lines ++ #[
@@ -404,6 +407,8 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
             | none => pure ()
     if !k.verifiedAddressBounds.isEmpty then
       lines := lines ++ emitVerifiedBoundsCertLines kIdx kTag "AMDGPU" k.verifiedAddressBounds maxCertSites
+    if !k.verifiedAddrIr.isEmpty then
+      lines := lines ++ emitAddrIrCertLines kIdx kTag "AMDGPU" k.verifiedAddrIr
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.AmdGpu"
   return String.intercalate "\n" lines.toList ++ "\n"

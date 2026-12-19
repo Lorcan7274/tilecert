@@ -20,6 +20,7 @@
 import Std.Data.HashMap
 import Std.Data.HashSet
 import TileCert.Hardware.IntRangeModel
+import TileCert.Isa.OverflowSoundness
 import TileCert.Isa.Amd.Parse
 import TileCert.Isa.Amd.Symbolic
 
@@ -186,6 +187,33 @@ private structure AmdOvState where
   findings       : Array IsaOverflowFinding := #[]
   verifiedBounds : Array VerifiedAddressBound := #[]
   seenKeys       : Std.HashSet (Nat × Nat) := {}
+  ir             : AddrIrBuilder := {}
+
+private def killAmdIr (ir : AddrIrBuilder) (r : String) : AddrIrBuilder :=
+  match ir.regIds[r]? with
+  | some id => ir.push (.kill id)
+  | none    => ir
+
+private def matAmdIrOp (ir : AddrIrBuilder) (rawTok : String) : Nat × AddrIrBuilder :=
+  let t := trimStr rawTok
+  match parseIntHexDec? t with
+  | some k =>
+      let (id, ir1) := ir.fresh
+      (id, ir1.push (.movConst id k))
+  | none =>
+      match parseRegRange? t with
+      | some rng =>
+          let key := amdOvRegKey rng.kind rng.lo
+          match ir.regIds[key]? with
+          | some id => (id, ir)
+          | none =>
+              if rng.kind == .sgpr then
+                let (id, ir1) := ir.intern key
+                (id, ir1.push (.movParam id 0 U32_MAX))
+              else ir.intern key
+      | none =>
+          let (id, ir1) := ir.fresh
+          (id, ir1.push (.kill id))
 
 private def canonMulPair (a b : String) : String × String :=
   let ta := trimStr a
@@ -229,11 +257,17 @@ private def AmdOvState.recordBound (st : AmdOvState) (pc : Nat) (op : String)
   { st with verifiedBounds := st.verifiedBounds.push { pc, opcode := op, kind, lo, hi } }
 
 private def AmdOvState.checkWidening (st : AmdOvState) (pc : Nat) (op : String) (isU : Bool)
-    (mIn : AmdOverflowMeta) (sf : Option String) (sl : Option Nat) : AmdOvState :=
+    (mIn : AmdOverflowMeta) (sf : Option String) (sl : Option Nat)
+    (srcTok? : Option String := none) : AmdOvState :=
   let fits := if isU then mIn.range.fitsU32 else mIn.range.fitsS32
   let st1 :=
     if fits && mIn.paramNames.isEmpty && !mIn.usesGrid then
-      st.recordBound pc op (if isU then .fitsU32 else .fitsS32) mIn.range.lo mIn.range.hi
+      let stB := st.recordBound pc op (if isU then .fitsU32 else .fitsS32) mIn.range.lo mIn.range.hi
+      match srcTok? with
+      | some tok =>
+          let (sId, ir1) := matAmdIrOp stB.ir tok
+          { stB with ir := ir1.push (if isU then .checkFitsU32 sId else .checkFitsS32 sId) }
+      | none => stB
     else st
   if !fits && mIn.mul32Depth > 0 then
     let concreteOverflow :=
@@ -270,10 +304,11 @@ private def stepAmdShift (st0 : AmdOvState) (ins : RawAmdInst) (dstRng : AmdRegR
     match mSh?, mVal? with
     | some mSh, some mVal =>
         if isConstAmdMeta mSh && mSh.range.lo == 31 then
-          let st1 := st0.checkWidening pc op false mVal ins.sourceFile ins.sourceLine
-          { st1 with env := st1.env.insert dst { range := ⟨-1, 0⟩ } }
-        else { st0 with env := st0.env.erase dst }
-    | _, _ => { st0 with env := st0.env.erase dst }
+          let st1 := st0.checkWidening pc op false mVal ins.sourceFile ins.sourceLine (some valTok)
+          let (dId, ir1) := st1.ir.intern dst
+          { st1 with env := st1.env.insert dst { range := ⟨-1, 0⟩ }, ir := ir1.push (.movParam dId (-1) 0) }
+        else { st0 with env := st0.env.erase dst, ir := killAmdIr st0.ir dst }
+    | _, _ => { st0 with env := st0.env.erase dst, ir := killAmdIr st0.ir dst }
   else
     -- 64-bit left shift `v_lshlrev_b64 v[lo:hi], sh, v[lo:hi]`: check zero-extended low word
     let st1 :=
@@ -304,7 +339,9 @@ private def stepAmdShift (st0 : AmdOvState) (ins : RawAmdInst) (dstRng : AmdRegR
         else
           let st2 :=
             if shM.range.shiftSafe w then
-              st1.recordBound pc op (.shiftSafe w) shM.range.lo shM.range.hi
+              let stB := st1.recordBound pc op (.shiftSafe w) shM.range.lo shM.range.hi
+              let (shId, ir1) := matAmdIrOp stB.ir shTok
+              { stB with ir := ir1.push (.checkShiftSafe shId w) }
             else st1
           let isLeft := fastHasSub op "lshl"
           let isRight := fastHasSub op "lshr" || fastHasSub op "ashr"
@@ -324,10 +361,15 @@ private def stepAmdShift (st0 : AmdOvState) (ins : RawAmdInst) (dstRng : AmdRegR
                     srcPc := if carry.srcPc != 0 then carry.srcPc else pc,
                     srcOp := if !carry.srcOp.isEmpty then carry.srcOp else op
                   }
-                  { st2 with env := st2.env.insert dst mRes }
-              | _, _ => { st2 with env := st2.env.erase dst }
+                  let (aId, ir1) := matAmdIrOp st2.ir ops[1]!
+                  let (bId, ir2) := matAmdIrOp ir1 ops[2]!
+                  let (tId, ir3) := ir2.fresh
+                  let (dId, ir4) := ir3.intern dst
+                  let ir5 := (ir4.push (.add tId aId bId)).push (.shlConst dId tId kSh)
+                  { st2 with env := st2.env.insert dst mRes, ir := ir5 }
+              | _, _ => { st2 with env := st2.env.erase dst, ir := killAmdIr st2.ir dst }
             else match mVal? with
-            | none => { st2 with env := st2.env.erase dst }
+            | none => { st2 with env := st2.env.erase dst, ir := killAmdIr st2.ir dst }
             | some baseM =>
                 let shifted := IntRange.shlConst baseM.range kSh
                 let (newRng, extraParams, extraGrid, extraDepth, extraMulP) :=
@@ -347,7 +389,15 @@ private def stepAmdShift (st0 : AmdOvState) (ins : RawAmdInst) (dstRng : AmdRegR
                   mulByParam := baseM.mulByParam || extraMulP,
                   srcPc := srcPc, srcOp := srcOp
                 }
-                { st2 with env := st2.env.insert dst mRes }
+                let (aId, ir1) := matAmdIrOp st2.ir valTok
+                let (dId, ir2) := ir1.intern dst
+                let ir3 :=
+                  if op == "v_lshl_add_u32" && ops.size ≥ 4 then
+                    let (tId, ir2a) := ir2.fresh
+                    let (cId, ir2b) := matAmdIrOp ir2a ops[3]!
+                    (ir2b.push (.shlConst tId aId kSh)).push (.add dId tId cId)
+                  else ir2.push (.shlConst dId aId kSh)
+                { st2 with env := st2.env.insert dst mRes, ir := ir3 }
           else if isRight && w == 32 && isConstAmdMeta shM && shM.range.lo ≥ 0 && shM.range.lo < 32 then
             match mVal? with
             | some baseM =>
@@ -355,12 +405,19 @@ private def stepAmdShift (st0 : AmdOvState) (ins : RawAmdInst) (dstRng : AmdRegR
                   range := IntRange.shrNatConst baseM.range shM.range.lo.toNat,
                   paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
                 }
-                { st2 with env := st2.env.insert dst mRes }
-            | none => { st2 with env := st2.env.erase dst }
+                let (aId, ir1) := matAmdIrOp st2.ir valTok
+                let (dId, ir2) := ir1.intern dst
+                let ir3 := if 0 ≤ baseM.range.lo then ir2.push (.shrNatConst dId aId shM.range.lo.toNat) else killAmdIr ir2 dst
+                { st2 with env := st2.env.insert dst mRes, ir := ir3 }
+            | none => { st2 with env := st2.env.erase dst, ir := killAmdIr st2.ir dst }
           else
             let env1 := st2.env.erase dst
-            let env2 := if w == 64 && dstRng.hi == dstRng.lo + 1 then env1.erase (amdOvRegKey dstRng.kind dstRng.hi) else env1
-            { st2 with env := env2 }
+            let ir1 := killAmdIr st2.ir dst
+            let (env2, ir2) := if w == 64 && dstRng.hi == dstRng.lo + 1 then
+              let hiK := amdOvRegKey dstRng.kind dstRng.hi
+              (env1.erase hiK, killAmdIr ir1 hiK)
+            else (env1, ir1)
+            { st2 with env := env2, ir := ir2 }
 
 private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
   let op := ins.op
@@ -379,26 +436,38 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
           else if op == "s_load_dwordx2" then 2
           else if op == "s_load_dwordx8" then 8
           else 1
-        let env' := (List.range count).foldl (fun env k =>
+        let (env', ir') := (List.range count).foldl (fun (env, ir) k =>
           let rk := amdOvRegKey dstRng.kind (dstRng.lo + k)
           let pName := s!"kernarg+0x{toHexStr (baseOff.toNat + k * 4)}"
-          env.insert rk { range := IntRange.s32Full, paramNames := [pName] }) st.env
-        { st with env := env' }
+          let (rId, ir1) := ir.intern rk
+          (env.insert rk { range := IntRange.s32Full, paramNames := [pName] }, ir1.push (.movParam rId S32_MIN S32_MAX))) (st.env, st.ir)
+        { st with env := env', ir := ir' }
       -- 2. Moves & lane reads
       else if (op == "v_mov_b32" || op == "s_mov_b32" || op == "v_readfirstlane_b32") && ops.size ≥ 2 then
         match evalAmdOvOperand st.env ops[1]! with
-        | some m => { st with env := st.env.insert dst m }
-        | none   => { st with env := st.env.erase dst }
+        | some m =>
+            let (sId, ir1) := matAmdIrOp st.ir ops[1]!
+            let (dId, ir2) := ir1.intern dst
+            { st with env := st.env.insert dst m, ir := ir2.push (.movReg dId sId) }
+        | none   => { st with env := st.env.erase dst, ir := killAmdIr st.ir dst }
       -- 3. Bitmask clamping
       else if (op == "v_and_b32" || op == "s_and_b32") && ops.size ≥ 3 then
         match evalAmdOvOperand st.env ops[1]!, evalAmdOvOperand st.env ops[2]! with
         | some m0, some m1 =>
             if isConstAmdMeta m1 && m1.range.lo ≥ 0 then
-              { st with env := st.env.insert dst { range := IntRange.andMaskNonneg m0.range m1.range.lo.toNat, paramNames := m0.paramNames, usesGrid := m0.usesGrid } }
+              let mask := m1.range.lo.toNat
+              let (aId, ir1) := matAmdIrOp st.ir ops[1]!
+              let (dId, ir2) := ir1.intern dst
+              let ir3 := if 0 ≤ m0.range.lo then ir2.push (.andMask dId aId mask) else killAmdIr ir2 dst
+              { st with env := st.env.insert dst { range := IntRange.andMaskNonneg m0.range mask, paramNames := m0.paramNames, usesGrid := m0.usesGrid }, ir := ir3 }
             else if isConstAmdMeta m0 && m0.range.lo ≥ 0 then
-              { st with env := st.env.insert dst { range := IntRange.andMaskNonneg m1.range m0.range.lo.toNat, paramNames := m1.paramNames, usesGrid := m1.usesGrid } }
-            else { st with env := st.env.erase dst }
-        | _, _ => { st with env := st.env.erase dst }
+              let mask := m0.range.lo.toNat
+              let (aId, ir1) := matAmdIrOp st.ir ops[2]!
+              let (dId, ir2) := ir1.intern dst
+              let ir3 := if 0 ≤ m1.range.lo then ir2.push (.andMask dId aId mask) else killAmdIr ir2 dst
+              { st with env := st.env.insert dst { range := IntRange.andMaskNonneg m1.range mask, paramNames := m1.paramNames, usesGrid := m1.usesGrid }, ir := ir3 }
+            else { st with env := st.env.erase dst, ir := killAmdIr st.ir dst }
+        | _, _ => { st with env := st.env.erase dst, ir := killAmdIr st.ir dst }
       else if (op == "v_bfe_u32" || op == "s_bfe_u32") && ops.size ≥ 4 then
         match evalAmdOvOperand st.env ops[3]! with
         | some mW =>
@@ -477,9 +546,17 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
               mul32Depth := depth, mulByParam := mulP,
               srcPc := pc, srcOp := op
             }
+            let (aId, ir1) := matAmdIrOp st.ir ops[1]!
+            let (bId, ir2) := matAmdIrOp ir1 ops[2]!
+            let (dId, ir3) := ir2.intern dst
+            let ir4 :=
+              if (op == "v_mad_u32_u24" || op == "v_mad_i32_i24") && ops.size ≥ 4 && m2?.isSome then
+                let (cId, ir3a) := matAmdIrOp ir3 ops[3]!
+                ir3a.push (.mad dId aId bId cId)
+              else ir3.push (.mul dId aId bId)
             let ml' := if isExactPairable && !alreadyHasHi && !isTrivialMul then st.mulLoByPair.insert pairKey dst else st.mulLoByPair
-            { st with env := st.env.insert dst mRes, mulLoByPair := ml' }
-        | _, _ => { st with env := st.env.erase dst }
+            { st with env := st.env.insert dst mRes, mulLoByPair := ml', ir := ir4 }
+        | _, _ => { st with env := st.env.erase dst, ir := killAmdIr st.ir dst }
       -- 7. Adds / subtracts (with carry tracking)
       else if (op == "v_add_co_u32" || op == "v_add_u32" || op == "v_add3_u32" ||
                op == "s_add_u32" || op == "s_add_i32" || op == "v_sub_u32" || op == "s_sub_u32") && ops.size ≥ 3 then
@@ -509,10 +586,14 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
                   if best.mul32Depth > 0 then st.carrySrc.insert ck (dst, best)
                   else st.carrySrc.erase ck
               | none => st.carrySrc
-            { st with env := st.env.insert dst resMeta, carrySrc := cs' }
+            let (aId, ir1) := matAmdIrOp st.ir ops[s0Idx]!
+            let (bId, ir2) := matAmdIrOp ir1 ops[s0Idx + 1]!
+            let (dId, ir3) := ir2.intern dst
+            let irIns := if isSub then AddrIrInstr.sub dId aId bId else AddrIrInstr.add dId aId bId
+            { st with env := st.env.insert dst resMeta, carrySrc := cs', ir := ir3.push irIns }
         | _, _ =>
             let cs' := match carryKey? with | some ck => st.carrySrc.erase ck | none => st.carrySrc
-            { st with env := st.env.erase dst, carrySrc := cs' }
+            { st with env := st.env.erase dst, carrySrc := cs', ir := killAmdIr st.ir dst }
       else if (op == "v_addc_co_u32" || op == "s_addc_u32") && ops.size ≥ 3 then
         let (ck, s0Idx) :=
           if op == "v_addc_co_u32" && ops.size ≥ 5 then (trimStr ops[4]!, 2)
@@ -545,25 +626,35 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
       -- 8. Any other write invalidates dst range
       else
         let cnt := min (dstRng.hi + 1 - dstRng.lo) 8
-        let env' := (List.range cnt).foldl (fun env k => env.erase (amdOvRegKey dstRng.kind (dstRng.lo + k))) st.env
-        { st with env := env' }
+        let (env', ir') := (List.range cnt).foldl (fun (env, ir) k =>
+          let rk := amdOvRegKey dstRng.kind (dstRng.lo + k)
+          (env.erase rk, killAmdIr ir rk)) (st.env, st.ir)
+        { st with env := env', ir := ir' }
 
 /-- Analyze an AMDGPU kernel's lines for address-sink 32-bit integer offset overflow
-    and provable shift-amount UB, returning `(findings, verifiedBounds)`. -/
-def auditAmdAddressOverflowWithBounds (lines : Array String)
+    and provable shift-amount UB, returning `(findings, verifiedBounds, verifiedAddrIr)`. -/
+def auditAmdAddressOverflowFull (lines : Array String)
     (fileTable : Std.HashMap Nat String := {})
     (constArgs : List (String × Nat) := []) :
-    Array IsaOverflowFinding × Array VerifiedAddressBound := Id.run do
+    Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
   let insts := parseAmdRawInsts lines fileTable
   let sinkPcs := computeAmdAddressSinkPcs insts
   let mut initEnv : Std.HashMap String AmdOverflowMeta := {}
   initEnv := initEnv.insert "v0" { range := IntRange.natRange 1023 }
   initEnv := initEnv.insert "v1" { range := IntRange.natRange 63 }
   initEnv := initEnv.insert "v2" { range := IntRange.natRange 63 }
+  let mut initIr : AddrIrBuilder := {}
+  let (v0Id, ir1) := initIr.intern "v0"
+  let (v1Id, ir2) := (ir1.push (.movTid v0Id 1024)).intern "v1"
+  let (v2Id, ir3) := (ir2.push (.movTid v1Id 64)).intern "v2"
+  initIr := ir3.push (.movTid v2Id 64)
   for (nm, val) in constArgs do
     if let some r := parseRegName? nm then
-      initEnv := initEnv.insert (amdOvRegKey r.kind r.idx) { range := IntRange.const (val : Int) }
-  let mut st : AmdOvState := { env := initEnv }
+      let rk := amdOvRegKey r.kind r.idx
+      initEnv := initEnv.insert rk { range := IntRange.const (val : Int) }
+      let (rId, irN) := initIr.intern rk
+      initIr := irN.push (.movConst rId (val : Int))
+  let mut st : AmdOvState := { env := initEnv, ir := initIr }
   for idx in [0:insts.size] do
     if sinkPcs[idx]! then
       st := stepAmdOvInst st insts[idx]!
@@ -571,8 +662,16 @@ def auditAmdAddressOverflowWithBounds (lines : Array String)
       let (written, _) := amdInstrWrittenAndReadRegs insts[idx]!
       if !written.isEmpty then
         let env' := written.foldl (fun e r => e.erase r) st.env
-        st := { st with env := env' }
-  return (st.findings, st.verifiedBounds)
+        let ir' := written.foldl (fun b r => killAmdIr b r) st.ir
+        st := { st with env := env', ir := ir' }
+  return (st.findings, st.verifiedBounds, st.ir.finalize)
+
+def auditAmdAddressOverflowWithBounds (lines : Array String)
+    (fileTable : Std.HashMap Nat String := {})
+    (constArgs : List (String × Nat) := []) :
+    Array IsaOverflowFinding × Array VerifiedAddressBound :=
+  let (f, b, _) := auditAmdAddressOverflowFull lines fileTable constArgs
+  (f, b)
 
 def auditAmdAddressOverflow (lines : Array String)
     (fileTable : Std.HashMap Nat String := {})
