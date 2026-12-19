@@ -637,13 +637,18 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     let ins := k.insts[pcI]!
     if ins.isLabel then continue
     let op := ins.opcode
-    if isCtaBarrierOpcode op then
+    if isFullCtaBarrierInst ins then
       if seenStore then
         seenBarrierAfterStore := true
         if barrierOps.size ≥ 64 then
           barrierTruncated := true
         else if barrierOps.back? != some .barrier then
           barrierOps := barrierOps.push .barrier
+      continue
+    if isCtaBarrierOpcode op then
+      -- Counted (`bar.sync a, b`), named (`bar.sync 1`), or predicated (`@%p bar.sync 0`)
+      -- barriers do NOT synchronize the full CTA; fail closed on the barrier certificate.
+      barrierTruncated := true
       continue
     if isBarrierOpcode op then
       -- Non-CTA waits (`bar.arrive`, `cp.async.wait_group`/`wait_all`) do NOT synchronize

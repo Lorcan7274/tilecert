@@ -315,15 +315,20 @@ private def stepPtxShift (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
               else st2
         else if op.startsWith "shr." && shM.isConst && shM.range.lo ≥ 0 && shM.range.lo < w then
           let kSh := shM.range.lo.toNat
+          let isSignedShr := op.startsWith "shr.s"
           match m0? with
           | some baseM =>
-              let (aId, ir1) := matPtxIrOp st1.acc.ir constArgs ntidX ntidY inst.srcs[0]!
-              let (dId, ir2) := ir1.intern dst
-              let ir3 := if baseM.range.fitsU32 then ir2.push (.shrNatConst dId aId kSh) else ir2.push (.kill dId)
-              (st1.setReg dst {
-                range := IntRange.shrNatConst baseM.range kSh,
-                paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
-              }).withIr ir3
+              let rangeOk :=
+                if isSignedShr then baseM.range.lo ≥ 0 && baseM.range.fitsS32
+                else baseM.range.fitsU32
+              if rangeOk then
+                let (aId, ir1) := matPtxIrOp st1.acc.ir constArgs ntidX ntidY inst.srcs[0]!
+                let (dId, ir2) := ir1.intern dst
+                (st1.setReg dst {
+                  range := IntRange.shrNatConst baseM.range kSh,
+                  paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
+                }).withIr (ir2.push (.shrNatConst dId aId kSh))
+              else st1.killReg dst
           | none => st1.killReg dst
         else st1.killReg dst
 
@@ -333,6 +338,7 @@ private def stepPtxDivRem (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
   let divTok := stripPtxReg inst.srcs[1]!
   let m0? := evalRegOrLit st.env constArgs ntidX ntidY inst.srcs[0]!
   let m1? := evalRegOrLit st.env constArgs ntidX ntidY inst.srcs[1]!
+  let isUnsigned := isUnsignedOp op
   let instGuardedNz (r : String) : Bool :=
     if st.nonzeroRegs.contains r then true
     else match inst.pred with
@@ -346,10 +352,11 @@ private def stepPtxDivRem (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
     match m1? with
     | none => st
     | some dM =>
+        let dFits := if isUnsigned then dM.range.fitsU32 else dM.range.fitsS32
         if dM.range.lo == 0 && dM.range.hi == 0 then
           let detail := s!"provable division by zero in address-sink `{op}` (divisor is identically 0)"
           st.recordFinding pc op .divByZero true detail inst.sourceFile inst.sourceLine
-        else if !dM.range.mayBeZero then
+        else if !dM.range.mayBeZero && dFits then
           let stB := st.recordBound pc op .nonZero dM.range.lo dM.range.hi
           let (dvId, ir1) := matPtxIrOp stB.acc.ir constArgs ntidX ntidY inst.srcs[1]!
           stB.withIr (ir1.push (.checkNonZero dvId))
@@ -362,14 +369,18 @@ private def stepPtxDivRem (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
   match m0?, m1? with
   | some aM, some dM =>
       if op.startsWith "rem." && dM.isConst && dM.range.lo > 0 then
-        let (aId, ir1) := matPtxIrOp st1.acc.ir constArgs ntidX ntidY inst.srcs[0]!
-        let (dId, ir2) := ir1.intern dst
         let mVal := dM.range.lo.toNat
-        let ir3 := if aM.range.fitsU32 && 0 < mVal then ir2.push (.modConst dId aId mVal) else ir2.push (.kill dId)
-        (st1.setReg dst {
-          range := IntRange.modConstNonneg aM.range mVal,
-          paramNames := aM.paramNames, usesGrid := aM.usesGrid
-        }).withIr ir3
+        let remOk :=
+          if isUnsigned then aM.range.fitsU32 && dM.range.fitsU32 && 0 < mVal
+          else aM.range.lo ≥ 0 && aM.range.fitsS32 && dM.range.fitsS32 && 0 < mVal
+        if remOk then
+          let (aId, ir1) := matPtxIrOp st1.acc.ir constArgs ntidX ntidY inst.srcs[0]!
+          let (dId, ir2) := ir1.intern dst
+          (st1.setReg dst {
+            range := IntRange.modConstNonneg aM.range mVal,
+            paramNames := aM.paramNames, usesGrid := aM.usesGrid
+          }).withIr (ir2.push (.modConst dId aId mVal))
+        else st1.killReg dst
       else st1.killReg dst
   | _, _ => st1.killReg dst
 
@@ -416,8 +427,15 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
         let dst := stripPtxReg rawDst
         if !isPtxRegName dst then st
         else if !inSink then
-          -- Kill stale metadata if an unconditional non-sink instruction redefines `dst`.
-          if inst.pred.isNone then st.killReg dst else st
+          -- Kill stale metadata whenever a non-sink instruction may redefine `dst`.
+          st.killReg dst
+        else if inst.pred.isSome then
+          -- Predicated instructions are conditional writes; never install their result
+          -- unconditionally or retain a stale pre-predicate value.
+          if (op.startsWith "div." || op.startsWith "rem.") && inst.srcs.size ≥ 2 then
+            (stepPtxDivRem st pc inst constArgs ntidX ntidY dst).killReg dst
+          else
+            st.killReg dst
         -- 1. `ld.param.{u32,s32,b32,u64,s64,b64}`: seed parameter symbol or `--assume` constant.
         else if op.startsWith "ld.param." && inst.srcs.size ≥ 1 then
           let pname := stripPtxReg inst.srcs[0]!
@@ -571,6 +589,44 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
         else
           st.killReg dst
 
+/-- Compute branch-target label PCs and all registers defined at or after the first
+    control-flow point (`bra`/`ret`/`exit` or branch target). Killing these registers
+    at merge/loop-header labels guarantees no branch-local or loop-carried value can
+    leak across CFG merges or back-edges in the linear forward pass. -/
+private def computePtxCfKills (k : ParsedPtxKernel) : Std.HashSet Nat × Array String := Id.run do
+  let insts := k.insts
+  let mut targets : Std.HashSet Nat := {}
+  let mut firstCfPc : Nat := insts.size
+  for pc in [0:insts.size] do
+    let ins := insts[pc]!
+    if !ins.isLabel then
+      let op := ins.opcode
+      if op.startsWith "bra" || op == "ret" || op.startsWith "ret." || op == "exit" || op.startsWith "exit." then
+        if pc < firstCfPc then firstCfPc := pc
+        if op.startsWith "bra" && ins.srcs.size ≥ 1 then
+          let tgtTok := trimS ins.srcs[0]!
+          let tgt? :=
+            match k.scopedLabels[(ins.scopeId, tgtTok)]? with
+            | some p => some p
+            | none   => k.labels[tgtTok]?
+          if let some tp := tgt? then
+            targets := targets.insert tp
+            if tp < firstCfPc then firstCfPc := tp
+  let mut defsSet : Std.HashSet String := {}
+  let mut defsArr : Array String := #[]
+  for pc in [firstCfPc:insts.size] do
+    let ins := insts[pc]!
+    if !ins.isLabel && !isPtxStoreLikeDst ins then
+      if let some d := ins.dst then
+        let dr := stripPtxReg d
+        if isPtxRegName dr && !defsSet.contains dr then
+          defsSet := defsSet.insert dr
+          defsArr := defsArr.push dr
+  return (targets, defsArr)
+
+private def PtxOvState.killMany (st : PtxOvState) (regs : Array String) : PtxOvState :=
+  regs.foldl (fun s r => s.killReg r) st
+
 /-- Analyze a parsed NVPTX kernel for address-sink 32-bit integer offset overflow,
     provable shift-amount UB, and unguarded address-calculation division by zero,
     returning `(findings, verifiedBounds, verifiedAddrIr)` for `--emit-cert`. -/
@@ -578,12 +634,22 @@ def auditPtxAddressOverflowFull (k : ParsedPtxKernel) (constArgs : List (String 
     Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
   let insts := k.insts
   let sinkPcs := computeAddressSinkPcs insts
+  let (branchTargets, cfKillRegs) := computePtxCfKills k
   let ntidX := k.ntidX?.getD 1024
   let ntidY := k.ntidY?.getD 64
   let mut st : PtxOvState := {}
   for pc in [0:insts.size] do
-    st := stepPtxOvInst st pc insts[pc]! sinkPcs[pc]! constArgs ntidX ntidY
-  return (st.acc.findings, st.acc.verifiedBounds, st.acc.ir.finalize)
+    let ins := insts[pc]!
+    if ins.isLabel && branchTargets.contains pc then
+      st := st.killMany cfKillRegs
+    else
+      st := stepPtxOvInst st pc ins sinkPcs[pc]! constArgs ntidX ntidY
+      let op := ins.opcode
+      if ins.pred.isNone && (op.startsWith "bra" || op == "ret" || op.startsWith "ret." || op == "exit" || op.startsWith "exit.") then
+        st := st.killMany cfKillRegs
+  let finalIr := st.acc.ir.finalize
+  let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
+  return (st.acc.findings, bounds, finalIr)
 
 def auditPtxAddressOverflowWithBounds (k : ParsedPtxKernel) (constArgs : List (String × Nat) := []) :
     Array IsaOverflowFinding × Array VerifiedAddressBound :=

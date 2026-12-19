@@ -30,15 +30,16 @@ def mergeUniqueParams (a b : List String) : List String :=
 /-- Shared abstract taint + interval metadata for a register or SSA value along
     an address-computation slice across PTX, SASS, AMDGPU, and TTGIR. -/
 structure OvMeta where
-  range      : IntRange
-  paramNames : List String := []
-  usesGrid   : Bool := false
-  mul32Depth : Nat := 0
-  mulByParam : Bool := false
-  isWideHi   : Bool := false
-  bitWidth   : Nat := 32
-  srcPc      : Nat := 0
-  srcOp      : String := ""
+  range         : IntRange
+  paramNames    : List String := []
+  usesGrid      : Bool := false
+  mul32Depth    : Nat := 0
+  mulByParam    : Bool := false
+  isWideHi      : Bool := false
+  hasOverapprox : Bool := false
+  bitWidth      : Nat := 32
+  srcPc         : Nat := 0
+  srcOp         : String := ""
   deriving Repr
 
 /-- True iff `m` is an exact compile-time constant independent of parameters and grid IDs. -/
@@ -54,6 +55,7 @@ def OvMeta.combineAddSub (isSub : Bool) (m0 m1 : OvMeta) (bitWidth : Nat := 32) 
     usesGrid := m0.usesGrid || m1.usesGrid,
     mul32Depth := max m0.mul32Depth m1.mul32Depth,
     mulByParam := m0.mulByParam || m1.mulByParam,
+    hasOverapprox := m0.hasOverapprox || m1.hasOverapprox || (isSub && !m0.isConst && !m1.isConst),
     bitWidth := bitWidth,
     srcPc := carry.srcPc,
     srcOp := carry.srcOp }
@@ -67,6 +69,11 @@ def OvMeta.combineMul (is32 alreadyHasHi : Bool) (pc : Nat) (op : String)
   let p01 := mergeUniqueParams m0.paramNames m1.paramNames
   let params := match m2? with | some m2 => mergeUniqueParams p01 m2.paramNames | none => p01
   let grid := m0.usesGrid || m1.usesGrid || (match m2? with | some m2 => m2.usesGrid | none => false)
+  let overapprox :=
+    m0.hasOverapprox || m1.hasOverapprox ||
+    (match m2? with | some m2 => m2.hasOverapprox | none => false) ||
+    (m0.range.lo < 0 && m0.range.hi > 0 && !m1.isConst) ||
+    (m1.range.lo < 0 && m1.range.hi > 0 && !m0.isConst)
   let mulP :=
     if !is32 || alreadyHasHi then false
     else if isTrivial then
@@ -85,6 +92,7 @@ def OvMeta.combineMul (is32 alreadyHasHi : Bool) (pc : Nat) (op : String)
     usesGrid := grid,
     mul32Depth := depth,
     mulByParam := mulP,
+    hasOverapprox := overapprox,
     bitWidth := bitWidth,
     srcPc := pc,
     srcOp := op }
@@ -136,14 +144,15 @@ def OvAccum.checkWidening (acc : OvAccum) (cfg : OvDiagCfg) (pc : Nat) (op : Str
       | some sId => { accB with ir := accB.ir.push (if isU then .checkFitsU32 sId else .checkFitsS32 sId) }
       | none     => accB
     else acc
-  if !fits && mIn.mul32Depth > 0 then
+  if !fits then
     let concreteOverflow :=
-      mIn.paramNames.isEmpty && !mIn.usesGrid &&
+      !mIn.hasOverapprox && mIn.paramNames.isEmpty && !mIn.usesGrid &&
       (if isU then U32_MAX < mIn.range.hi else (mIn.range.lo < S32_MIN || S32_MAX < mIn.range.hi))
     let paramProductRisk :=
-      mIn.mulByParam && (mIn.mul32Depth ≥ 2 || mIn.usesGrid || mIn.paramNames.length ≥ 2)
+      mIn.mul32Depth > 0 && mIn.mulByParam && (mIn.mul32Depth ≥ 2 || mIn.usesGrid || mIn.paramNames.length ≥ 2)
     if concreteOverflow then
-      let detail := s!"provable 32-bit offset overflow {cfg.widenVerb} `{op}`: exact range [{mIn.range.lo}, {mIn.range.hi}] wraps {if isU then "u32" else "s32"} (origin {fmtOvPc cfg mIn.srcPc} `{mIn.srcOp}`)"
+      let originSfx := if mIn.srcOp.isEmpty then "" else s!" (origin {fmtOvPc cfg mIn.srcPc} `{mIn.srcOp}`)"
+      let detail := s!"provable 32-bit offset overflow {cfg.widenVerb} `{op}`: exact range [{mIn.range.lo}, {mIn.range.hi}] wraps {if isU then "u32" else "s32"}{originSfx}"
       acc1.recordFinding pc op .int32OffsetOverflow true detail sf sl
     else if paramProductRisk then
       let syms := (if mIn.usesGrid then [cfg.gridLabel] else []) ++ mIn.paramNames.map cfg.paramDisplay

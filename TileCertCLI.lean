@@ -1037,8 +1037,8 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
           findings := findings ++ [{ ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }]
       findings := findings ++ overflowFindingsToSarif (some k.name) defaultUri false false k.overflowFindings
       for e in k.errors do
-        if !isOverflowDiagMsg e then
-          findings := findings ++ [{ ruleId := "tilecert/bounds-violation", level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
+        if let some rid := errorSarifRule? e then
+          findings := findings ++ [{ ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
       if k.scratchHotOps > 0 then
         findings := findings ++ [{ ruleId := "tilecert/hot-loop-spills", level := "warning", message := s!"{k.name}: {k.scratchHotOps} hot-loop scratch/spill op(s) ({k.scratchLoadOps} loads, {k.scratchStoreOps} stores, {k.scratchBytes}B private segment)", uri := defaultUri, line := 1 }]
       for w in k.warnings do
@@ -1205,10 +1205,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
           findings := findings ++ [{ ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }]
       findings := findings ++ overflowFindingsToSarif (some k.name) defaultUri false false k.overflowFindings
       for e in k.errors do
-        if !isOverflowDiagMsg e then
-          let rid :=
-            if (e.splitOn "TMEM").length > 1 || (e.splitOn "tmem").length > 1 || (e.splitOn "cta_group").length > 1 then "tilecert/tmem-error"
-            else "tilecert/bounds-violation"
+        if let some rid := errorSarifRule? e then
           findings := findings ++ [{ ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
       for w in k.warnings do
         if let some (rid, lvl) := warningSarifRule? w then
@@ -1506,8 +1503,7 @@ private def cmdAuditTtgir (args : List String) : IO UInt32 := do
         findings := findings ++ [{ ruleId := "tilecert/tmem-error", level := "error", message := s!"{t.kernelName}: invalid TMEM alloc {t.encName} shape={t.shape} cols={t.requiredCols}", uri := srcName, line := t.lineNo }]
     findings := findings ++ overflowFindingsToSarif none srcName false true res.overflowFindings
     for e in res.errors do
-      if !isOverflowDiagMsg e then
-        let rid := if (e.splitOn "TMEM").length > 1 then "tilecert/tmem-error" else "tilecert/bounds-violation"
+      if let some rid := errorSarifRule? e then
         findings := findings ++ [{ ruleId := rid, level := "error", message := e, uri := srcName, line := 1 }]
     IO.println (emitSarifJson tilecertVersion findings)
   else if jsonMode then

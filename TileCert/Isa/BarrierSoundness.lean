@@ -1,9 +1,9 @@
 /-
   TileCert/Isa/BarrierSoundness.lean
   ==================================
-  End-to-end mechanized soundness theory for multi-warp / multi-wavefront
-  shared-memory (SMEM / LDS) initialization and CTA-wide barrier visibility
-  (`bar.sync` on NVIDIA NVPTX/SASS, `s_barrier` on AMDGPU CDNA3/CDNA4).
+  Mechanized soundness theory for extracted multi-warp / multi-wavefront
+  shared-memory (SMEM / LDS) initialization traces and CTA-wide barrier visibility
+  (`bar.sync 0` on NVIDIA NVPTX, `s_barrier` on AMDGPU CDNA3/CDNA4).
 
   Design highlights (zero `sorry`, zero `admit`, zero custom `axiom`, zero `native_decide`):
   1. Two-plane concrete CTA shared-memory operational semantics (`CtaSmemState`):

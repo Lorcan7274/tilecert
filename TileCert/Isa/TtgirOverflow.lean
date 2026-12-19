@@ -208,9 +208,8 @@ private def ttgirDiagCfg : OvDiagCfg := {
 }
 
 private structure TtgirOvState where
-  env         : Std.HashMap String OvMeta := {}
-  acc         : OvAccum := {}
-  bestFinalIr : List AddrIrInstr := []
+  env : Std.HashMap String OvMeta := {}
+  acc : OvAccum := {}
 
 private def TtgirOvState.killSsa (st : TtgirOvState) (dst : String) : TtgirOvState :=
   let ir1 := match st.acc.ir.regIds[dst]? with
@@ -241,9 +240,12 @@ private def stepTtgirOvInst (st : TtgirOvState) (ins : RawTtgirInst) : TtgirOvSt
   let op := ins.opName
   let ln := ins.lineNo
   if op == "tt.func" then
-    let prevIr := st.acc.ir.finalize
-    let bestIr := if st.bestFinalIr.isEmpty then prevIr else st.bestFinalIr
-    let stReset : TtgirOvState := { st with env := {}, acc := { st.acc with ir := {} }, bestFinalIr := bestIr }
+    -- Isolate SSA namespaces across functions while preserving a single module-wide
+    -- `AddrIrBuilder` (fresh disjoint register IDs via preserved `nextId`), so ALL
+    -- functions in a multi-function `.ttgir` module are checked together (failing closed
+    -- if total address-IR instructions exceed the 128-op budget).
+    let irReset : AddrIrBuilder := { st.acc.ir with regIds := {} }
+    let stReset : TtgirOvState := { st with env := {}, acc := { st.acc with ir := irReset } }
     let args := parseFuncIntArgs ins.rhs
     args.foldl (fun accSt (nm, bw) =>
       let rng := if bw == 64 then IntRange.s64Full else IntRange.s32Full
@@ -253,19 +255,10 @@ private def stepTtgirOvInst (st : TtgirOvState) (ins : RawTtgirInst) : TtgirOvSt
         acc := { accSt.acc with ir := ir1.push (.movParam id rng.lo rng.hi) } }) stReset
   else if op == "tt.addptr" && ins.operands.size ≥ 2 then
     let offSsa := ins.operands[1]!
-    let offTyWidth :=
-      match (ins.rhs.splitOn " : ").tail? with
-      | some parts =>
-          let tyPart := String.intercalate " : " parts
-          match (tyPart.splitOn ",").tail? with
-          | some (t2 :: _) => if hasSubT t2 "i64" then 64 else 32
-          | _ => 32
-      | none => 32
-    if offTyWidth == 32 then
-      match st.env[offSsa]? with
-      | some mOff => st.checkWidening ln op false mOff offSsa
-      | none => st
-    else st
+    match st.env[offSsa]? with
+    | some mOff =>
+        if mOff.bitWidth == 32 then st.checkWidening ln op false mOff offSsa else st
+    | none => st
   else if op == "tt.make_tensor_ptr" && ins.operands.size ≥ 2 then
     let stChecked := (ins.operands.extract 1 ins.operands.size).foldl (fun accSt ssa =>
       match accSt.env[ssa]? with
@@ -379,26 +372,29 @@ private def stepTtgirOvInst (st : TtgirOvState) (ins : RawTtgirInst) : TtgirOvSt
                 let kSh := shM.range.lo.toNat
                 match st1.env[ins.operands[0]!]? with
                 | some baseM =>
-                    let (aId, ir1) := st1.acc.ir.intern ins.operands[0]!
-                    let (dId, ir2) := ir1.intern dst
-                    let ir3 := if baseM.range.fitsU32 then ir2.push (.shrNatConst dId aId kSh) else ir2.push (.kill dId)
-                    { st1 with
-                      env := st1.env.insert dst { range := IntRange.shrNatConst baseM.range kSh, paramNames := baseM.paramNames, usesGrid := baseM.usesGrid, bitWidth := bw },
-                      acc := { st1.acc with ir := ir3 } }
+                    if baseM.range.fitsU32 then
+                      let (aId, ir1) := st1.acc.ir.intern ins.operands[0]!
+                      let (dId, ir2) := ir1.intern dst
+                      { st1 with
+                        env := st1.env.insert dst { range := IntRange.shrNatConst baseM.range kSh, paramNames := baseM.paramNames, usesGrid := baseM.usesGrid, bitWidth := bw },
+                        acc := { st1.acc with ir := ir2.push (.shrNatConst dId aId kSh) } }
+                    else st1.killSsa dst
                 | none => st1.killSsa dst
               else st1.killSsa dst
       else if (op == "arith.divsi" || op == "arith.divui" || op == "arith.remsi" || op == "arith.remui") && ins.operands.size ≥ 2 then
+        let isUnsigned := op.endsWith "ui"
         let st1 := match st.env[ins.operands[1]!]? with
           | none => st
           | some dM =>
+              let dFits := if isUnsigned then dM.range.fitsU32 else dM.range.fitsS32
               if dM.range.lo == 0 && dM.range.hi == 0 then
                 let detail := s!"provable division by zero in Triton address-sink `{op}` (divisor is identically 0)"
                 st.recordFinding ln op .divByZero true detail
-              else if !dM.range.mayBeZero then
+              else if !dM.range.mayBeZero && dFits then
                 let stB := st.recordBound ln op .nonZero dM.range.lo dM.range.hi
                 let (dvId, ir1) := stB.acc.ir.intern ins.operands[1]!
                 { stB with acc := { stB.acc with ir := ir1.push (.checkNonZero dvId) } }
-              else if dM.paramNames.isEmpty && !dM.usesGrid && dM.range.lo ≤ 0 && dM.range.hi ≥ 0 && dM.range.hi ≤ 1024 then
+              else if dM.range.mayBeZero && dM.paramNames.isEmpty && !dM.usesGrid && dM.range.lo ≤ 0 && dM.range.hi ≥ 0 && dM.range.hi ≤ 1024 then
                 let detail := s!"unguarded Triton address-sink `{op}`: divisor `{ins.operands[1]!}` range [{dM.range.lo}, {dM.range.hi}] includes 0"
                 st.recordFinding ln op .divByZero false detail
               else st
@@ -407,12 +403,16 @@ private def stepTtgirOvInst (st : TtgirOvState) (ins : RawTtgirInst) : TtgirOvSt
           | some aM, some dM =>
               if dM.isConst && dM.range.lo > 0 then
                 let mVal := dM.range.lo.toNat
-                let (aId, ir1) := st1.acc.ir.intern ins.operands[0]!
-                let (dId, ir2) := ir1.intern dst
-                let ir3 := if aM.range.fitsU32 && 0 < mVal then ir2.push (.modConst dId aId mVal) else ir2.push (.kill dId)
-                { st1 with
-                  env := st1.env.insert dst { range := IntRange.modConstNonneg aM.range mVal, paramNames := aM.paramNames, usesGrid := aM.usesGrid, bitWidth := bw },
-                  acc := { st1.acc with ir := ir3 } }
+                let remOk :=
+                  if isUnsigned then aM.range.fitsU32 && dM.range.fitsU32 && 0 < mVal
+                  else aM.range.lo ≥ 0 && aM.range.fitsS32 && dM.range.fitsS32 && 0 < mVal
+                if remOk then
+                  let (aId, ir1) := st1.acc.ir.intern ins.operands[0]!
+                  let (dId, ir2) := ir1.intern dst
+                  { st1 with
+                    env := st1.env.insert dst { range := IntRange.modConstNonneg aM.range mVal, paramNames := aM.paramNames, usesGrid := aM.usesGrid, bitWidth := bw },
+                    acc := { st1.acc with ir := ir2.push (.modConst dId aId mVal) } }
+                else st1.killSsa dst
               else st1.killSsa dst
           | _, _ => st1.killSsa dst
         else st1.killSsa dst
@@ -460,7 +460,8 @@ def auditTtgirAddressOverflowFull (ttgir : String) :
       st := stepTtgirOvInst st insts[idx]!
     else if let some d := insts[idx]!.defSsa? then
       st := st.killSsa d
-  let finalIr := if !st.bestFinalIr.isEmpty then st.bestFinalIr else st.acc.ir.finalize
-  return (st.acc.findings, st.acc.verifiedBounds, finalIr)
+  let finalIr := st.acc.ir.finalize
+  let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
+  return (st.acc.findings, bounds, finalIr)
 
 end TileCert.Isa.Ttgir

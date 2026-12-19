@@ -294,11 +294,21 @@ def parsePtxLocDirective? (ln : String) : Option (Nat × Nat × List (Nat × Nat
         some (fid, lineNo, inlined)
     | _, _ => none
 
-/-- True only for genuine CTA-wide synchronizing barriers (`bar.sync`, `barrier.sync`,
+/-- True only for genuine CTA-wide synchronizing barrier opcodes (`bar.sync`, `barrier.sync`,
     `barrier.cta.sync`). Explicitly excludes non-blocking `bar.arrive` and per-thread/warp
     `cp.async.wait_group`/`wait_all`, which do NOT synchronize other warps in the CTA. -/
 def isCtaBarrierOpcode (op : String) : Bool :=
   op.startsWith "bar.sync" || op.startsWith "barrier.sync" || op.startsWith "barrier.cta.sync"
+
+/-- True iff `ins` is an unconditional, whole-CTA barrier (`bar.sync 0` / `barrier.cta.sync 0` /
+    `bar.sync.aligned 0`) with NO thread-count operand (`bar.sync a, b`), NO non-zero named
+    barrier ID, and NO predicate guard (`@%p bar.sync`). Partial-CTA or predicated barriers
+    must fail closed rather than receive a full-CTA initialization certificate. -/
+def isFullCtaBarrierInst (ins : RawPtxInst) : Bool :=
+  isCtaBarrierOpcode ins.opcode &&
+  ins.pred.isNone &&
+  ins.dst.isNone &&
+  (ins.srcs.isEmpty || (ins.srcs.size == 1 && trimS ins.srcs[0]! == "0"))
 
 /-- Any barrier or async-wait opcode that inhibits compiler instruction fusion across it. -/
 def isBarrierOpcode (op : String) : Bool :=

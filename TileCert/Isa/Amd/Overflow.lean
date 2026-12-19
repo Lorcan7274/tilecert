@@ -47,11 +47,12 @@ private def expandAmdRegTok (tok : String) : Array String := Id.run do
 
 /-- Parsed lightweight raw AMDGPU instruction for address-sink overflow analysis. -/
 private structure RawAmdInst where
-  pc         : Nat
-  op         : String       -- lowercased, encoding suffix stripped
-  ops        : Array String -- comma-separated operands (modifiers stripped)
-  sourceFile : Option String := none
-  sourceLine : Option Nat := none
+  pc          : Nat
+  op          : String       -- lowercased, encoding suffix stripped
+  ops         : Array String -- comma-separated operands (modifiers stripped)
+  startsBlock : Bool := false
+  sourceFile  : Option String := none
+  sourceLine  : Option Nat := none
   deriving Repr, Inhabited
 
 private def parseAmdRawInsts (lines : Array String) (fileTable : Std.HashMap Nat String) :
@@ -59,6 +60,7 @@ private def parseAmdRawInsts (lines : Array String) (fileTable : Std.HashMap Nat
   let mut out : Array RawAmdInst := Array.mkEmpty lines.size
   let mut curFile : Option String := none
   let mut curLine : Option Nat := none
+  let mut pendingLabel := false
   for idx in [0:lines.size] do
     let raw := lines[idx]!
     let tr := trimStr raw
@@ -68,16 +70,21 @@ private def parseAmdRawInsts (lines : Array String) (fileTable : Std.HashMap Nat
         if let (some fid, some ln) := (parts[1]!.toNat?, parts[2]!.toNat?) then
           if let some fp := fileTable[fid]? then curFile := some fp
           curLine := some ln
+    else if tr.endsWith ":" && !tr.startsWith ";" then
+      pendingLabel := true
     else
       let b0 := firstNonWsByte raw
       if b0 != 0 && b0 != 59 && b0 != 46 then
         let clean := stripCommentsAndObjdump raw
-        if !clean.isEmpty && !clean.endsWith ":" && fastByteAt clean 0 != 46 then
+        if clean.endsWith ":" then
+          pendingLabel := true
+        else if !clean.isEmpty && fastByteAt clean 0 != 46 then
           let (opRaw, opsTail) := splitFirstWs clean
           let op := stripEncSuffix opRaw.toLower
           let (_, _, _, cleanedTail) := extractModifiersAndClean opsTail
           let ops := (splitOperands cleanedTail).toArray
-          out := out.push { pc := idx, op, ops, sourceFile := curFile, sourceLine := curLine }
+          out := out.push { pc := idx, op, ops, startsBlock := pendingLabel, sourceFile := curFile, sourceLine := curLine }
+          pendingLabel := false
   return out
 
 private def isAmdAddressSinkOp (op : String) : Bool :=
@@ -357,16 +364,21 @@ private def stepAmdShift (st0 : AmdOvState) (ins : RawAmdInst) (dstRng : AmdRegR
                   else ir2.push (.shlConst dId aId kSh)
                 { st2.withIr ir3 with env := st2.env.insert dst mRes }
           else if isRight && w == 32 && shM.isConst && shM.range.lo ≥ 0 && shM.range.lo < 32 then
+            let isArithRight := fastHasSub op "ashr"
             match mVal? with
             | some baseM =>
-                let mRes : OvMeta := {
-                  range := IntRange.shrNatConst baseM.range shM.range.lo.toNat,
-                  paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
-                }
-                let (aId, ir1) := matAmdIrOp st2.acc.ir valTok
-                let (dId, ir2) := ir1.intern dst
-                let ir3 := if baseM.range.fitsU32 then ir2.push (.shrNatConst dId aId shM.range.lo.toNat) else killAmdIr ir2 dst
-                { st2.withIr ir3 with env := st2.env.insert dst mRes }
+                let rangeOk :=
+                  if isArithRight then baseM.range.lo ≥ 0 && baseM.range.fitsS32
+                  else baseM.range.fitsU32
+                if rangeOk then
+                  let mRes : OvMeta := {
+                    range := IntRange.shrNatConst baseM.range shM.range.lo.toNat,
+                    paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
+                  }
+                  let (aId, ir1) := matAmdIrOp st2.acc.ir valTok
+                  let (dId, ir2) := ir1.intern dst
+                  { st2.withIr (ir2.push (.shrNatConst dId aId shM.range.lo.toNat)) with env := st2.env.insert dst mRes }
+                else { st2.withIr (killAmdIr st2.acc.ir dst) with env := st2.env.erase dst }
             | none => { st2.withIr (killAmdIr st2.acc.ir dst) with env := st2.env.erase dst }
           else
             let env1 := st2.env.erase dst
@@ -559,6 +571,32 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
           (env.erase rk, killAmdIr ir rk)) (st.env, st.acc.ir)
         { st.withIr ir' with env := env' }
 
+private def isAmdCfOp (op : String) : Bool :=
+  op.startsWith "s_branch" || op.startsWith "s_cbranch" || op.startsWith "s_endpgm" ||
+  op.startsWith "s_setpc" || op.startsWith "s_swappc"
+
+private def computeAmdCfKillRegs (insts : Array RawAmdInst) : Array String := Id.run do
+  let mut firstCfIdx : Nat := insts.size
+  for idx in [0:insts.size] do
+    let ins := insts[idx]!
+    if (idx > 0 && ins.startsBlock) || isAmdCfOp ins.op then
+      firstCfIdx := idx
+      break
+  let mut defsSet : Std.HashSet String := {}
+  let mut defsArr : Array String := #[]
+  for idx in [firstCfIdx:insts.size] do
+    let (written, _) := amdInstrWrittenAndReadRegs insts[idx]!
+    for r in written do
+      if !defsSet.contains r then
+        defsSet := defsSet.insert r
+        defsArr := defsArr.push r
+  return defsArr
+
+private def killAmdRegs (st : AmdOvState) (regs : Array String) : AmdOvState :=
+  let env' := regs.foldl (fun e r => e.erase r) st.env
+  let ir' := regs.foldl (fun b r => killAmdIr b r) st.acc.ir
+  { st.withIr ir' with env := env' }
+
 /-- Analyze an AMDGPU kernel's lines for address-sink 32-bit integer offset overflow
     and provable shift-amount UB, returning `(findings, verifiedBounds, verifiedAddrIr)`. -/
 def auditAmdAddressOverflowFull (lines : Array String)
@@ -567,6 +605,7 @@ def auditAmdAddressOverflowFull (lines : Array String)
     Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
   let insts := parseAmdRawInsts lines fileTable
   let sinkPcs := computeAmdAddressSinkPcs insts
+  let cfKillRegs := computeAmdCfKillRegs insts
   let mut initEnv : Std.HashMap String OvMeta := {}
   initEnv := initEnv.insert "v0" { range := IntRange.natRange 1023 }
   initEnv := initEnv.insert "v1" { range := IntRange.natRange 63 }
@@ -584,15 +623,20 @@ def auditAmdAddressOverflowFull (lines : Array String)
       initIr := irN.push (.movConst rId (val : Int))
   let mut st : AmdOvState := { env := initEnv, acc := { ir := initIr } }
   for idx in [0:insts.size] do
+    let ins := insts[idx]!
+    if idx > 0 && ins.startsBlock then
+      st := killAmdRegs st cfKillRegs
     if sinkPcs[idx]! then
-      st := stepAmdOvInst st insts[idx]!
+      st := stepAmdOvInst st ins
     else
-      let (written, _) := amdInstrWrittenAndReadRegs insts[idx]!
+      let (written, _) := amdInstrWrittenAndReadRegs ins
       if !written.isEmpty then
-        let env' := written.foldl (fun e r => e.erase r) st.env
-        let ir' := written.foldl (fun b r => killAmdIr b r) st.acc.ir
-        st := { st.withIr ir' with env := env' }
-  return (st.acc.findings, st.acc.verifiedBounds, st.acc.ir.finalize)
+        st := killAmdRegs st written
+    if ins.op.startsWith "s_branch" || ins.op.startsWith "s_endpgm" then
+      st := killAmdRegs st cfKillRegs
+  let finalIr := st.acc.ir.finalize
+  let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
+  return (st.acc.findings, bounds, finalIr)
 
 def auditAmdAddressOverflowWithBounds (lines : Array String)
     (fileTable : Std.HashMap Nat String := {})

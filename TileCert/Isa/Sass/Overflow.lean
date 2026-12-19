@@ -363,18 +363,23 @@ private def stepSassShift (st : SassOvState) (ins : SassInstr) (offP : Nat) (dst
                 { st1.withIr (ir2.push (.shlConst dId aId kSh)) with env := st1.env.insert dst mRes }
           else if isRight && shM.isConst && shM.range.lo ≥ 0 && shM.range.lo < w then
             let kSh := shM.range.lo.toNat
+            let isSigned := fastHasSub op ".S32" || fastHasSub op ".S64"
             let srcM? := if isShf && isHi then mHi? else mBase?
             let srcTok? := if isShf && isHi then hiIdx?.map (fun hiI => ins.operands[hiI]!) else some ins.operands[baseIdx]!
             match srcM?, srcTok? with
             | some baseM, some sTok =>
-                let mRes : OvMeta := {
-                  range := IntRange.shrNatConst baseM.range kSh,
-                  paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
-                }
-                let (aId, ir1) := matSassIrOp st1.acc.ir sTok
-                let (dId, ir2) := ir1.intern dst
-                let ir3 := if baseM.range.fitsU32 then ir2.push (.shrNatConst dId aId kSh) else killSassIr ir2 dst
-                { st1.withIr ir3 with env := st1.env.insert dst mRes }
+                let rangeOk :=
+                  if isSigned then baseM.range.lo ≥ 0 && baseM.range.fitsS32
+                  else baseM.range.fitsU32
+                if rangeOk then
+                  let mRes : OvMeta := {
+                    range := IntRange.shrNatConst baseM.range kSh,
+                    paramNames := baseM.paramNames, usesGrid := baseM.usesGrid
+                  }
+                  let (aId, ir1) := matSassIrOp st1.acc.ir sTok
+                  let (dId, ir2) := ir1.intern dst
+                  { st1.withIr (ir2.push (.shrNatConst dId aId kSh)) with env := st1.env.insert dst mRes }
+                else { st1.withIr (killSassIr st1.acc.ir dst) with env := st1.env.erase dst }
             | _, _ => { st1.withIr (killSassIr st1.acc.ir dst) with env := st1.env.erase dst }
           else
             { st1.withIr (killSassIr st1.acc.ir dst) with env := st1.env.erase dst }
@@ -651,25 +656,71 @@ private def stepSassOvInst (st : SassOvState) (ins : SassInstr) : SassOvState :=
           else
             { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
 
+private def isSassBranchOrCfOp (b : String) : Bool :=
+  b == "BRA" || b == "BRX" || b == "JMP" || b == "JMX" || b == "CALL" ||
+  b == "RET" || b == "EXIT" || b == "BREAK" || b == "BSSY" || b == "BSYNC" ||
+  b == "WARPSYNC"
+
+private def computeSassCfKills (instrs : Array SassInstr) : Std.HashSet Nat × Array String := Id.run do
+  let mut pcToIdx : Std.HashMap Nat Nat := {}
+  for idx in [0:instrs.size] do
+    pcToIdx := pcToIdx.insert instrs[idx]!.pc idx
+  let mut targets : Std.HashSet Nat := {}
+  let mut firstCfIdx : Nat := instrs.size
+  for idx in [0:instrs.size] do
+    let ins := instrs[idx]!
+    if isSassBranchOrCfOp ins.baseOp then
+      if idx < firstCfIdx then firstCfIdx := idx
+      for tok in ins.operands do
+        if let some tpc := parseSassInt (trimStr tok) then
+          if tpc ≥ 0 then
+            if let some tidx := pcToIdx[tpc.toNat]? then
+              targets := targets.insert tidx
+              if tidx < firstCfIdx then firstCfIdx := tidx
+  let mut defsSet : Std.HashSet String := {}
+  let mut defsArr : Array String := #[]
+  for idx in [firstCfIdx:instrs.size] do
+    let (written, _) := sassInstrWrittenRegs instrs[idx]!
+    for r in written do
+      if !defsSet.contains r then
+        defsSet := defsSet.insert r
+        defsArr := defsArr.push r
+  return (targets, defsArr)
+
+private def killSassRegs (st : SassOvState) (regs : Array String) : SassOvState :=
+  let env' := regs.foldl (fun e r => e.erase r) st.env
+  let ir' := regs.foldl (fun b r => killSassIr b r) st.acc.ir
+  { st.withIr ir' with env := env' }
+
 /-- Analyze parsed NVIDIA SASS instructions for address-sink 32-bit integer offset overflow
     and provable shift-amount UB, returning `(findings, verifiedBounds, verifiedAddrIr)`. -/
 def auditSassAddressOverflowFull (instrs : Array SassInstr) :
     Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
   let sinkPcs := computeSassAddressSinkPcs instrs
+  let (branchTargets, cfKillRegs) := computeSassCfKills instrs
   let mut st : SassOvState := {}
   for idx in [0:instrs.size] do
+    if branchTargets.contains idx then
+      st := killSassRegs st cfKillRegs
     let ins := instrs[idx]!
     let deadG := match ins.guard with | some (true, _, 7) => true | _ => false
     if !deadG then
-      if sinkPcs[idx]! then
-        st := stepSassOvInst st ins
-      else if ins.guard.isNone then
+      if ins.guard.isSome then
+        -- Predicated SASS writes are conditional; kill destination registers.
         let (written, _) := sassInstrWrittenRegs ins
         if !written.isEmpty then
-          let env' := written.foldl (fun e r => e.erase r) st.env
-          let ir' := written.foldl (fun b r => killSassIr b r) st.acc.ir
-          st := { st.withIr ir' with env := env' }
-  return (st.acc.findings, st.acc.verifiedBounds, st.acc.ir.finalize)
+          st := killSassRegs st written
+      else if sinkPcs[idx]! then
+        st := stepSassOvInst st ins
+      else
+        let (written, _) := sassInstrWrittenRegs ins
+        if !written.isEmpty then
+          st := killSassRegs st written
+      if ins.guard.isNone && (ins.baseOp == "BRA" || ins.baseOp == "RET" || ins.baseOp == "EXIT") then
+        st := killSassRegs st cfKillRegs
+  let finalIr := st.acc.ir.finalize
+  let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
+  return (st.acc.findings, bounds, finalIr)
 
 def auditSassAddressOverflowWithBounds (instrs : Array SassInstr) :
     Array IsaOverflowFinding × Array VerifiedAddressBound :=
