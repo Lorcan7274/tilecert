@@ -597,8 +597,8 @@ private def stepSassOvInst (st : SassOvState) (ins : SassInstr) : SassOvState :=
             let (dId, ir1) := st.acc.ir.intern dst
             let mRes? : Option (OvMeta × AddrIrInstr) :=
               if sr == "SR_LANEID" then some ({ range := IntRange.natRange 31 }, .movTid dId 32)
-              else if sr == "SR_TID.X" then some ({ range := IntRange.natRange 1023 }, .movTid dId 1024)
-              else if sr == "SR_TID.Y" || sr == "SR_TID.Z" then some ({ range := IntRange.natRange 63 }, .movTid dId 64)
+              else if sr == "SR_TID.X" || sr == "SR_TID.Y" then some ({ range := IntRange.natRange 1023 }, .movTid dId 1024)
+              else if sr == "SR_TID.Z" then some ({ range := IntRange.natRange 63 }, .movTid dId 64)
               else if sr.startsWith "SR_CTAID." then some ({ range := IntRange.u32Full, usesGrid := true }, .movParam dId 0 U32_MAX)
               else if sr.startsWith "SR_NTID." then some ({ range := ⟨1, 1024⟩ }, .movParam dId 1 1024)
               else none
@@ -661,22 +661,48 @@ private def isSassBranchOrCfOp (b : String) : Bool :=
   b == "RET" || b == "EXIT" || b == "BREAK" || b == "BSSY" || b == "BSYNC" ||
   b == "WARPSYNC"
 
-private def computeSassCfKills (instrs : Array SassInstr) : Std.HashSet Nat × Array String := Id.run do
+private def isSassIndirectCfOp (b : String) : Bool :=
+  b == "BRX" || b == "JMX" || b == "CALL"
+
+/-- Resolve a SASS branch target token: either a hex/decimal PC (`0x1a0`) from
+    `cuobjdump` or a symbolic label (`.L_x_12` / `` `(.L_x_12) ``) from `nvdisasm`. -/
+private def resolveSassOvTarget? (labelToPc : Std.HashMap String Nat) (rawTok : String) : Option Nat := Id.run do
+  if let some k := parseSassInt (trimStr rawTok) then
+    return if k ≥ 0 then some k.toNat else none
+  let s0 := trimStr rawTok
+  let n := s0.utf8ByteSize
+  let mut lo := 0
+  let mut hi := n
+  while lo < hi && (fastByteAt s0 lo == 96 || fastByteAt s0 lo == 40) do
+    lo := lo + 1
+  while hi > lo && fastByteAt s0 (hi - 1) == 41 do
+    hi := hi - 1
+  if hi ≤ lo then return none
+  return labelToPc.get? (fastSlice s0 lo hi)
+
+private def computeSassCfKills (instrs : Array SassInstr) (labelToPc : Std.HashMap String Nat) :
+    Std.HashSet Nat × Array String × Bool := Id.run do
   let mut pcToIdx : Std.HashMap Nat Nat := {}
   for idx in [0:instrs.size] do
     pcToIdx := pcToIdx.insert instrs[idx]!.pc idx
   let mut targets : Std.HashSet Nat := {}
   let mut firstCfIdx : Nat := instrs.size
+  let mut hasUnresolvedCf := false
   for idx in [0:instrs.size] do
     let ins := instrs[idx]!
     if isSassBranchOrCfOp ins.baseOp then
       if idx < firstCfIdx then firstCfIdx := idx
-      for tok in ins.operands do
-        if let some tpc := parseSassInt (trimStr tok) then
-          if tpc ≥ 0 then
-            if let some tidx := pcToIdx[tpc.toNat]? then
+      if isSassIndirectCfOp ins.baseOp then
+        hasUnresolvedCf := true
+      else if ins.baseOp == "BRA" || ins.baseOp == "JMP" then
+        let mut resolved := false
+        for tok in ins.operands do
+          if let some tpc := resolveSassOvTarget? labelToPc tok then
+            if let some tidx := pcToIdx[tpc]? then
               targets := targets.insert tidx
               if tidx < firstCfIdx then firstCfIdx := tidx
+              resolved := true
+        if !resolved then hasUnresolvedCf := true
   let mut defsSet : Std.HashSet String := {}
   let mut defsArr : Array String := #[]
   for idx in [firstCfIdx:instrs.size] do
@@ -685,7 +711,7 @@ private def computeSassCfKills (instrs : Array SassInstr) : Std.HashSet Nat × A
       if !defsSet.contains r then
         defsSet := defsSet.insert r
         defsArr := defsArr.push r
-  return (targets, defsArr)
+  return (targets, defsArr, hasUnresolvedCf)
 
 private def killSassRegs (st : SassOvState) (regs : Array String) : SassOvState :=
   let env' := regs.foldl (fun e r => e.erase r) st.env
@@ -694,10 +720,11 @@ private def killSassRegs (st : SassOvState) (regs : Array String) : SassOvState 
 
 /-- Analyze parsed NVIDIA SASS instructions for address-sink 32-bit integer offset overflow
     and provable shift-amount UB, returning `(findings, verifiedBounds, verifiedAddrIr)`. -/
-def auditSassAddressOverflowFull (instrs : Array SassInstr) :
+def auditSassAddressOverflowFull (instrs : Array SassInstr)
+    (labelToPc : Std.HashMap String Nat := {}) :
     Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
   let sinkPcs := computeSassAddressSinkPcs instrs
-  let (branchTargets, cfKillRegs) := computeSassCfKills instrs
+  let (branchTargets, cfKillRegs, hasUnresolvedCf) := computeSassCfKills instrs labelToPc
   let mut st : SassOvState := {}
   for idx in [0:instrs.size] do
     if branchTargets.contains idx then
@@ -716,9 +743,11 @@ def auditSassAddressOverflowFull (instrs : Array SassInstr) :
         let (written, _) := sassInstrWrittenRegs ins
         if !written.isEmpty then
           st := killSassRegs st written
-      if ins.guard.isNone && (ins.baseOp == "BRA" || ins.baseOp == "RET" || ins.baseOp == "EXIT") then
+      if isSassIndirectCfOp ins.baseOp ||
+         (ins.guard.isNone && (ins.baseOp == "BRA" || ins.baseOp == "JMP" || ins.baseOp == "RET" || ins.baseOp == "EXIT")) then
         st := killSassRegs st cfKillRegs
-  let finalIr := st.acc.ir.finalize
+  let irFinal := if hasUnresolvedCf then { st.acc.ir with truncated := true } else st.acc.ir
+  let finalIr := irFinal.finalize
   let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
   return (st.acc.findings, bounds, finalIr)
 

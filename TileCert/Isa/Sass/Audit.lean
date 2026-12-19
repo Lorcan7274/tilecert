@@ -578,7 +578,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
   }
 
   let (overflowFindings, verifiedAddressBounds, verifiedAddrIr) : Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr :=
-    if checkOverflow then auditSassAddressOverflowFull instrs else (#[], #[], [])
+    if checkOverflow then auditSassAddressOverflowFull instrs labelToPc else (#[], #[], [])
   for ov in overflowFindings do
     let loc := match ov.sourceFile, ov.sourceLine with
       | some sf, some sl => s!" ({sf}:{sl})"

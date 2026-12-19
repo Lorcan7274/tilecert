@@ -114,8 +114,10 @@ def ConcreteCheckHolds (ins : AddrIrInstr) (env : ConcreteAddrEnv) : Prop :=
   match ins with
   | .checkFitsS32 src      => S32_MIN ≤ env src ∧ env src ≤ S32_MAX ∧ truncS32 (env src) = env src
   | .checkFitsU32 src      => 0 ≤ env src ∧ env src ≤ U32_MAX ∧ NoOverflowU32 (env src).toNat ∧ truncU32 (env src) = env src
-  | .checkShiftSafe src w  => 0 ≤ env src ∧ env src < (w : Int)
-  | .checkNonZero src      => env src ≠ 0
+  | .checkShiftSafe src w  => 0 ≤ env src ∧ env src < (w : Int) ∧ (w ≤ 32 → truncU32 (env src) = env src)
+  | .checkNonZero src      => env src ≠ 0 ∧
+      ((0 ≤ env src ∧ env src ≤ U32_MAX ∧ truncU32 (env src) ≠ 0) ∨
+       (S32_MIN ≤ env src ∧ env src ≤ S32_MAX ∧ truncS32 (env src) ≠ 0))
   | .shrNatConst _ a _     => 0 ≤ env a ∧ env a ≤ U32_MAX ∧ truncU32 (env a) = env a
   | .andMask _ a _         => 0 ≤ env a ∧ env a ≤ U32_MAX ∧ truncU32 (env a) = env a
   | .modConst _ a m        => 0 ≤ env a ∧ env a ≤ U32_MAX ∧ truncU32 (env a) = env a ∧ 0 < m
@@ -387,7 +389,7 @@ def stepAbsAddr (aenv : AbsAddrEnv) (ins : AddrIrInstr) : Bool × AbsAddrEnv :=
       | none   => (false, aenv)
   | .checkNonZero src =>
       match absLookup aenv src with
-      | some r => (!r.mayBeZero, aenv)
+      | some r => (!r.mayBeZero && (r.fitsU32 || r.fitsS32), aenv)
       | none   => (false, aenv)
 
 /-- Run the abstract interpreter over an entire address-slice instruction list. -/
@@ -577,16 +579,31 @@ theorem stepAbsAddr_sound (aenv : AbsAddrEnv) (ins : AddrIrInstr) (env : Concret
     | none => simp [hl] at hok
     | some r =>
       simp only [hl] at hok ⊢
-      refine ⟨IntRange.shiftSafe_sound w r (env src) hok (hs src r hl), fun env' hstep => ?_⟩
-      cases hstep; exact hs
+      have hs0 := IntRange.shiftSafe_sound w r (env src) hok (hs src r hl)
+      refine ⟨⟨hs0.1, hs0.2, fun hw => ?_⟩, fun env' hstep => ?_⟩
+      · unfold truncU32
+        exact Int.emod_eq_of_lt hs0.1 (by omega)
+      · cases hstep; exact hs
   | checkNonZero src =>
     dsimp only [stepAbsAddr] at hok ⊢
     cases hl : absLookup aenv src with
     | none => simp [hl] at hok
     | some r =>
       simp only [hl] at hok ⊢
-      have hnz : r.mayBeZero = false := by cases hm : r.mayBeZero <;> simp [hm] at hok ⊢
-      refine ⟨IntRange.not_mayBeZero_sound r (env src) hnz (hs src r hl), fun env' hstep => ?_⟩
+      have hparts : (!r.mayBeZero) = true ∧ (r.fitsU32 || r.fitsS32) = true := Bool.and_eq_true_iff.mp hok
+      have hnz : r.mayBeZero = false := by cases hm : r.mayBeZero <;> simp [hm] at hparts ⊢
+      have hne : env src ≠ 0 := IntRange.not_mayBeZero_sound r (env src) hnz (hs src r hl)
+      have htrunc :
+          (0 ≤ env src ∧ env src ≤ U32_MAX ∧ truncU32 (env src) ≠ 0) ∨
+          (S32_MIN ≤ env src ∧ env src ≤ S32_MAX ∧ truncS32 (env src) ≠ 0) := by
+        cases hfit : Bool.or_eq_true_iff.mp hparts.2 with
+        | inl hu =>
+            have hex := fitsU32_exact r (env src) hu (hs src r hl)
+            exact Or.inl ⟨hex.1, hex.2.1, by rw [hex.2.2.2]; exact hne⟩
+        | inr hs32 =>
+            have hex := fitsS32_exact r (env src) hs32 (hs src r hl)
+            exact Or.inr ⟨hex.1, hex.2.1, by rw [hex.2.2]; exact hne⟩
+      refine ⟨⟨hne, htrunc⟩, fun env' hstep => ?_⟩
       cases hstep; exact hs
 
 /-- Inductive program-level soundness from any sound starting abstract environment. -/

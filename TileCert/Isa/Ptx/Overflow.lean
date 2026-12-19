@@ -589,29 +589,37 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
         else
           st.killReg dst
 
-/-- Compute branch-target label PCs and all registers defined at or after the first
-    control-flow point (`bra`/`ret`/`exit` or branch target). Killing these registers
-    at merge/loop-header labels guarantees no branch-local or loop-carried value can
-    leak across CFG merges or back-edges in the linear forward pass. -/
-private def computePtxCfKills (k : ParsedPtxKernel) : Std.HashSet Nat × Array String := Id.run do
+/-- Compute branch-target label PCs, all registers defined at or after the first
+    control-flow point (`bra`/`brx`/`call`/`ret`/`exit` or branch target), and whether
+    any unmodeled indirect/unresolved control transfer exists (which fails closed on
+    certificate emission). -/
+private def computePtxCfKills (k : ParsedPtxKernel) : Std.HashSet Nat × Array String × Bool := Id.run do
   let insts := k.insts
   let mut targets : Std.HashSet Nat := {}
   let mut firstCfPc : Nat := insts.size
+  let mut hasUnresolvedCf := false
   for pc in [0:insts.size] do
     let ins := insts[pc]!
     if !ins.isLabel then
       let op := ins.opcode
-      if op.startsWith "bra" || op == "ret" || op.startsWith "ret." || op == "exit" || op.startsWith "exit." then
+      if op.startsWith "brx" || op == "call" || op.startsWith "call." then
+        hasUnresolvedCf := true
         if pc < firstCfPc then firstCfPc := pc
-        if op.startsWith "bra" && ins.srcs.size ≥ 1 then
-          let tgtTok := trimS ins.srcs[0]!
-          let tgt? :=
-            match k.scopedLabels[(ins.scopeId, tgtTok)]? with
-            | some p => some p
-            | none   => k.labels[tgtTok]?
-          if let some tp := tgt? then
-            targets := targets.insert tp
-            if tp < firstCfPc then firstCfPc := tp
+      else if op.startsWith "bra" || op == "ret" || op.startsWith "ret." || op == "exit" || op.startsWith "exit." then
+        if pc < firstCfPc then firstCfPc := pc
+        if op.startsWith "bra" then
+          if ins.srcs.size ≥ 1 then
+            let tgtTok := trimS ins.srcs[0]!
+            let tgt? :=
+              match k.scopedLabels[(ins.scopeId, tgtTok)]? with
+              | some p => some p
+              | none   => k.labels[tgtTok]?
+            match tgt? with
+            | some tp =>
+                targets := targets.insert tp
+                if tp < firstCfPc then firstCfPc := tp
+            | none => hasUnresolvedCf := true
+          else hasUnresolvedCf := true
   let mut defsSet : Std.HashSet String := {}
   let mut defsArr : Array String := #[]
   for pc in [firstCfPc:insts.size] do
@@ -622,7 +630,7 @@ private def computePtxCfKills (k : ParsedPtxKernel) : Std.HashSet Nat × Array S
         if isPtxRegName dr && !defsSet.contains dr then
           defsSet := defsSet.insert dr
           defsArr := defsArr.push dr
-  return (targets, defsArr)
+  return (targets, defsArr, hasUnresolvedCf)
 
 private def PtxOvState.killMany (st : PtxOvState) (regs : Array String) : PtxOvState :=
   regs.foldl (fun s r => s.killReg r) st
@@ -634,9 +642,13 @@ def auditPtxAddressOverflowFull (k : ParsedPtxKernel) (constArgs : List (String 
     Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
   let insts := k.insts
   let sinkPcs := computeAddressSinkPcs insts
-  let (branchTargets, cfKillRegs) := computePtxCfKills k
-  let ntidX := k.ntidX?.getD 1024
-  let ntidY := k.ntidY?.getD 64
+  let (branchTargets, cfKillRegs, hasUnresolvedCf) := computePtxCfKills k
+  -- `.maxntid` bounds total CTA threads (`x*y*z`), not individual dimensions, so
+  -- both `ntidX` and `ntidY` default to `maxThreads` (1024 if unspecified) unless
+  -- pinned per-dimension by `.reqntid` or `--assume`.
+  let maxThreads := k.maxThreadsPerCta?.getD 1024
+  let ntidX := k.ntidX?.getD maxThreads
+  let ntidY := k.ntidY?.getD maxThreads
   let mut st : PtxOvState := {}
   for pc in [0:insts.size] do
     let ins := insts[pc]!
@@ -645,9 +657,11 @@ def auditPtxAddressOverflowFull (k : ParsedPtxKernel) (constArgs : List (String 
     else
       st := stepPtxOvInst st pc ins sinkPcs[pc]! constArgs ntidX ntidY
       let op := ins.opcode
-      if ins.pred.isNone && (op.startsWith "bra" || op == "ret" || op.startsWith "ret." || op == "exit" || op.startsWith "exit.") then
+      if op.startsWith "brx" || op == "call" || op.startsWith "call." ||
+         (ins.pred.isNone && (op.startsWith "bra" || op == "ret" || op.startsWith "ret." || op == "exit" || op.startsWith "exit.")) then
         st := st.killMany cfKillRegs
-  let finalIr := st.acc.ir.finalize
+  let irFinal := if hasUnresolvedCf then { st.acc.ir with truncated := true } else st.acc.ir
+  let finalIr := irFinal.finalize
   let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
   return (st.acc.findings, bounds, finalIr)
 

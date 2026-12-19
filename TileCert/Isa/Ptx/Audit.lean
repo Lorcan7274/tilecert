@@ -591,7 +591,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
             break
 
   let explicitWarpsX? : Option Nat :=
-    match (lookupConstArg? constArgs "%ntid.x").orElse (fun _ => k.ntidX?) with
+    match ((lookupConstArg? constArgs "%ntid.x").orElse (fun _ => k.ntidX?)).orElse (fun _ => k.maxThreadsPerCta?) with
     | some nx => if nx > 0 then some (max 1 (min 32 ((nx + 31) / 32))) else none
     | none => none
 
@@ -633,11 +633,45 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
   let mut sliceDefMemo : Std.HashMap Nat (Array SymPtxExpr) := {}
   let mut lastSliceKey : Array Nat × Nat := (#[], 0)
 
+  -- Precompute CFG skip-risk info for barrier certification:
+  -- A `bar.sync 0` at `barPc` is control-dependent / skippable if any indirect branch (`brx.*`)
+  -- exists, any early `ret`/`exit` occurs before `barPc`, or any `bra` before `barPc` jumps
+  -- past `barPc` (or has an unresolved target).
+  let mut hasAnyIndirectBranch := false
+  let mut branchTargetsBeforeBar : Array (Nat × Option Nat) := #[]
+  let mut exitPcs : Array Nat := #[]
+  for bpc in [0:k.insts.size] do
+    let bi := k.insts[bpc]!
+    if !bi.isLabel then
+      let bop := bi.opcode
+      if bop.startsWith "brx" then
+        hasAnyIndirectBranch := true
+      else if bop == "ret" || bop.startsWith "ret." || bop == "exit" || bop.startsWith "exit." then
+        exitPcs := exitPcs.push bpc
+      else if bop.startsWith "bra" then
+        let tgt? :=
+          if bi.srcs.size ≥ 1 then resolvePtxLabel? k bpc (trimS bi.srcs[0]!)
+          else none
+        branchTargetsBeforeBar := branchTargetsBeforeBar.push (bpc, tgt?)
+
+  let isBarrierSkippable (barPc : Nat) : Bool :=
+    hasAnyIndirectBranch ||
+    exitPcs.any (fun epc => epc < barPc) ||
+    branchTargetsBeforeBar.any fun (bpc, tgt?) =>
+      bpc < barPc &&
+      match tgt? with
+      | some tpc => tpc > barPc
+      | none     => true
+
   for pcI in [0:k.insts.size] do
     let ins := k.insts[pcI]!
     if ins.isLabel then continue
     let op := ins.opcode
     if isFullCtaBarrierInst ins then
+      if isBarrierSkippable pcI then
+        -- A forward branch jumps over this `bar.sync 0` or an early exit precedes it:
+        -- fail closed on the CTA barrier certificate.
+        barrierTruncated := true
       if seenStore then
         seenBarrierAfterStore := true
         if barrierOps.size ≥ 64 then

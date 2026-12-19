@@ -1135,3 +1135,203 @@ module attributes {"ttg.num-warps" = 4 : i32} {
     assert "AllAddrChecksSafe" in cert_t2
     # Both func_1 (`checkFitsS32`) and func_2 (`checkFitsS32`) must appear in the combined IR
     assert cert_t2.count("checkFitsS32") >= 2
+
+
+def test_round3_review_counterexamples_maxntid_brx_skipped_bar_and_labels(tmp_path: Path):
+    """Regression tests for round-3 adversarial counterexamples:
+    1. `.maxntid 256, 1, 1` bounds total threads (not `tid.y = 0`): `sub 1, tid.y; div`
+       must NOT receive a `checkNonZero` certificate.
+    2. Indirect branch `brx.idx` jumping over a fallthrough `mov %r_d, 1` must fail
+       closed and NOT emit `AllAddrChecksSafe` / `checkNonZero`.
+    3. Forward branch jumping over `bar.sync 0` (`@%p bra L_SKIP`) must fail closed and
+       NOT emit `AllBarrierReadsInitialized`.
+    4. SASS `nvdisasm` symbolic loop label `` `(.L_x_1) `` kills loop-carried updates.
+    5. AMDGPU LLVM loop header `.LBB0_1: ; =>This Inner Loop Header` kills loop-carried updates.
+    6. TTGIR `arith.remsi` on values in `[2^31, 2^32)` does not emit `modConst`.
+    """
+    # 1. `.maxntid 256, 1, 1` with `1 - %tid.y` divisor -> dim3(16,16) allows tid.y=1 -> div0!
+    ptx_maxntid_tidy = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry maxntid_tidy_k(.param .u64 p_in, .param .u64 p_out)
+.maxntid 256, 1, 1
+{
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, %tid.y;
+    sub.s32 %r2, 1, %r1;
+    mov.u32 %r3, %tid.x;
+    div.s32 %r4, %r3, %r2;
+    cvt.s64.s32 %rd3, %r4;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r5, [%rd4];
+    st.global.u32 [%rd2], %r5;
+    ret;
+}
+"""
+    p1 = tmp_path / "maxntid_tidy.ptx"
+    c1 = tmp_path / "maxntid_tidy.lean"
+    p1.write_text(ptx_maxntid_tidy, encoding="utf-8")
+    r1 = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p1), "--arch", "sm_90a", "--emit-cert", str(c1), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r1.returncode == 0
+    assert "checkNonZero" not in c1.read_text(encoding="utf-8")
+
+    # 2. PTX `brx.idx` jumping over `mov.u32 %r_d, 1` fallthrough must fail closed
+    ptx_brx = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry brx_indirect_k(.param .u64 p_in, .param .u64 p_out) {
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, 0;
+    mov.u32 %r3, 0;
+    brx.idx %r3, targets;
+    mov.u32 %r2, 1;
+L_USE:
+    div.u32 %r4, %r1, %r2;
+    cvt.u64.u32 %rd3, %r4;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r5, [%rd4];
+    st.global.u32 [%rd2], %r5;
+    ret;
+}
+"""
+    p2 = tmp_path / "brx_indirect.ptx"
+    c2 = tmp_path / "brx_indirect.lean"
+    p2.write_text(ptx_brx, encoding="utf-8")
+    r2 = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p2), "--arch", "sm_90a", "--emit-cert", str(c2), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r2.returncode == 0
+    cert2 = c2.read_text(encoding="utf-8")
+    assert "checkNonZero" not in cert2
+    assert "AllAddrChecksSafe" not in cert2
+
+    # 3. Skipped `bar.sync 0` jumped over by `@%p1 bra L_SKIP` must NOT emit barrier cert
+    ptx_skip_bar = """\
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry skipped_bar_k(.param .u64 p_out, .param .u32 p_flag) {
+    .shared .align 16 .b8 sh[256];
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r7, [p_flag];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    mov.u32 %r3, sh;
+    add.s32 %r4, %r3, %r2;
+    st.shared.u32 [%r4], %r1;
+    setp.ne.u32 %p1, %r7, 0;
+    @%p1 bra L_SKIP;
+    bar.sync 0;
+L_SKIP:
+    add.s32 %r5, %r4, 128;
+    ld.shared.u32 %r6, [%r5];
+    st.global.u32 [%rd1], %r6;
+    ret;
+}
+"""
+    p3 = tmp_path / "skipped_bar.ptx"
+    c3 = tmp_path / "skipped_bar.lean"
+    p3.write_text(ptx_skip_bar, encoding="utf-8")
+    r3 = subprocess.run(
+        [str(LEAN_CLI), "audit-ptx", str(p3), "--arch", "sm_90a", "--assume", "ntid.x=64", "--emit-cert", str(c3), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r3.returncode == 0
+    assert "AllBarrierReadsInitialized" not in c3.read_text(encoding="utf-8")
+
+    # 4. SASS `nvdisasm` symbolic loop label `` `(.L_x_1) `` kills loop-carried `R2`
+    sass_nvdisasm_loop = """\
+.headerflags @"EF_CUDA_SM90"
+.section .text.nvdisasm_loop_k,"ax",@progbits
+        /*0000*/ MOV R2, 0x0 ;
+.L_x_1:
+        /*0010*/ IADD3 R2, R2, 0x100000, RZ ;
+        /*0020*/ SHF.R.S32.HI R3, RZ, 0x1f, R2 ;
+        /*0030*/ LDG.E R4, [R2.64] ;
+        /*0040*/ @P0 BRA `(.L_x_1) ;
+        /*0050*/ EXIT ;
+"""
+    p4 = tmp_path / "nvdisasm_loop.sass"
+    c4 = tmp_path / "nvdisasm_loop.lean"
+    p4.write_text(sass_nvdisasm_loop, encoding="utf-8")
+    r4 = subprocess.run(
+        [str(LEAN_CLI), "audit-sass", str(p4), "--emit-cert", str(c4), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r4.returncode == 0
+    cert4 = c4.read_text(encoding="utf-8")
+    assert "checkFitsS32" not in cert4
+    assert "AllAddrChecksSafe" not in cert4
+
+    # 5. AMDGPU LLVM loop header `.LBB0_1:  ; =>This Inner Loop Header` kills loop-carried `v4`
+    amd_llvm_loop = """\
+\t.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+\t.globl\tllvm_loop_k
+llvm_loop_k:
+\tv_mov_b32_e32 v4, 0
+.LBB0_1:                                ; =>This Inner Loop Header: Depth=1
+\tv_add_u32_e32 v4, 0x100000, v4
+\tv_ashrrev_i32_e32 v5, 31, v4
+\tglobal_load_dword v6, v[4:5], off
+\ts_cbranch_scc1 .LBB0_1
+\ts_endpgm
+"""
+    p5 = tmp_path / "amd_llvm_loop.s"
+    c5 = tmp_path / "amd_llvm_loop.lean"
+    p5.write_text(amd_llvm_loop, encoding="utf-8")
+    r5 = subprocess.run(
+        [str(LEAN_CLI), "audit-amdgpu", str(p5), "--arch", "cdna3", "--emit-cert", str(c5), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r5.returncode == 0
+    cert5 = c5.read_text(encoding="utf-8")
+    assert "checkFitsS32" not in cert5
+    assert "AllAddrChecksSafe" not in cert5
+
+    # 6. TTGIR `arith.remsi` on `[0, 1023 * 4194304]` must NOT emit `modConst` or `checkNonZero`
+    ttgir_remsi = """\
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func public @remsi_wrap_k(%ptr: !tt.ptr<f32>) {
+    %0 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+    %c = arith.constant 4194304 : i32
+    %1 = arith.muli %0, %c : tensor<1024xi32>
+    %c16 = arith.constant 16 : i32
+    %2 = arith.remsi %1, %c16 : tensor<1024xi32>
+    %c1 = arith.constant 1 : i32
+    %3 = arith.addi %2, %c1 : tensor<1024xi32>
+    %4 = arith.divsi %0, %3 : tensor<1024xi32>
+    %p = tt.addptr %ptr, %4 : !tt.ptr<f32>, tensor<1024xi32>
+    %v = tt.load %p : !tt.ptr<f32>
+    tt.return
+  }
+}
+"""
+    p6 = tmp_path / "remsi_wrap.ttgir"
+    c6 = tmp_path / "remsi_wrap.lean"
+    p6.write_text(ttgir_remsi, encoding="utf-8")
+    r6 = subprocess.run(
+        [str(LEAN_CLI), "audit-ttgir", str(p6), "--arch", "sm_90a", "--emit-cert", str(c6), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r6.returncode == 0
+    cert6 = c6.read_text(encoding="utf-8")
+    assert "modConst" not in cert6
+    # Only the literal constant divisor `%c16 = 16` of `remsi` may be certified non-zero;
+    # `%3 = %2 + 1` (divisor of `divsi`) must be killed and NOT certified non-zero.
+    assert cert6.count("checkNonZero") == 1

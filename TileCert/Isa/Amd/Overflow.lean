@@ -70,15 +70,13 @@ private def parseAmdRawInsts (lines : Array String) (fileTable : Std.HashMap Nat
         if let (some fid, some ln) := (parts[1]!.toNat?, parts[2]!.toNat?) then
           if let some fp := fileTable[fid]? then curFile := some fp
           curLine := some ln
-    else if tr.endsWith ":" && !tr.startsWith ";" then
-      pendingLabel := true
     else
-      let b0 := firstNonWsByte raw
-      if b0 != 0 && b0 != 59 && b0 != 46 then
-        let clean := stripCommentsAndObjdump raw
-        if clean.endsWith ":" then
-          pendingLabel := true
-        else if !clean.isEmpty && fastByteAt clean 0 != 46 then
+      let clean := stripCommentsAndObjdump raw
+      if clean.endsWith ":" then
+        pendingLabel := true
+      else
+        let b0 := firstNonWsByte clean
+        if b0 != 0 && b0 != 59 && b0 != 46 then
           let (opRaw, opsTail) := splitFirstWs clean
           let op := stripEncSuffix opRaw.toLower
           let (_, _, _, cleanedTail) := extractModifiersAndClean opsTail
@@ -571,17 +569,28 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
           (env.erase rk, killAmdIr ir rk)) (st.env, st.acc.ir)
         { st.withIr ir' with env := env' }
 
+private def isAmdIndirectCfOp (op : String) : Bool :=
+  op.startsWith "s_setpc" || op.startsWith "s_swappc" || op.startsWith "s_call"
+
 private def isAmdCfOp (op : String) : Bool :=
   op.startsWith "s_branch" || op.startsWith "s_cbranch" || op.startsWith "s_endpgm" ||
-  op.startsWith "s_setpc" || op.startsWith "s_swappc"
+  isAmdIndirectCfOp op
 
-private def computeAmdCfKillRegs (insts : Array RawAmdInst) : Array String := Id.run do
+private def computeAmdCfKillRegs (insts : Array RawAmdInst) : Array String × Bool := Id.run do
   let mut firstCfIdx : Nat := insts.size
+  let mut hasAnyBranch := false
+  let mut hasAnyInternalLabel := false
+  let mut hasIndirect := false
   for idx in [0:insts.size] do
     let ins := insts[idx]!
-    if (idx > 0 && ins.startsBlock) || isAmdCfOp ins.op then
+    if idx > 0 && ins.startsBlock then hasAnyInternalLabel := true
+    if isAmdIndirectCfOp ins.op then hasIndirect := true
+    if ins.op.startsWith "s_branch" || ins.op.startsWith "s_cbranch" then hasAnyBranch := true
+    if firstCfIdx == insts.size && ((idx > 0 && ins.startsBlock) || isAmdCfOp ins.op) then
       firstCfIdx := idx
-      break
+  -- If branches exist with zero internal labels (e.g. `llvm-objdump` without label symbols)
+  -- or any indirect transfer (`s_setpc`/`s_swappc`/`s_call`) exists, fail closed on cert IR.
+  let hasUnresolvedCf := hasIndirect || (hasAnyBranch && !hasAnyInternalLabel)
   let mut defsSet : Std.HashSet String := {}
   let mut defsArr : Array String := #[]
   for idx in [firstCfIdx:insts.size] do
@@ -590,7 +599,7 @@ private def computeAmdCfKillRegs (insts : Array RawAmdInst) : Array String := Id
       if !defsSet.contains r then
         defsSet := defsSet.insert r
         defsArr := defsArr.push r
-  return defsArr
+  return (defsArr, hasUnresolvedCf)
 
 private def killAmdRegs (st : AmdOvState) (regs : Array String) : AmdOvState :=
   let env' := regs.foldl (fun e r => e.erase r) st.env
@@ -605,15 +614,15 @@ def auditAmdAddressOverflowFull (lines : Array String)
     Array IsaOverflowFinding × Array VerifiedAddressBound × List AddrIrInstr := Id.run do
   let insts := parseAmdRawInsts lines fileTable
   let sinkPcs := computeAmdAddressSinkPcs insts
-  let cfKillRegs := computeAmdCfKillRegs insts
+  let (cfKillRegs, hasUnresolvedCf) := computeAmdCfKillRegs insts
   let mut initEnv : Std.HashMap String OvMeta := {}
   initEnv := initEnv.insert "v0" { range := IntRange.natRange 1023 }
-  initEnv := initEnv.insert "v1" { range := IntRange.natRange 63 }
+  initEnv := initEnv.insert "v1" { range := IntRange.natRange 1023 }
   initEnv := initEnv.insert "v2" { range := IntRange.natRange 63 }
   let mut initIr : AddrIrBuilder := {}
   let (v0Id, ir1) := initIr.intern "v0"
   let (v1Id, ir2) := (ir1.push (.movTid v0Id 1024)).intern "v1"
-  let (v2Id, ir3) := (ir2.push (.movTid v1Id 64)).intern "v2"
+  let (v2Id, ir3) := (ir2.push (.movTid v1Id 1024)).intern "v2"
   initIr := ir3.push (.movTid v2Id 64)
   for (nm, val) in constArgs do
     if let some r := parseRegName? nm then
@@ -632,9 +641,10 @@ def auditAmdAddressOverflowFull (lines : Array String)
       let (written, _) := amdInstrWrittenAndReadRegs ins
       if !written.isEmpty then
         st := killAmdRegs st written
-    if ins.op.startsWith "s_branch" || ins.op.startsWith "s_endpgm" then
+    if isAmdIndirectCfOp ins.op || ins.op.startsWith "s_branch" || ins.op.startsWith "s_endpgm" then
       st := killAmdRegs st cfKillRegs
-  let finalIr := st.acc.ir.finalize
+  let irFinal := if hasUnresolvedCf then { st.acc.ir with truncated := true } else st.acc.ir
+  let finalIr := irFinal.finalize
   let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds
   return (st.acc.findings, bounds, finalIr)
 
