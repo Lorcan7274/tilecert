@@ -13,10 +13,13 @@ Install the self-contained wheel from PyPI (Linux `x86_64`/`aarch64` and macOS A
 ```bash
 pip install tilecert
 
-tilecert audit kernel.ptx --suggest-fix --emit-cert Cert.lean
-tilecert audit --sass kernel.sass --suggest-fix
-tilecert audit kernel.s --arch gfx950 --suggest-fix
-tilecert audit kernel.ttgir --suggest-fix
+# Audit a kernel directory (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin, .so, .hsaco)
+tilecert audit kernels/ --suggest-fix --emit-cert certs/
+
+# Force compiled SASS, target AMD CDNA4 (gfx950), or audit Triton kernels directly
+tilecert audit --sass kernels/ --suggest-fix
+tilecert audit kernels/ --arch gfx950 --suggest-fix
+tilecert triton -- python my_triton_kernel.py
 ```
 
 Example output:
@@ -99,12 +102,18 @@ Runtime-parameterized sites (`ld.param` in PTX, `c[0x0]` in SASS, `s_load_dword*
 
 ## Trust Boundary
 
+```text
+compiled PTX / SASS / AMDGPU / TTGIR
+  ──(unproved parser / slicer / extractor TCB)──▶  extracted model / trace
+  ──(Lean 4 kernel, standard axioms only)───────▶  independently checkable .lean certificate
+```
+
 Every `--json` report includes a `verification_boundary` object separating kernel-checked proofs from static guardrails:
 
 - **Proved in Lean 4** (standard axioms `{propext, Classical.choice, Quot.sound}` only; zero `sorry`, `admit`, or `native_decide`): layout algebra, swizzle validity, NVIDIA/AMD bank-conflict freedom on resolved traces, alignment, write-race / idempotent broadcast safety, 3-valued `KnownBits32` predicate pruning, extracted address-slice `IntRange` model soundness & 32-bit wrap-freedom ([OverflowSoundness.lean](TileCert/Isa/OverflowSoundness.lean), `--emit-cert`), trace-level CTA-barrier SMEM initialization under assumed full-CTA barriers ([BarrierSoundness.lean](TileCert/Isa/BarrierSoundness.lean), `--emit-cert`), TMA/WGMMA/UMMA descriptors, Blackwell TMEM bounds, Triton `.ttgir` encoding validity & canonical col-0 `b128` bank-conflict freedom, and parametric periodicity ([Soundness.lean](TileCert/Isa/Soundness.lean)). Emitted `.lean` certificates typecheck independently via `lake env lean` (32-bit parametric certificates additionally use `bv_decide`, trusting Lean's LRAT checker).
 - **Static ISA guardrails** (warnings and regression gates, not proofs): parametric address-sink 32-bit offset overflow / shift-UB / div-by-zero checks across PTX, SASS, AMDGPU, and Triton `.ttgir` (on by default; disable with `--no-check-overflow`), hot-loop register spills (`LDL`/`STL`, `scratch_*`), contiguous narrow global de-vectorization bursts (`GLOBAL-DEVEC`), `LDS.64` split loads, hot-loop numeric lowering traps (`NUMERIC-SLOWPATH`, `ACCIDENTAL-FP64`, `HOT-INT-DIV`, `FP16-DEVEC`), `ptxas` fusion heuristics, and `tilecert diff` vectorization diffs.
 
-The unproved TCB comprises the text parsers, slicers, IR/trace extractors, C++ exporter, Python wrapper, and (for PTX audits) `ptxas` lowering to SASS; emitted `AddrIr` and barrier certificates verify the *extracted* model/trace and fail closed (omit the certificate) on truncation or `cp.async`. Pass `--strict` to fail closed on unresolved or bounded-sample sites. TileCert does not prove functional correctness, divergent barrier deadlock/participation, Volta+ missing `__syncwarp` intra-warp races, or `mbarrier` protocols — see [docs/SCOPE_AND_LANDSCAPE.md](docs/SCOPE_AND_LANDSCAPE.md).
+The unproved TCB comprises the text parsers, slicers, IR/trace extractors, C++ exporter, Python wrapper, and (for PTX audits) `ptxas` lowering to SASS; emitted `AddrIr` and barrier certificates verify the *extracted* model/trace and fail closed (omit the certificate) on truncation, indirect/unresolved control flow (`brx.idx`, `BRX`/`CALL`, `s_setpc`), counted/predicated/skippable barriers, or `cp.async`. Pass `--strict` to fail closed on unresolved or bounded-sample sites. TileCert does not prove functional correctness, divergent barrier deadlock/participation, Volta+ missing `__syncwarp` intra-warp races, or `mbarrier` protocols — see [docs/SCOPE_AND_LANDSCAPE.md](docs/SCOPE_AND_LANDSCAPE.md).
 
 ## Validation
 
