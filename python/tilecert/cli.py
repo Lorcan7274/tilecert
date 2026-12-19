@@ -310,6 +310,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                     )
                     if not ok:
                         print(f"[FAIL] {fpath}: CUDA->SASS compilation failed:\n{err}", file=sys.stderr)
+                        all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
                         compile_errors += 1
                         continue
                     jobs = [("audit-sass", out_sass, ea)]
@@ -321,6 +322,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                     )
                     if not ok:
                         print(f"[FAIL] {fpath}: CUDA->PTX compilation failed:\n{err}", file=sys.stderr)
+                        all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
                         compile_errors += 1
                         continue
                     jobs = [("audit-ptx", out_ptx, ea)]
@@ -333,6 +335,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                 )
                 if not ok:
                     print(f"[FAIL] {fpath}: HIP->AMDGPU compilation failed:\n{err}", file=sys.stderr)
+                    all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
                     compile_errors += 1
                     continue
                 jobs = [("audit-amdgpu", out_s, ea)]
@@ -342,6 +345,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                     ok, ea, err = compile_ptx_to_sass(fpath, out_sass, args.arch)
                     if not ok:
                         print(f"[FAIL] {fpath}: PTX->SASS assembly failed:\n{err}", file=sys.stderr)
+                        all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
                         compile_errors += 1
                         continue
                     jobs = [("audit-sass", out_sass, ea)]
@@ -360,6 +364,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                     sass_ops = _extract_sass_smem_ops(fpath)
                 if err:
                     print(f"[FAIL] {fpath}: {err}", file=sys.stderr)
+                    all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
                     compile_errors += 1
                     continue
                 if not jobs and sass_ops:
@@ -394,7 +399,9 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                     check_global=args.check_global,
                 )
                 if j_obj is None:
-                    print(f"[FAIL] {fpath}: tilecert-lean exited {rc}: {stderr_txt}", file=sys.stderr)
+                    msg = f"tilecert-lean exited {rc}: {stderr_txt}"
+                    print(f"[FAIL] {fpath}: {msg}", file=sys.stderr)
+                    all_json.append({"source_file": fpath, "ok": False, "compile_error": msg, "kernels": []})
                     compile_errors += 1
                     continue
                 j_obj["source_file"] = fpath
@@ -506,7 +513,10 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
     if args.json:
         try:
             Path(args.json).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.json).write_text(json.dumps({"files": all_json}, indent=2), encoding="utf-8")
+            Path(args.json).write_text(
+                json.dumps({"files": all_json, "compile_errors": compile_errors}, indent=2),
+                encoding="utf-8",
+            )
         except OSError as exc:
             print(f"ERROR: failed to write --json '{args.json}': {exc}", file=sys.stderr)
             return 2

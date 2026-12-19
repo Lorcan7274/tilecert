@@ -487,3 +487,56 @@ void clean_scalar_bcast(const float* __restrict__ in, float* __restrict__ out, i
         assert k.get("smem_uninit_reads", 0) == 0, f"false uninit in {k['name']}: {k}"
         assert k.get("smem_sites_conflicting", 0) == 0, f"false conflict in {k['name']}: {k}"
         assert k.get("hot_int_div", 0) == 0, f"false hot_int_div in {k['name']}: {k}"
+
+
+def test_sass_nvdisasm_metadata_sections_no_phantom_sass_kernel(tmp_path: Path):
+    """nvdisasm `.section .nv.info.*` / `.nv.constant0.*` metadata lines with `/*0000*/ .byte`
+    must NOT create phantom `sass_kernel` entries."""
+    sass = """\
+\t.headerflags\t@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM90"
+\t.section\t.nv.info.real_k,"",@SHT_CUDA_INFO
+\t/*0000*/ .byte 0x04, 0x01, 0x00, 0x00 ;
+\t.section\t.nv.constant0.real_k,"a",@progbits
+\t/*0000*/ .word 0x00000000 ;
+\t.section\t.text.real_k,"ax",@progbits
+\t/*0000*/ S2R R0, SR_TID.X ;
+\t/*0010*/ LEA R1, R0, RZ, 0x2 ;
+\t/*0020*/ LDS R2, [R1] ;
+\t/*0030*/ EXIT ;
+\t.section\t.nv.info,"",@SHT_CUDA_INFO
+\t/*0000*/ .byte 0x01, 0x02 ;
+"""
+    p = tmp_path / "nvdisasm_meta.sass"
+    p.write_text(sass, encoding="utf-8")
+    r = subprocess.run(
+        [str(LEAN_CLI), "audit-sass", str(p), "--arch", "sm_90a", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    doc = json.loads(r.stdout)
+    kernels = doc.get("kernels", [])
+    assert [k["name"] for k in kernels] == ["real_k"], f"phantom kernels emitted: {[k['name'] for k in kernels]}"
+    assert kernels[0]["conflicts"] == 0
+    assert kernels[0]["errors"] == []
+
+
+def test_audit_json_records_compile_errors_and_no_double_nvcc_error(tmp_path: Path):
+    """`tilecert audit --json` must preserve compile errors in JSON output, and `--sass`
+    must not invoke `nvcc` twice and duplicate `nvcc failed:` when a user header is missing."""
+    cu = tmp_path / "missing_hdr.cu"
+    cu.write_text('#include "nonexistent_project_header_xyz.hpp"\n__global__ void k() {}\n', encoding="utf-8")
+    from tilecert.cli import main as cli_main
+
+    out_json = tmp_path / "compile_err.json"
+    rc = cli_main(["audit", str(cu), "--arch", "sm_90a", "--sass", "--json", str(out_json)])
+    assert rc == 1
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert doc["compile_errors"] == 1
+    assert len(doc["files"]) == 1
+    f0 = doc["files"][0]
+    assert f0["ok"] is False
+    assert f0["kernels"] == []
+    ce = f0["compile_error"]
+    assert "nonexistent_project_header_xyz.hpp" in ce
+    assert ce.count("nvcc failed:") <= 1, f"duplicate nvcc error:\n{ce}"

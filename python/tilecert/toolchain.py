@@ -655,11 +655,15 @@ def compile_cu_to_sass(
     with tempfile.NamedTemporaryFile(suffix=".ptx", delete=False) as tf:
         tmp_ptx = tf.name
     try:
+        # If nvcc already failed above, fall back straight to clang++ instead of invoking nvcc twice.
+        fb_compiler = "clang" if (nvcc_err and compiler == "auto") else compiler
         ok, ea, err = compile_cu_to_ptx(
-            cu_path, tmp_ptx, eff_arch, compiler, std, includes, defines, extra_flags,
+            cu_path, tmp_ptx, eff_arch, fb_compiler, std, includes, defines, extra_flags,
         )
         if not ok:
-            return False, ea, (f"nvcc failed:\n{nvcc_err}\n{err}" if nvcc_err else err)
+            if nvcc_err:
+                return False, ea, _format_compile_error(f"nvcc failed:\n{nvcc_err}\nclang++ fallback failed:\n{err}", "cuda")
+            return False, ea, err
         return compile_ptx_to_sass(tmp_ptx, out_sass, ea)
     finally:
         if os.path.exists(tmp_ptx):

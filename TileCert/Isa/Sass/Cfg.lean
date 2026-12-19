@@ -47,12 +47,20 @@ def parseNvdisasmSection? (t : String) : Option (Option String) := Id.run do
     if k > 0 then return some (some (fastSlice after 0 k))
   return some none
 
+/-- True if the payload after a leading `/*pc*/` comment is an assembler data/metadata directive
+    (e.g. `.byte`, `.word`, `.short`, `.zero`, `.align`) rather than a SASS instruction. -/
+private def isLeadingPcDirective (t : String) : Bool :=
+  match t.splitOn "*/" with
+  | _ :: rest :: _ => (trimStr rest).startsWith "."
+  | _ => false
+
 /-- Split a `cuobjdump --dump-sass` / `nvdisasm` dump into `(arch, funcName, lines)`. -/
 def splitSassFunctions (text : String) : Array (String × String × Array String) := Id.run do
   let rawLines := fastSplitLines text
   let mut curArch := "sm_90a"
   let mut fnArch := "sm_90a"
   let mut curName : Option String := none
+  let mut inNonTextSection := false
   let mut curBody : Array String := #[]
   let mut out : Array (String × String × Array String) := #[]
   for ln in rawLines do
@@ -77,16 +85,18 @@ def splitSassFunctions (text : String) : Array (String × String × Array String
       let parts := t.splitOn "Function : "
       fnArch := curArch
       curName := some (if parts.length ≥ 2 then trimStr parts[1]! else "sass_kernel")
+      inNonTextSection := false
       curBody := #[]
     else if let some secName? := parseNvdisasmSection? t then
       if let some nm := curName then
         if !curBody.isEmpty then out := out.push (fnArch, nm, curBody)
       fnArch := curArch
       curName := secName?
+      inNonTextSection := secName?.isNone
       curBody := #[]
     else if curName.isSome then
       curBody := curBody.push ln
-    else if (parseLeadingPc t).isSome then
+    else if !inNonTextSection && (parseLeadingPc t).isSome && !isLeadingPcDirective t then
       -- Bare nvdisasm snippet without `Function :` or `.section .text.` header
       fnArch := curArch
       curName := some "sass_kernel"
