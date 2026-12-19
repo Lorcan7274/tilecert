@@ -23,7 +23,7 @@ Every rule in this slice maps directly to silent memory-corruption bugs observed
 
 ## 2. Architecture & Vertical Slices
 
-### Slice 1 — Verified `IntRange` Abstract Domain (`TileCert/Hardware/IntRangeModel.lean`, ~250 LOC)
+### Slice 1: Verified `IntRange` Abstract Domain (`TileCert/Hardware/IntRangeModel.lean`, ~250 LOC)
 - **Types:**
   ```lean
   structure IntRange where
@@ -39,7 +39,7 @@ Every rule in this slice maps directly to silent memory-corruption bugs observed
   - Sound transfer functions for `add`, `sub`, `mul`, `mad`, `shl`, `shr`, `ashr`, `div`, `rem`, `sext32`, `zext32`, `join`, and **reduced product** with existing `KnownBits32` ([Sass/Types.lean](../TileCert/Isa/Sass/Types.lean)) and `KnownBits64` ([Ptx/SymExpr.lean](../TileCert/Isa/Ptx/SymExpr.lean)) (`refineWithKnownBits` tightens `[lo, hi]` using known sign/zero high bits, eliminating false positives on masked `tid.x` / `ctaid.x` expressions!).
   - Mechanized Lean 4 soundness theorems (`irAdd_sound`, `irMul_sound`, `irShl_sound`, `irSext32_sound`, `irRefineKb_sound`) using **only standard Lean axioms** (`Init` + `Std`, zero `sorry`, zero `native_decide`).
 
-### Slice 2 — Strict Backward Address-Sink Slicing (PTX First)
+### Slice 2: Strict Backward Address-Sink Slicing (PTX First)
 - **Files:** `TileCert/Isa/Ptx/Slicer.lean`, `TileCert/Isa/Ptx/Audit.lean`, `TileCert/Isa/Ptx/Emit.lean`.
 - **Sink set:**
   1. Global/shared/local `ld.*`, `st.*`, `atom.*`, `red.*` address operands
@@ -52,15 +52,15 @@ Every rule in this slice maps directly to silent memory-corruption bugs observed
      - `%ctaid.{x,y,z}` from `--assume nctaid.*=...` (else symbolic `gridDim`)
      - `ld.param` scalars from `--assume <name>=...` or symbolic parameter symbols
   3. Flag:
-     - **`INT32-OFFSET-OVERFLOW`**: `mul.lo.s32`/`mad.lo.s32`/`shl.b32` over ≥ 1 runtime param (or unbounded `%ctaid`) whose result feeds `cvt.s64.s32` / `cvt.u64.u32` → `add.s64` base pointer. Synthesize an exact symbolic precondition (e.g., `wraps s32 when param_a * param_b >= 2^31`) — or, when `--assume` bounds are given, **prove overflow-freedom** (`hi < 2^31 ∧ lo ≥ -2^31`) or exhibit a concrete witness!
+     - **`INT32-OFFSET-OVERFLOW`**: `mul.lo.s32`/`mad.lo.s32`/`shl.b32` over ≥ 1 runtime param (or unbounded `%ctaid`) whose result feeds `cvt.s64.s32` / `cvt.u64.u32` → `add.s64` base pointer. Synthesize an exact symbolic precondition (e.g., `wraps s32 when param_a * param_b >= 2^31`), or, when `--assume` bounds are given, **prove overflow-freedom** (`hi < 2^31 ∧ lo ≥ -2^31`) or exhibit a concrete witness!
      - **`SHIFT-UB`**: shift distance `r.hi ≥ width ∨ r.lo < 0` on a sink-reaching shift.
      - **`DIV-BY-ZERO`**: divisor `0 ∈ [r.lo, r.hi]` on a sink-reaching `div`/`rem` with no dominating `setp.eq`/`ne` zero-guard.
 
-### Slice 3 — SASS & AMDGPU Parity
+### Slice 3: SASS & AMDGPU Parity
 - **SASS (`TileCert/Isa/Sass/{Eval,Audit}.lean`):** Track `IMAD` / `IMAD.WIDE` / `SHF` / `LEA` feeding `LDG`/`STG`/`LDS`/`STS`/`UTMA*` sinks; distinguish `IMAD.WIDE` (safe 64-bit widening) from 32-bit `IMAD` followed by `IADD3` + `IADD3.X` sign/zero extension.
 - **AMDGPU (`TileCert/Isa/Amd/{Symbolic,Audit}.lean`):** Track `v_mul_lo_u32` / `v_mad_u32_u24` / `v_lshlrev_b32` over `s_load_dword` kernargs feeding `global_load`/`global_store`/`ds_read`/`ds_write` 64-bit `v[a:b]` pointers.
 
-### Slice 4 — CLI, SARIF, Certificates & Trust Boundary
+### Slice 4: CLI, SARIF, Certificates & Trust Boundary
 - **Verification boundary (non-negotiable):**
   - **Proved (`verification_boundary.proved` + `--emit-cert`):** Concrete shift UB (`shift ≥ 32`), concrete bounded overflow-freedom under `--assume` (`IntRange` soundness theorem in `Soundness.lean`), and `bv_decide` exact BitVec-32/64 non-wrapping certificates.
   - **Warning (`verification_boundary.static_guardrails`):** Unconstrained parametric `mul.lo.s32 → cvt.s64.s32` missing-widening hazards where no `--assume` bounds were supplied (with synthesized trigger condition `param_a * param_b >= 2^31`).

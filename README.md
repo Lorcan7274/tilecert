@@ -2,7 +2,7 @@
 
 Static analyzer and Lean 4 verifier for GPU memory layouts, swizzles, bank conflicts, and hardware descriptors.
 
-`tilecert-lean` is a standalone native binary built on Lean 4 (`v4.36.0`, `Init` + `Std` only — no Mathlib, `sorry`, or `native_decide`). It audits compiled NVIDIA PTX, NVIDIA SASS, AMDGPU assembly/ROCm fatbins, and Triton `.ttgir`, synthesizes conflict-free layout rewrites, and emits independently checkable `.lean` proof certificates.
+`tilecert-lean` is a standalone native binary built on Lean 4 (`v4.36.0`, `Init` + `Std` only, with no Mathlib, `sorry`, or `native_decide`). It audits compiled NVIDIA PTX, NVIDIA SASS, AMDGPU assembly/ROCm fatbins, and Triton `.ttgir`, synthesizes conflict-free layout rewrites, and emits independently checkable `.lean` proof certificates.
 
 Read the write-up: [Hunting GPU Memory Layout Bugs with Lean 4](https://djsaunde.github.io/tilecert.html).
 
@@ -102,11 +102,11 @@ Runtime-parameterized sites (`ld.param` in PTX, `c[0x0]` in SASS, `s_load_dword*
 
 ## Trust Boundary
 
-Lean 4 checks layout algebra, bank/LDS conflict freedom, parametric preconditions, descriptors/TMEM, and extracted address/barrier certificates (standard axioms only; zero `sorry`, `admit`, or `native_decide`). Static ISA lints (spills, FP64, hot int-div, de-vectorization, parametric overflow warnings) are heuristic guardrails, and the parsers/slicers/extractors sit in the unproved TCB — see [docs/TRUST_BOUNDARY.md](docs/TRUST_BOUNDARY.md) for the exact breakdown.
+Lean 4 checks layout algebra, bank/LDS conflict freedom, parametric preconditions, descriptors/TMEM, and extracted address/barrier certificates (standard axioms only; zero `sorry`, `admit`, or `native_decide`). Static ISA lints (spills, FP64, hot int-div, de-vectorization, parametric overflow warnings) are heuristic guardrails, and the parsers/slicers/extractors sit in the unproved TCB. See [docs/TRUST_BOUNDARY.md](docs/TRUST_BOUNDARY.md) for the exact breakdown.
 
 ## Validation
 
-Hardware models match **170 / 170** measured `ncu` and `rocprofv3` counter values across 11 physical GPUs — A100, A10G, L40S, H100, B200, B300, RTX PRO 6000, RTX 5090, GB10, MI300X, and MI350X ([docs/HARDWARE_MODELS.md](docs/HARDWARE_MODELS.md)) — and are differential-tested against PyCuTe, host C++20 CUTLASS, and Triton C++. Upstream bug reports and PRs are tracked in [docs/UPSTREAM_CONTRIBUTIONS.md](docs/UPSTREAM_CONTRIBUTIONS.md).
+Hardware models match **170 / 170** measured `ncu` and `rocprofv3` counter values across 11 physical GPUs (A100, A10G, L40S, H100, B200, B300, RTX PRO 6000, RTX 5090, GB10, MI300X, and MI350X; see [docs/HARDWARE_MODELS.md](docs/HARDWARE_MODELS.md)) and are differential-tested against PyCuTe, host C++20 CUTLASS, and Triton C++. Upstream bug reports and PRs are tracked in [docs/UPSTREAM_CONTRIBUTIONS.md](docs/UPSTREAM_CONTRIBUTIONS.md).
 
 ## Build and Test
 

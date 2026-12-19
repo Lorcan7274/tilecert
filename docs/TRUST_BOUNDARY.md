@@ -2,8 +2,8 @@
 
 ```text
 compiled PTX / SASS / AMDGPU / TTGIR
-  ──(unproved parser / slicer / extractor)──▶  extracted model / trace
-  ──(Lean 4 kernel, standard axioms only)───▶  .lean certificate
+  --(unproved parser / slicer / extractor)-->  extracted model / trace
+  --(Lean 4 kernel, standard axioms only)--->  .lean certificate
 ```
 
 Every `--json` report includes a `verification_boundary` object separating Lean-checked results from static lints.

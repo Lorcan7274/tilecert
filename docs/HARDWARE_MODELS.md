@@ -60,7 +60,7 @@ As specified in the PTX ISA manual (and verified on H100 and B200), `ldmatrix.x1
 
 ### Calibration Finding: Blackwell Family (`B200 sm_100a`, `B300 sm_103a`, `RTX PRO 6000 sm_120a`, `RTX 5090 sm_120`, `GB10 sm_121a`) TMA Direction Matrix & PTX 8.8 256-Bit Global-Only Rule
 
-Live execution across all five Blackwell silicon variants — **B200** (`cc 10.0`, 148 SMs, 228 KiB SMEM), **B300 SXM6 AC** (`cc 10.3`, 148 SMs, 228 KiB SMEM), **RTX PRO 6000** (`cc 12.0`, 188 SMs, 100 KiB SMEM), **GeForce RTX 5090** (`cc 12.0`, 170 SMs, 100 KiB SMEM), and **GB10** (`cc 12.1`, 48 SMs, 100 KiB SMEM) — established three architectural ground truths:
+Live execution across all five Blackwell silicon variants (**B200** `cc 10.0` 148 SMs / 228 KiB SMEM, **B300 SXM6 AC** `cc 10.3` 148 SMs / 228 KiB SMEM, **RTX PRO 6000** `cc 12.0` 188 SMs / 100 KiB SMEM, **GeForce RTX 5090** `cc 12.0` 170 SMs / 100 KiB SMEM, and **GB10** `cc 12.1` 48 SMs / 100 KiB SMEM) established three architectural ground truths:
 
 - **Complete 7-mode `CUtensorMapSwizzle` Load vs. Store matrix (identical across all five Blackwell SKUs):**
   - `NONE` (`0`), `32B` (`1`), `64B` (`2`), `128B` (`3`): **Load & Store**, `Swizzle<0..3, 4, 3>` (`0 / 256` word mismatches).
@@ -84,9 +84,9 @@ Matching documented CDNA cache hierarchy on both MI300X and MI350X, `TCP_TCC_REA
 
 ---
 
-## Reference Silicon Concordance Tables (H100 / B200 / MI300X / MI350X — 88 Kernels)
+## Reference Silicon Concordance Tables (H100 / B200 / MI300X / MI350X: 88 Kernels)
 
-### NVIDIA Hopper H100 (`sm_90a`) & Blackwell B200 (`sm_100a`) — 44 / 44 Exact
+### NVIDIA Hopper H100 (`sm_90a`) & Blackwell B200 (`sm_100a`): 44 / 44 Exact
 
 | Kernel | Category | Lean Prediction | H100 `ncu` | B200 `ncu` |
 |---|---|---|---|---|
@@ -113,7 +113,7 @@ Matching documented CDNA cache hierarchy on both MI300X and MI350X, `TCP_TCC_REA
 | `gmem_misaligned_plus4_5sec` | `gmem` | `5 sectors` | `5` | `5` |
 | `gmem_stride8_u32_32sec` | `gmem` | `32 sectors` | `32` | `32` |
 
-### AMD Instinct MI300X (`gfx942` CDNA3) & MI350X (`gfx950` CDNA4) — 44 / 44 Exact
+### AMD Instinct MI300X (`gfx942` CDNA3) & MI350X (`gfx950` CDNA4): 44 / 44 Exact
 
 | Kernel | Category | Lean (`cdna3`) | MI300X `rocprofv3` | Lean (`cdna4`) | MI350X `rocprofv3` |
 |---|---|---|---|---|---|
@@ -137,7 +137,7 @@ Matching documented CDNA cache hierarchy on both MI300X and MI350X, `TCP_TCC_REA
 | `lds_read2_b32_clean_phase_split` | `lds_dual` | `0` | *(not in v1 run)* | `4` | `4` |
 | `lds_read2_b32_cross_offset_conflict` | `lds_dual` | `4` | *(not in v1 run)* | `0` | `0` |
 | `lds_b96_linear_clean` | `lds` | `0` | *(not in v1 run)* | `0` | `0` |
-| `lds_tr16_b64_cdna4_clean` | `lds` | *(CDNA4 only)* | — | `0` | `0` |
+| `lds_tr16_b64_cdna4_clean` | `lds` | *(CDNA4 only)* | - | `0` | `0` |
 | `gmem_b32_coalesced` | `gmem` | `2 TCC` | `2` | `2 TCC` | `2` |
 | `gmem_b128_coalesced` | `gmem` | `8 TCC` | `8` | `8 TCC` | `8` |
 | `gmem_b32_stride16_uncoalesced` | `gmem` | `32 TCC` | `32` | `32 TCC` | `32` |
