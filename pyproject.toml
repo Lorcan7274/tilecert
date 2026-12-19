@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tilecert"
-version = "0.5.2"
+version = "0.5.3"
 description = "Lean 4 verifier and layout auto-rewriter for GPU memory layouts, swizzles, bank conflicts, NVPTX, compiled NVIDIA SASS, AMDGPU, and Triton/Gluon TTGIR kernels"
 readme = "README.md"
 license = { file = "LICENSE" }
