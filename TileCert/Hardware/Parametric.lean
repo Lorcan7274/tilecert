@@ -984,25 +984,539 @@ inductive ParamGridResult where
   | counterexample (checkedBeforeFail : Nat) (cex : ParamCounterexample)
   deriving Repr, BEq, DecidableEq
 
-/-- Check whether a swizzled address map `sw.applyNat (addr l)` is conflict-free on `arch`/`w`. -/
+/-! ### 4b. Kernel-Fast `Nat`-Bitmask Bank-Conflict Checkers (Soundness-Proved) -/
+
+private theorem div_pow2_mod2_add_pow2_self (s b : Nat) (h0 : (s / 2 ^ b) % 2 = 0) :
+    ((s + 2 ^ b) / 2 ^ b) % 2 = 1 := by
+  have hpos : 0 < 2 ^ b := Nat.two_pow_pos b
+  have hdiv : (s + 2 ^ b) / 2 ^ b = s / 2 ^ b + 1 := by
+    simpa [Nat.one_mul] using Nat.add_mul_div_right s 1 hpos
+  omega
+
+private theorem div_pow2_mod2_add_pow2_ne (s b b' : Nat) (h0 : (s / 2 ^ b) % 2 = 0)
+    (hne : b' ≠ b) :
+    ((s + 2 ^ b) / 2 ^ b') % 2 = (s / 2 ^ b') % 2 := by
+  have hlt_or_gt : b' < b ∨ b < b' := Nat.lt_or_gt_of_ne hne
+  rcases hlt_or_gt with hlt | hgt
+  · have hsub : b = b' + (b - b' - 1) + 1 := by omega
+    have hpow : 2 ^ b = (2 * 2 ^ (b - b' - 1)) * 2 ^ b' := by
+      calc 2 ^ b = 2 ^ (b' + (b - b' - 1) + 1) := by rw [← hsub]
+        _ = 2 ^ b' * 2 ^ (b - b' - 1) * 2 := by rw [Nat.pow_add, Nat.pow_add, Nat.pow_one]
+        _ = (2 * 2 ^ (b - b' - 1)) * 2 ^ b' := by
+            rw [Nat.mul_comm (2 ^ b'), Nat.mul_assoc, Nat.mul_comm _ 2, ← Nat.mul_assoc,
+                Nat.mul_comm (2 ^ (b - b' - 1)) 2]
+    have hdiv : (s + 2 ^ b) / 2 ^ b' = s / 2 ^ b' + 2 * 2 ^ (b - b' - 1) := by
+      rw [hpow, Nat.add_mul_div_right _ _ (Nat.two_pow_pos b')]
+    omega
+  · have hsub : b' = b + 1 + (b' - b - 1) := by omega
+    have hpow : 2 ^ b' = 2 ^ b * (2 * 2 ^ (b' - b - 1)) := by
+      calc 2 ^ b' = 2 ^ (b + 1 + (b' - b - 1)) := by rw [← hsub]
+        _ = 2 ^ b * 2 * 2 ^ (b' - b - 1) := by rw [Nat.pow_add, Nat.pow_add, Nat.pow_one]
+        _ = 2 ^ b * (2 * 2 ^ (b' - b - 1)) := by rw [Nat.mul_assoc]
+    have hdiv1 : (s + 2 ^ b) / 2 ^ b = s / 2 ^ b + 1 := by
+      simpa [Nat.one_mul] using Nat.add_mul_div_right s 1 (Nat.two_pow_pos b)
+    have hq_eq : (s / 2 ^ b + 1) / 2 = (s / 2 ^ b) / 2 := by omega
+    have hsame : (s + 2 ^ b) / 2 ^ b' = s / 2 ^ b' := by
+      rw [hpow, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, hdiv1,
+          ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, hq_eq]
+    rw [hsame]
+
+/-- Pure-`Nat` GMP-primitive checker for `bc = 1` (at most 1 distinct word per bank):
+    avoids `Vector.set` and `Nat.bitwise` recursion inside Lean's kernel (~20× faster under `decide`). -/
+def fastEntriesBc1 (entries : List (Nat × Nat)) : Bool :=
+  let rec go (s1 : Nat) (seen : List (Nat × Nat)) : List (Nat × Nat) → Bool
+    | [] => true
+    | (bk, wa) :: rest =>
+        let p2 := 2 ^ bk
+        if (s1 / p2) % 2 == 0 then
+          go (s1 + p2) ((bk, wa) :: seen) rest
+        else if seen.any (fun q => q.1 == bk && q.2 == wa) then
+          go s1 seen rest
+        else
+          false
+  go 0 [] entries
+
+private theorem fastEntriesBc1_go_sound (rest seen : List (Nat × Nat)) (s1 : Nat)
+    (hs1 : ∀ bk, (s1 / 2 ^ bk) % 2 = 0 → ∀ wa, (bk, wa) ∉ seen)
+    (hseen : ∀ e1 ∈ seen, ∀ e2 ∈ seen, e1.1 = e2.1 → e1.2 = e2.2)
+    (hok : fastEntriesBc1.go s1 seen rest = true) :
+    ∀ e1 ∈ rest ++ seen, ∀ e2 ∈ rest ++ seen, e1.1 = e2.1 → e1.2 = e2.2 := by
+  induction rest generalizing s1 seen with
+  | nil => simpa using hseen
+  | cons hd tl ih =>
+      rcases hd with ⟨bk, wa⟩
+      unfold fastEntriesBc1.go at hok
+      by_cases hbit : (s1 / 2 ^ bk) % 2 = 0
+      · have hbitB : ((s1 / 2 ^ bk) % 2 == 0) = true := by simp [hbit]
+        simp only [hbitB, ↓reduceIte] at hok
+        have hs1' : ∀ b', ((s1 + 2 ^ bk) / 2 ^ b') % 2 = 0 → ∀ w', (b', w') ∉ ((bk, wa) :: seen) := by
+          intro b' hb0 w' hmem
+          cases hmem with
+          | head =>
+              have h1 := div_pow2_mod2_add_pow2_self s1 bk hbit
+              omega
+          | tail _ htl =>
+              by_cases hne : b' = bk
+              · subst hne
+                have h1 := div_pow2_mod2_add_pow2_self s1 b' hbit
+                omega
+              · have heq := div_pow2_mod2_add_pow2_ne s1 bk b' hbit hne
+                rw [heq] at hb0
+                exact hs1 b' hb0 w' htl
+        have hseen' : ∀ e1 ∈ ((bk, wa) :: seen), ∀ e2 ∈ ((bk, wa) :: seen), e1.1 = e2.1 → e1.2 = e2.2 := by
+          intro e1 h1 e2 h2 hbk
+          cases h1 with
+          | head =>
+              cases h2 with
+              | head => rfl
+              | tail _ h2t =>
+                  rcases e2 with ⟨b2, w2⟩
+                  simp only at hbk; subst hbk
+                  exact False.elim (hs1 bk hbit w2 h2t)
+          | tail _ h1t =>
+              cases h2 with
+              | head =>
+                  rcases e1 with ⟨b1, w1⟩
+                  simp only at hbk; subst hbk
+                  exact False.elim (hs1 b1 hbit w1 h1t)
+              | tail _ h2t => exact hseen e1 h1t e2 h2t hbk
+        have hres := ih ((bk, wa) :: seen) (s1 + 2 ^ bk) hs1' hseen' hok
+        intro e1 h1 e2 h2 hbk
+        have h1' : e1 ∈ tl ++ (bk, wa) :: seen := by
+          simp only [List.mem_append, List.mem_cons] at h1 ⊢
+          rcases h1 with (rfl | htl) | hs
+          · exact Or.inr (Or.inl rfl)
+          · exact Or.inl htl
+          · exact Or.inr (Or.inr hs)
+        have h2' : e2 ∈ tl ++ (bk, wa) :: seen := by
+          simp only [List.mem_append, List.mem_cons] at h2 ⊢
+          rcases h2 with (rfl | htl) | hs
+          · exact Or.inr (Or.inl rfl)
+          · exact Or.inl htl
+          · exact Or.inr (Or.inr hs)
+        exact hres e1 h1' e2 h2' hbk
+      · have hbitB : ((s1 / 2 ^ bk) % 2 == 0) = false := by simp [hbit]
+        simp only [hbitB, Bool.false_eq_true, ↓reduceIte] at hok
+        split at hok
+        · rename_i hany
+          have hmem : (bk, wa) ∈ seen := by
+            rw [List.any_eq_true] at hany
+            rcases hany with ⟨⟨b0, w0⟩, h0, hcond⟩
+            simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+            rcases hcond with ⟨rfl, rfl⟩
+            exact h0
+          have hres := ih seen s1 hs1 hseen hok
+          intro e1 h1 e2 h2 hbk
+          have h1' : e1 ∈ tl ++ seen := by
+            simp only [List.mem_append, List.mem_cons] at h1 ⊢
+            rcases h1 with (rfl | htl) | hs
+            · exact Or.inr hmem
+            · exact Or.inl htl
+            · exact Or.inr hs
+          have h2' : e2 ∈ tl ++ seen := by
+            simp only [List.mem_append, List.mem_cons] at h2 ⊢
+            rcases h2 with (rfl | htl) | hs
+            · exact Or.inr hmem
+            · exact Or.inl htl
+            · exact Or.inr hs
+          exact hres e1 h1' e2 h2' hbk
+        · simp at hok
+
+theorem fastEntriesBc1_sound (entries : List (Nat × Nat))
+    (h : fastEntriesBc1 entries = true) :
+    ∀ e1 ∈ entries, ∀ e2 ∈ entries, e1.1 = e2.1 → e1.2 = e2.2 := by
+  have hres := fastEntriesBc1_go_sound entries [] 0
+    (fun _ _ _ hm => by cases hm) (fun _ hm => by cases hm) h
+  simpa using hres
+
+/-- Pure-`Nat` GMP-primitive checker for `bc = 2` (AMD CDNA4 `b96`/`b128`: at most 2 distinct words
+    per bank). Never scans `seen` when each bank is hit at most twice! -/
+def fastEntriesBc2 (entries : List (Nat × Nat)) : Bool :=
+  let rec go (s1 s2 : Nat) (seen : List (Nat × Nat)) : List (Nat × Nat) → Bool
+    | [] => true
+    | (bk, wa) :: rest =>
+        let p2 := 2 ^ bk
+        if (s1 / p2) % 2 == 0 then
+          go (s1 + p2) s2 ((bk, wa) :: seen) rest
+        else if (s2 / p2) % 2 == 0 then
+          go s1 (s2 + p2) ((bk, wa) :: seen) rest
+        else if seen.any (fun q => q.1 == bk && q.2 == wa) then
+          go s1 s2 seen rest
+        else
+          false
+  go 0 0 [] entries
+
+private theorem fastEntriesBc2_go_sound (rest seen : List (Nat × Nat)) (s1 s2 : Nat)
+    (hs1 : ∀ bk, (s1 / 2 ^ bk) % 2 = 0 → ∀ wa, (bk, wa) ∉ seen)
+    (hs2 : ∀ bk, (s2 / 2 ^ bk) % 2 = 0 → ∀ w1 w2, (bk, w1) ∈ seen → (bk, w2) ∈ seen → w1 = w2)
+    (hseen : ∀ e1 ∈ seen, ∀ e2 ∈ seen, ∀ e3 ∈ seen,
+      e1.1 = e2.1 → e2.1 = e3.1 → e1.2 = e2.2 ∨ e1.2 = e3.2 ∨ e2.2 = e3.2)
+    (hok : fastEntriesBc2.go s1 s2 seen rest = true) :
+    ∀ e1 ∈ rest ++ seen, ∀ e2 ∈ rest ++ seen, ∀ e3 ∈ rest ++ seen,
+      e1.1 = e2.1 → e2.1 = e3.1 → e1.2 = e2.2 ∨ e1.2 = e3.2 ∨ e2.2 = e3.2 := by
+  induction rest generalizing s1 s2 seen with
+  | nil => simpa using hseen
+  | cons hd tl ih =>
+      rcases hd with ⟨bk, wa⟩
+      unfold fastEntriesBc2.go at hok
+      by_cases hb1 : (s1 / 2 ^ bk) % 2 = 0
+      · have hb1B : ((s1 / 2 ^ bk) % 2 == 0) = true := by simp [hb1]
+        simp only [hb1B, ↓reduceIte] at hok
+        have hs1' : ∀ b', ((s1 + 2 ^ bk) / 2 ^ b') % 2 = 0 → ∀ w', (b', w') ∉ ((bk, wa) :: seen) := by
+          intro b' hb0 w' hmem
+          cases hmem with
+          | head =>
+              have h1 := div_pow2_mod2_add_pow2_self s1 bk hb1
+              omega
+          | tail _ htl =>
+              by_cases hne : b' = bk
+              · subst hne; have h1 := div_pow2_mod2_add_pow2_self s1 b' hb1; omega
+              · rw [div_pow2_mod2_add_pow2_ne s1 bk b' hb1 hne] at hb0
+                exact hs1 b' hb0 w' htl
+        have hs2' : ∀ b', (s2 / 2 ^ b') % 2 = 0 →
+            ∀ w1 w2, (b', w1) ∈ ((bk, wa) :: seen) → (b', w2) ∈ ((bk, wa) :: seen) → w1 = w2 := by
+          intro b' hb0 w1 w2 h1 h2
+          cases h1 with
+          | head =>
+              cases h2 with
+              | head => rfl
+              | tail _ h2t => exact False.elim (hs1 bk hb1 w2 h2t)
+          | tail _ h1t =>
+              cases h2 with
+              | head => exact False.elim (hs1 bk hb1 w1 h1t)
+              | tail _ h2t => exact hs2 b' hb0 w1 w2 h1t h2t
+        have hseen' : ∀ e1 ∈ ((bk, wa) :: seen), ∀ e2 ∈ ((bk, wa) :: seen), ∀ e3 ∈ ((bk, wa) :: seen),
+            e1.1 = e2.1 → e2.1 = e3.1 → e1.2 = e2.2 ∨ e1.2 = e3.2 ∨ e2.2 = e3.2 := by
+          intro e1 h1 e2 h2 e3 h3 h12 h23
+          cases h1 with
+          | head =>
+              cases h2 with
+              | head => exact Or.inl rfl
+              | tail _ h2t =>
+                  rcases e2 with ⟨b2, w2⟩; simp only at h12; subst h12
+                  exact False.elim (hs1 bk hb1 w2 h2t)
+          | tail _ h1t =>
+              cases h2 with
+              | head =>
+                  rcases e1 with ⟨b1, w1⟩; simp only at h12; subst h12
+                  exact False.elim (hs1 b1 hb1 w1 h1t)
+              | tail _ h2t =>
+                  cases h3 with
+                  | head =>
+                      rcases e2 with ⟨b2, w2⟩; simp only at h23; subst h23
+                      exact False.elim (hs1 b2 hb1 w2 h2t)
+                  | tail _ h3t => exact hseen e1 h1t e2 h2t e3 h3t h12 h23
+        have hres := ih ((bk, wa) :: seen) (s1 + 2 ^ bk) s2 hs1' hs2' hseen' hok
+        intro e1 h1 e2 h2 e3 h3 h12 h23
+        have lift : ∀ e, e ∈ (bk, wa) :: tl ++ seen → e ∈ tl ++ (bk, wa) :: seen := fun e he => by
+          simp only [List.mem_append, List.mem_cons] at he ⊢
+          rcases he with (rfl | htl) | hs
+          · exact Or.inr (Or.inl rfl)
+          · exact Or.inl htl
+          · exact Or.inr (Or.inr hs)
+        exact hres e1 (lift e1 h1) e2 (lift e2 h2) e3 (lift e3 h3) h12 h23
+      · have hb1B : ((s1 / 2 ^ bk) % 2 == 0) = false := by simp [hb1]
+        simp only [hb1B, Bool.false_eq_true, ↓reduceIte] at hok
+        by_cases hb2 : (s2 / 2 ^ bk) % 2 = 0
+        · have hb2B : ((s2 / 2 ^ bk) % 2 == 0) = true := by simp [hb2]
+          simp only [hb2B, ↓reduceIte] at hok
+          have hs1' : ∀ b', (s1 / 2 ^ b') % 2 = 0 → ∀ w', (b', w') ∉ ((bk, wa) :: seen) := by
+            intro b' hb0 w' hmem
+            cases hmem with
+            | head => exact hb1 hb0
+            | tail _ htl => exact hs1 b' hb0 w' htl
+          have hs2' : ∀ b', ((s2 + 2 ^ bk) / 2 ^ b') % 2 = 0 →
+              ∀ w1 w2, (b', w1) ∈ ((bk, wa) :: seen) → (b', w2) ∈ ((bk, wa) :: seen) → w1 = w2 := by
+            intro b' hb0 w1 w2 h1 h2
+            by_cases hne : b' = bk
+            · subst hne; have h1' := div_pow2_mod2_add_pow2_self s2 b' hb2; omega
+            · rw [div_pow2_mod2_add_pow2_ne s2 bk b' hb2 hne] at hb0
+              have h1t : (b', w1) ∈ seen := by cases h1 with | head => exact False.elim (hne rfl) | tail _ ht => exact ht
+              have h2t : (b', w2) ∈ seen := by cases h2 with | head => exact False.elim (hne rfl) | tail _ ht => exact ht
+              exact hs2 b' hb0 w1 w2 h1t h2t
+          have hseen' : ∀ e1 ∈ ((bk, wa) :: seen), ∀ e2 ∈ ((bk, wa) :: seen), ∀ e3 ∈ ((bk, wa) :: seen),
+              e1.1 = e2.1 → e2.1 = e3.1 → e1.2 = e2.2 ∨ e1.2 = e3.2 ∨ e2.2 = e3.2 := by
+            intro e1 h1 e2 h2 e3 h3 h12 h23
+            cases h1 with
+            | head =>
+                cases h2 with
+                | head => exact Or.inl rfl
+                | tail _ h2t =>
+                    cases h3 with
+                    | head => exact Or.inr (Or.inl rfl)
+                    | tail _ h3t =>
+                        rcases e2 with ⟨b2, w2⟩; rcases e3 with ⟨b3, w3⟩
+                        simp only at h12 h23; subst h12; subst h23
+                        exact Or.inr (Or.inr (hs2 bk hb2 w2 w3 h2t h3t))
+            | tail _ h1t =>
+                cases h2 with
+                | head =>
+                    cases h3 with
+                    | head => exact Or.inr (Or.inr rfl)
+                    | tail _ h3t =>
+                        rcases e1 with ⟨b1, w1⟩; rcases e3 with ⟨b3, w3⟩
+                        simp only at h12 h23; subst h12; subst h23
+                        exact Or.inr (Or.inl (hs2 b1 hb2 w1 w3 h1t h3t))
+                | tail _ h2t =>
+                    cases h3 with
+                    | head =>
+                        rcases e1 with ⟨b1, w1⟩; rcases e2 with ⟨b2, w2⟩
+                        simp only at h12 h23; subst h12; subst h23
+                        exact Or.inl (hs2 b1 hb2 w1 w2 h1t h2t)
+                    | tail _ h3t => exact hseen e1 h1t e2 h2t e3 h3t h12 h23
+          have hres := ih ((bk, wa) :: seen) s1 (s2 + 2 ^ bk) hs1' hs2' hseen' hok
+          intro e1 h1 e2 h2 e3 h3 h12 h23
+          have lift : ∀ e, e ∈ (bk, wa) :: tl ++ seen → e ∈ tl ++ (bk, wa) :: seen := fun e he => by
+            simp only [List.mem_append, List.mem_cons] at he ⊢
+            rcases he with (rfl | htl) | hs
+            · exact Or.inr (Or.inl rfl)
+            · exact Or.inl htl
+            · exact Or.inr (Or.inr hs)
+          exact hres e1 (lift e1 h1) e2 (lift e2 h2) e3 (lift e3 h3) h12 h23
+        · have hb2B : ((s2 / 2 ^ bk) % 2 == 0) = false := by simp [hb2]
+          simp only [hb2B, Bool.false_eq_true, ↓reduceIte] at hok
+          split at hok
+          · rename_i hany
+            have hmem : (bk, wa) ∈ seen := by
+              rw [List.any_eq_true] at hany
+              rcases hany with ⟨⟨b0, w0⟩, h0, hcond⟩
+              simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+              rcases hcond with ⟨rfl, rfl⟩
+              exact h0
+            have hres := ih seen s1 s2 hs1 hs2 hseen hok
+            intro e1 h1 e2 h2 e3 h3 h12 h23
+            have lift : ∀ e, e ∈ (bk, wa) :: tl ++ seen → e ∈ tl ++ seen := fun e he => by
+              simp only [List.mem_append, List.mem_cons] at he ⊢
+              rcases he with (rfl | htl) | hs
+              · exact Or.inr hmem
+              · exact Or.inl htl
+              · exact Or.inr hs
+            exact hres e1 (lift e1 h1) e2 (lift e2 h2) e3 (lift e3 h3) h12 h23
+          · simp at hok
+
+theorem fastEntriesBc2_sound (entries : List (Nat × Nat))
+    (h : fastEntriesBc2 entries = true) :
+    ∀ e1 ∈ entries, ∀ e2 ∈ entries, ∀ e3 ∈ entries,
+      e1.1 = e2.1 → e2.1 = e3.1 → e1.2 = e2.2 ∨ e1.2 = e3.2 ∨ e2.2 = e3.2 := by
+  have hres := fastEntriesBc2_go_sound entries [] 0 0
+    (fun _ _ _ hm => by cases hm)
+    (fun _ _ _ _ hm => by cases hm)
+    (fun _ hm => by cases hm) h
+  simpa using hres
+
+private def fastCollectWords (nb w0 : Nat) : Nat → List (Nat × Nat) → List (Nat × Nat)
+  | 0, a => a
+  | j' + 1, a =>
+      let wa := w0 + j'
+      fastCollectWords nb w0 j' ((wa % nb, wa) :: a)
+
+private def fastCollectLanes (nb wpl base : Nat) (addr : Nat → Nat) :
+    Nat → List (Nat × Nat) → List (Nat × Nat)
+  | 0, acc => acc
+  | k' + 1, acc =>
+      let w0 := addr (base + k') / 4
+      fastCollectLanes nb wpl base addr k' (fastCollectWords nb w0 wpl acc)
+
+/-- Collect `(bank, wordAddr)` pairs for phase `p` using pure `Nat` recursion (zero `Fin`/`Vector`). -/
+def fastPhaseEntriesNat (nb lpp wpl p : Nat) (addr : Nat → Nat) : List (Nat × Nat) :=
+  fastCollectLanes nb wpl (p * lpp) addr lpp []
+
+private theorem mem_fastCollectWords (nb w0 : Nat) (j : Nat) (a : List (Nat × Nat)) (e : Nat × Nat) :
+    e ∈ fastCollectWords nb w0 j a ↔
+      (∃ j' < j, e = ((w0 + j') % nb, w0 + j')) ∨ e ∈ a := by
+  induction j generalizing a with
+  | zero => simp [fastCollectWords]
+  | succ j ih =>
+      unfold fastCollectWords
+      rw [ih]
+      constructor
+      · intro h
+        rcases h with ⟨j', hlt, rfl⟩ | hmem
+        · exact Or.inl ⟨j', Nat.lt_succ_of_lt hlt, rfl⟩
+        · cases hmem with
+          | head => exact Or.inl ⟨j, Nat.lt_succ_self j, rfl⟩
+          | tail _ ha => exact Or.inr ha
+      · intro h
+        rcases h with ⟨j', hlt, rfl⟩ | ha
+        · by_cases heq : j' = j
+          · subst heq; exact Or.inr (List.mem_cons_self ..)
+          · exact Or.inl ⟨j', by omega, rfl⟩
+        · exact Or.inr (List.mem_cons_of_mem _ ha)
+
+private theorem mem_fastCollectLanes_of_acc (nb wpl base : Nat) (addr : Nat → Nat)
+    (m : Nat) (a : List (Nat × Nat)) (e : Nat × Nat) (he : e ∈ a) :
+    e ∈ fastCollectLanes nb wpl base addr m a := by
+  induction m generalizing a with
+  | zero => exact he
+  | succ m ih =>
+      unfold fastCollectLanes
+      exact ih _ ((mem_fastCollectWords nb _ wpl a e).mpr (Or.inr he))
+
+private theorem mem_fastPhaseEntriesNat (nb lpp wpl p : Nat) (addr : Nat → Nat)
+    (k j : Nat) (hk : k < lpp) (hj : j < wpl) :
+    ((addr (p * lpp + k) / 4 + j) % nb, addr (p * lpp + k) / 4 + j) ∈
+      fastPhaseEntriesNat nb lpp wpl p addr := by
+  unfold fastPhaseEntriesNat
+  suffices ∀ (n : Nat) (acc : List (Nat × Nat)), k < n →
+      ((addr (p * lpp + k) / 4 + j) % nb, addr (p * lpp + k) / 4 + j) ∈
+        fastCollectLanes nb wpl (p * lpp) addr n acc by
+    exact this lpp [] hk
+  intro n
+  induction n with
+  | zero => intro _ h; omega
+  | succ n ih =>
+      intro acc hlt
+      unfold fastCollectLanes
+      by_cases heq : k = n
+      · subst heq
+        exact mem_fastCollectLanes_of_acc nb wpl (p * lpp) addr k _ _
+          ((mem_fastCollectWords nb _ wpl acc _).mpr (Or.inl ⟨j, hj, rfl⟩))
+      · exact ih _ (by omega)
+
+/-- Kernel-fast NVIDIA bank-conflict-freedom checker (`O(32)` GMP arithmetic ops, zero `Vector.set`). -/
+def fastNvBcf (w : AccessWidth) (addr : Nat → Nat) : Bool :=
+  let rec go (p : Nat) : Bool :=
+    match p with
+    | 0 => true
+    | p' + 1 => fastEntriesBc1 (fastPhaseEntriesNat 32 w.lanesPerPhase w.wordsPerLane p' addr) && go p'
+  go w.numPhases
+
+private theorem fastNvBcf_go_sound (w : AccessWidth) (addr : Nat → Nat) :
+    ∀ n, fastNvBcf.go w addr n = true →
+      ∀ p < n, fastEntriesBc1 (fastPhaseEntriesNat 32 w.lanesPerPhase w.wordsPerLane p addr) = true := by
+  intro n
+  induction n with
+  | zero => intro _ _ h; omega
+  | succ n ih =>
+      intro hok p hp
+      unfold fastNvBcf.go at hok
+      simp only [Bool.and_eq_true] at hok
+      by_cases heq : p = n
+      · subst heq; exact hok.1
+      · exact ih hok.2 p (by omega)
+
+/-- **Soundness of `fastNvBcf`:** if `fastNvBcf w addr = true`, then `BankConflictFree w` holds. -/
+theorem fastNvBcf_sound (w : AccessWidth) (addr : Nat → Nat)
+    (h : fastNvBcf w addr = true) :
+    BankConflictFree w (fun l : Fin 32 => addr l.val) := by
+  intro p k1 k2 j1 j2 hbk
+  have hbc := fastNvBcf_go_sound w addr w.numPhases h p.val p.isLt
+  have hpair := fastEntriesBc1_sound _ hbc
+  have hm1 := mem_fastPhaseEntriesNat 32 w.lanesPerPhase w.wordsPerLane p.val addr k1.val j1.val k1.isLt j1.isLt
+  have hm2 := mem_fastPhaseEntriesNat 32 w.lanesPerPhase w.wordsPerLane p.val addr k2.val j2.val k2.isLt j2.isLt
+  have hl1 : (w.phaseLane p k1).val = p.val * w.lanesPerPhase + k1.val := rfl
+  have hl2 : (w.phaseLane p k2).val = p.val * w.lanesPerPhase + k2.val := rfl
+  have hbk' : (addr (p.val * w.lanesPerPhase + k1.val) / 4 + j1.val) % 32 =
+              (addr (p.val * w.lanesPerPhase + k2.val) / 4 + j2.val) % 32 := by
+    simpa [bankOf, wordAddr, hl1, hl2] using hbk
+  have hwa := hpair _ hm1 _ hm2 hbk'
+  simpa [wordAddr, hl1, hl2] using hwa
+
+private def fastAmdBcfGo (nb bc lpp wpl : Nat) (addr : Nat → Nat) : Nat → Bool
+  | 0 => true
+  | p' + 1 =>
+      let entries := fastPhaseEntriesNat nb lpp wpl p' addr
+      (if bc == 1 then fastEntriesBc1 entries else fastEntriesBc2 entries) &&
+        fastAmdBcfGo nb bc lpp wpl addr p'
+
+/-- Kernel-fast AMD CDNA3/CDNA4 LDS bank-conflict-freedom checker (zero `Vector.set`). -/
+def fastAmdBcf (arch : AmdGpuArch) (w : AmdLdsWidth) (addr : Nat → Nat) : Bool :=
+  fastAmdBcfGo (w.effectiveBanks arch) (w.baselineCycles arch)
+    (w.lanesPerPhase arch) w.wordsPerLane addr (w.numPhases arch)
+
+private theorem fastAmdBcfGo_sound (nb bc lpp wpl : Nat) (addr : Nat → Nat) :
+    ∀ n, fastAmdBcfGo nb bc lpp wpl addr n = true →
+      ∀ p < n,
+        let entries := fastPhaseEntriesNat nb lpp wpl p addr
+        (if bc == 1 then fastEntriesBc1 entries else fastEntriesBc2 entries) = true := by
+  intro n
+  induction n with
+  | zero => intro _ _ h; omega
+  | succ n ih =>
+      intro hok p hp
+      unfold fastAmdBcfGo at hok
+      simp only [Bool.and_eq_true] at hok
+      by_cases heq : p = n
+      · subst heq; exact hok.1
+      · exact ih hok.2 p (by omega)
+
+/-- **Soundness of `fastAmdBcf`:** if `fastAmdBcf arch w addr = true`, then `AmdLdsConflictFree arch w` holds. -/
+theorem fastAmdBcf_sound (arch : AmdGpuArch) (w : AmdLdsWidth) (addr : Nat → Nat)
+    (h : fastAmdBcf arch w addr = true) :
+    AmdLdsConflictFree arch w (fun l : Fin 64 => addr l.val) := by
+  intro p
+  unfold AmdPhaseConflictFree MaskedAmdPhaseConflictFree
+  have hphase := fastAmdBcfGo_sound (w.effectiveBanks arch) (w.baselineCycles arch)
+    (w.lanesPerPhase arch) w.wordsPerLane addr (w.numPhases arch) h p.val p.isLt
+  by_cases hbc1 : w.baselineCycles arch = 1
+  · simp only [hbc1, ↓reduceIte, beq_self_eq_true] at hphase ⊢
+    intro k1 k2 j1 j2 _ _ hbk
+    have hpair := fastEntriesBc1_sound _ hphase
+    have hm1 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k1.val j1.val k1.isLt j1.isLt
+    have hm2 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k2.val j2.val k2.isLt j2.isLt
+    have hl1 : (w.phaseLane arch p k1).val = p.val * w.lanesPerPhase arch + k1.val := rfl
+    have hl2 : (w.phaseLane arch p k2).val = p.val * w.lanesPerPhase arch + k2.val := rfl
+    have hbk' : (addr (p.val * w.lanesPerPhase arch + k1.val) / 4 + j1.val) % w.effectiveBanks arch =
+                (addr (p.val * w.lanesPerPhase arch + k2.val) / 4 + j2.val) % w.effectiveBanks arch := by
+      simpa [amdBankOfW, amdWordAddr, hl1, hl2] using hbk
+    have hwa := hpair _ hm1 _ hm2 hbk'
+    simpa [amdWordAddr, hl1, hl2] using hwa
+  · have hbcB : (w.baselineCycles arch == 1) = false := by simp [hbc1]
+    simp only [hbc1, hbcB, Bool.false_eq_true, ↓reduceIte] at hphase ⊢
+    intro k1 k2 k3 j1 j2 j3 _ _ _ h12 h23
+    have htri := fastEntriesBc2_sound _ hphase
+    have hm1 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k1.val j1.val k1.isLt j1.isLt
+    have hm2 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k2.val j2.val k2.isLt j2.isLt
+    have hm3 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k3.val j3.val k3.isLt j3.isLt
+    have hl1 : (w.phaseLane arch p k1).val = p.val * w.lanesPerPhase arch + k1.val := rfl
+    have hl2 : (w.phaseLane arch p k2).val = p.val * w.lanesPerPhase arch + k2.val := rfl
+    have hl3 : (w.phaseLane arch p k3).val = p.val * w.lanesPerPhase arch + k3.val := rfl
+    have h12' : (addr (p.val * w.lanesPerPhase arch + k1.val) / 4 + j1.val) % w.effectiveBanks arch =
+                (addr (p.val * w.lanesPerPhase arch + k2.val) / 4 + j2.val) % w.effectiveBanks arch := by
+      simpa [amdBankOfW, amdWordAddr, hl1, hl2] using h12
+    have h23' : (addr (p.val * w.lanesPerPhase arch + k2.val) / 4 + j2.val) % w.effectiveBanks arch =
+                (addr (p.val * w.lanesPerPhase arch + k3.val) / 4 + j3.val) % w.effectiveBanks arch := by
+      simpa [amdBankOfW, amdWordAddr, hl2, hl3] using h23
+    have hwa := htri _ hm1 _ hm2 _ hm3 h12' h23'
+    simpa [amdWordAddr, hl1, hl2, hl3] using hwa
+
+/-- Check whether a swizzled address map `sw.applyNat (addr l)` is conflict-free on `arch`/`w`.
+    Uses the soundness-proved `fastNvBcf`/`fastAmdBcf` fast path (~20× faster under `decide`),
+    falling back to `fastMaskedBankStats`/`fastMaskedAmdLdsStats` only on conflicts or broadcasts. -/
 def checkSwizzledAddrClean (arch : ParamArch) (w : AccessWidth) (sw : Swizzle)
     (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) : Bool × Nat :=
+  let eval32 : Nat → Nat := fun l => if h : l < 32 then sw.applyNat (addr32 ⟨l, h⟩) else 0
+  let eval64 : Nat → Nat := fun l => if h : l < 64 then sw.applyNat (addr64 ⟨l, h⟩) else 0
   match arch with
   | .sm90 | .sm100 =>
-      let (ok, mw, _) := fastMaskedBankStats .load w fullWarpMask32 (fun l => sw.applyNat (addr32 l))
-      (ok, mw)
+      if fastNvBcf w eval32 then (true, 1)
+      else
+        let (ok, mw, _) := fastMaskedBankStats .load w fullWarpMask32 (fun l => sw.applyNat (addr32 l))
+        (ok, mw)
   | .cdna3 =>
       let aw := accessWidthToAmd w
-      let (ok, mw, _) := fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
-      (ok, mw)
+      if fastAmdBcf .cdna3 aw eval64 then (true, 1)
+      else
+        let (ok, mw, _) := fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
+        (ok, mw)
   | .cdna4 =>
       let aw := accessWidthToAmd w
-      let (ok, mw, _) := fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
-      (ok, mw)
+      if fastAmdBcf .cdna4 aw eval64 then (true, 1)
+      else
+        let (ok, mw, _) := fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
+        (ok, mw)
   | .cdna3And4 =>
       let aw := accessWidthToAmd w
-      let (ok3, mw3, _) := fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
-      let (ok4, mw4, _) := fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
+      let (ok3, mw3) :=
+        if fastAmdBcf .cdna3 aw eval64 then (true, 1)
+        else
+          let (ok, mw, _) := fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
+          (ok, mw)
+      let (ok4, mw4) :=
+        if fastAmdBcf .cdna4 aw eval64 then (true, 1)
+        else
+          let (ok, mw, _) := fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
+          (ok, mw)
       (ok3 && ok4, max mw3 mw4)
 
 /-- Check a single point in a parametric swizzle family for:
@@ -1716,17 +2230,24 @@ def ParamGf2Rule.forLogRow (rule : ParamGf2Rule) (logRowB : Nat) : AmdGf2Xor :=
 
 def checkGf2AddrClean (arch : ParamArch) (w : AccessWidth) (g : AmdGf2Xor)
     (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) : Bool :=
+  let aw := accessWidthToAmd w
+  let eval32 : Nat → Nat := fun l => if h : l < 32 then g.apply (addr32 ⟨l, h⟩) else 0
+  let eval64 : Nat → Nat := fun l => if h : l < 64 then g.apply (addr64 ⟨l, h⟩) else 0
   match arch with
   | .sm90 | .sm100 =>
+      fastNvBcf w eval32 ||
       (fastMaskedBankStats .load w fullWarpMask32 (fun l => g.apply (addr32 l))).1
   | .cdna3 =>
-      (fastMaskedAmdLdsStats .cdna3 .load (accessWidthToAmd w) fullWaveMask64 (fun l => g.apply (addr64 l))).1
+      fastAmdBcf .cdna3 aw eval64 ||
+      (fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => g.apply (addr64 l))).1
   | .cdna4 =>
-      (fastMaskedAmdLdsStats .cdna4 .load (accessWidthToAmd w) fullWaveMask64 (fun l => g.apply (addr64 l))).1
-  | .cdna3And4 =>
-      let aw := accessWidthToAmd w
-      (fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => g.apply (addr64 l))).1 &&
+      fastAmdBcf .cdna4 aw eval64 ||
       (fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => g.apply (addr64 l))).1
+  | .cdna3And4 =>
+      (fastAmdBcf .cdna3 aw eval64 ||
+       (fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => g.apply (addr64 l))).1) &&
+      (fastAmdBcf .cdna4 aw eval64 ||
+       (fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => g.apply (addr64 l))).1)
 
 def checkParamGf2Rule (rule : ParamGf2Rule) : Bool :=
   let count := if rule.maxLogRowB ≥ rule.minLogRowB then rule.maxLogRowB - rule.minLogRowB + 1 else 0

@@ -31,22 +31,12 @@ def _run_py_cli(args: list[str]) -> subprocess.CompletedProcess:
     )
 
 
-def _check_lean_cert(cert_path: Path) -> None:
-    r = subprocess.run(
-        ["lake", "env", "lean", str(cert_path)],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-    )
-    assert r.returncode == 0, f"Lean cert failed to typecheck:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
-
-
 # ---------------------------------------------------------------------------
 # Layer 1: Parametric Swizzle Grid Verification & Symbolic Stride Preconditions
 # ---------------------------------------------------------------------------
 
 
-def test_layer1_quack_uncapped_vs_capped_grid(tmp_path: Path):
+def test_layer1_quack_uncapped_vs_capped_grid(tmp_path: Path, verify_lean_cert):
     # Uncapped quack Hadamard swizzle must fail at N=16384 (Swizzle<6,4,5>, |S| < B)
     r_bad = _run_lean(["check-parametric", "--preset", "quack-uncapped", "--json"])
     assert r_bad.returncode == 1
@@ -66,7 +56,7 @@ def test_layer1_quack_uncapped_vs_capped_grid(tmp_path: Path):
     assert doc_ok["verified"] is True
     assert doc_ok["points_checked"] == 9
     assert doc_ok["counterexample"] is None
-    _check_lean_cert(cert)
+    verify_lean_cert(cert)
 
 
 def test_layer1_stride_param_preconditions_nvidia_and_amd():
@@ -115,7 +105,7 @@ def test_layer1_stride_param_preconditions_nvidia_and_amd():
 # ---------------------------------------------------------------------------
 
 
-def test_layer2_ptx_runtime_param_discovery_and_forall_cert(tmp_path: Path):
+def test_layer2_ptx_runtime_param_discovery_and_forall_cert(tmp_path: Path, verify_lean_cert):
     ptx = """.version 8.7
 .target sm_90a
 .address_size 64
@@ -162,7 +152,7 @@ def test_layer2_ptx_runtime_param_discovery_and_forall_cert(tmp_path: Path):
     cert_txt = cert_file.read_text()
     assert "nvidia_col_stride_b32_bcf_iff" in cert_txt
     assert "nvidia_col_stride_b128_bcf" in cert_txt
-    _check_lean_cert(cert_file)
+    verify_lean_cert(cert_file)
 
 
 def test_layer2_ptx_element_stride_discovery(tmp_path: Path):
@@ -194,7 +184,7 @@ def test_layer2_ptx_element_stride_discovery(tmp_path: Path):
     assert psites[0]["precondition"] == "param_nbatch % 8 == 4"
 
 
-def test_layer2_amdgpu_kernarg_param_discovery_and_cert(tmp_path: Path):
+def test_layer2_amdgpu_kernarg_param_discovery_and_cert(tmp_path: Path, verify_lean_cert):
     asm = """\t.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
 \t.globl\tamd_param_stride
 \t.type\tamd_param_stride,@function
@@ -220,7 +210,7 @@ amd_param_stride:
     assert ps["modulus"] == 256
     assert ps["verdict"] == "CONDITIONAL_BCF"
     assert ps["precondition"] == "kernarg_0x10 % 32 == 16"
-    _check_lean_cert(cert_file)
+    verify_lean_cert(cert_file)
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +218,7 @@ amd_param_stride:
 # ---------------------------------------------------------------------------
 
 
-def test_layer3_optimize_parametric_pad_and_swizzle_certs_and_cpp20(tmp_path: Path):
+def test_layer3_optimize_parametric_pad_and_swizzle_certs_and_cpp20(tmp_path: Path, verify_lean_cert):
     pad_cert = tmp_path / "pad_sm90_b128.lean"
     pad_hpp = tmp_path / "pad_sm90_b128.hpp"
     r_pad = _run_py_cli([
@@ -249,7 +239,7 @@ def test_layer3_optimize_parametric_pad_and_swizzle_certs_and_cpp20(tmp_path: Pa
     assert d_pad["pad_elems"] == 4
     assert d_pad["pad_bytes"] == 16
     assert d_pad["all_clean"] is True
-    _check_lean_cert(pad_cert)
+    verify_lean_cert(pad_cert)
 
     sw_cert = tmp_path / "swizzle_sm90_b128.lean"
     sw_hpp = tmp_path / "swizzle_sm90_b128.hpp"
@@ -272,7 +262,7 @@ def test_layer3_optimize_parametric_pad_and_swizzle_certs_and_cpp20(tmp_path: Pa
     assert d_sw["m_base"] == 4
     assert d_sw["s_min"] == 3
     assert d_sw["verified_points"] == 4
-    _check_lean_cert(sw_cert)
+    verify_lean_cert(sw_cert)
 
     # Compile and execute BOTH exported C++20 headers with g++ -std=c++20 -Wall -Werror
     gpp = shutil.which("g++")
@@ -319,7 +309,7 @@ int main() {{
 # ---------------------------------------------------------------------------
 
 
-def test_layer1_custom_grid_file_verified_and_counterexample(tmp_path: Path):
+def test_layer1_custom_grid_file_verified_and_counterexample(tmp_path: Path, verify_lean_cert):
     good_grid = tmp_path / "good_grid.json"
     good_grid.write_text(json.dumps({
         "arch": "sm90",
@@ -336,7 +326,7 @@ def test_layer1_custom_grid_file_verified_and_counterexample(tmp_path: Path):
     d_ok = json.loads(r_ok.stdout)
     assert d_ok["verified"] is True
     assert d_ok["points_checked"] == 3
-    _check_lean_cert(cert)
+    verify_lean_cert(cert)
 
     bad_grid = tmp_path / "bad_grid.json"
     bad_grid.write_text(json.dumps({
@@ -420,7 +410,7 @@ def test_layer2_ptx_periodicity_guard_2param_and_sarif_fix(tmp_path: Path):
     assert any(res["ruleId"] == "tilecert/parametric-bank-conflict" and "parametric fix:" in res["message"]["text"] for res in results)
 
 
-def test_layer2_amdgpu_dwordx4_cfg_join_and_universal_forall_cert(tmp_path: Path):
+def test_layer2_amdgpu_dwordx4_cfg_join_and_universal_forall_cert(tmp_path: Path, verify_lean_cert):
     asm = """\t.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
 \t.globl\tamd_dwordx4_join
 \t.type\tamd_dwordx4_join,@function
@@ -449,10 +439,10 @@ amd_dwordx4_join:
     # Must emit universal ∀ theorem using amd_cdna4_col_stride_b128_bcf (not just concrete witness!)
     cert_txt = cert_file.read_text()
     assert "amd_cdna4_col_stride_b128_bcf" in cert_txt
-    _check_lean_cert(cert_file)
+    verify_lean_cert(cert_file)
 
 
-def test_layer3_amd_forall_pad_unbounded_swizzle_and_dual_arch_gf2(tmp_path: Path):
+def test_layer3_amd_forall_pad_unbounded_swizzle_and_dual_arch_gf2(tmp_path: Path, verify_lean_cert):
     # 1. AMD dual-arch CDNA3+CDNA4 universal ∀ cols padding cert
     amd_pad_cert = tmp_path / "amd_pad_cdna34.lean"
     r_ap = _run_lean([
@@ -463,7 +453,7 @@ def test_layer3_amd_forall_pad_unbounded_swizzle_and_dual_arch_gf2(tmp_path: Pat
     assert r_ap.returncode == 0, r_ap.stderr
     assert "amd_cdna3_col_stride_b128_bcf" in amd_pad_cert.read_text()
     assert "amd_cdna4_col_stride_b128_bcf" in amd_pad_cert.read_text()
-    _check_lean_cert(amd_pad_cert)
+    verify_lean_cert(amd_pad_cert)
 
     # 2. Unbounded ∀ logRowB swizzle cert on NVIDIA SM90 AND ldmatrix access pattern
     unb_cert = tmp_path / "sw_unbounded.lean"
@@ -474,7 +464,7 @@ def test_layer3_amd_forall_pad_unbounded_swizzle_and_dual_arch_gf2(tmp_path: Pat
     ])
     assert r_sw.returncode == 0, r_sw.stderr
     assert "nvidia_swizzle_b128_forall_logRowB" in unb_cert.read_text()
-    _check_lean_cert(unb_cert)
+    verify_lean_cert(unb_cert)
 
     r_ldm = _run_lean([
         "optimize-parametric", "--kind", "swizzle", "--arch", "sm90",
@@ -498,7 +488,7 @@ def test_layer3_amd_forall_pad_unbounded_swizzle_and_dual_arch_gf2(tmp_path: Pat
     d_gf2 = json.loads(r_gf2.stdout)
     assert d_gf2["synthesized"] is True
     assert d_gf2["verified_points"] == 3
-    _check_lean_cert(gf2_cert)
+    verify_lean_cert(gf2_cert)
 
     gpp = shutil.which("g++")
     if gpp is not None:
@@ -807,7 +797,7 @@ amd_stale_reg:
     assert ps_amd[0]["kind"] == "load"
 
 
-def test_periodicity_gap_closed_uniform_shift_bv_decide_and_strict(tmp_path: Path):
+def test_periodicity_gap_closed_uniform_shift_bv_decide_and_strict(tmp_path: Path, verify_lean_cert):
     """Verify all three closures of the bounded-sample periodicity gap:
     1) Warp-uniform abstraction proves non-periodic uniform base offsets (min/div/shr) universally.
     2) Exact wider power-of-2 bit-window periodicity proves constant shr/bfe/pow2-div/rem exactly.
@@ -845,7 +835,7 @@ def test_periodicity_gap_closed_uniform_shift_bv_decide_and_strict(tmp_path: Pat
     assert "import Std.Tactic.BVDecide" in cert_txt
     assert "maskedBankConflictFree_of_bv32_w1" in cert_txt
     assert "bv_decide" in cert_txt
-    _check_lean_cert(unif_cert)
+    verify_lean_cert(unif_cert, allow_bv_decide=True)
 
     # 2. Exact wider power-of-2 bit-window periodicity: ((p >> 4) * tid.x) << 2 (period 512)
     shr_ptx = tmp_path / "shr_exact.ptx"
@@ -944,7 +934,7 @@ amd_unif_min:
     amd_cert_txt = amd_cert.read_text()
     assert "maskedAmdLdsConflictFree_of_bv32_cdna4_w1" in amd_cert_txt
     assert "bv_decide" in amd_cert_txt
-    _check_lean_cert(amd_cert)
+    verify_lean_cert(amd_cert, allow_bv_decide=True)
 
     # 5. Text summary visibility: Lean CLI + Python CLI surface param_bcf/param_cond/param_conf and [proof=...]
     r_txt_ptx = _run_lean(["audit-ptx", str(unif_ptx), "--arch", "sm_90a"])
@@ -963,7 +953,7 @@ amd_unif_min:
     assert "param_bcf=0 param_cond=1 param_conf=0" in r_py_txt.stdout
 
 
-def test_bv_decide_certs_multi_width_aligned_and_2param(tmp_path: Path):
+def test_bv_decide_certs_multi_width_aligned_and_2param(tmp_path: Path, verify_lean_cert):
     """Verify emitted BitVec 32 `bv_decide` certificates typecheck in Lean 4 across
     PTX b64 (aligned byte-pointer `halign_p`), PTX b128 2-param (`halign_p2`), and
     AMDGPU CDNA4 b64 (`halign_p`)."""
@@ -989,7 +979,7 @@ def test_bv_decide_certs_multi_width_aligned_and_2param(tmp_path: Path):
     c1 = cert_b64.read_text()
     assert "maskedBankConflictFree_of_bv32_b64" in c1, c1
     assert "(halign_p : (p &&& 7#32) = 0#32)" in c1, c1
-    _check_lean_cert(cert_b64)
+    verify_lean_cert(cert_b64, allow_bv_decide=True)
 
     # 2. PTX b128 2-param: ((p1 >> 4) << 4) + p2_base + (tid.x << 4) where p2_base is 16B-aligned
     ptx_b128 = tmp_path / "ptx_b128_2p.ptx"
@@ -1018,7 +1008,7 @@ def test_bv_decide_certs_multi_width_aligned_and_2param(tmp_path: Path):
     assert "maskedBankConflictFree_of_bv32_b128" in c2, c2
     assert "(p1 p2 : BitVec 32)" in c2, c2
     assert "(halign_p2 : (p2 &&& 15#32) = 0#32)" in c2, c2
-    _check_lean_cert(cert_b128)
+    verify_lean_cert(cert_b128, allow_bv_decide=True)
 
     # 3. AMDGPU CDNA4 b64 (`ds_read_b64`) with 8B-aligned kernarg byte offset
     amd_b64 = tmp_path / "amd_b64_aligned.s"
@@ -1038,4 +1028,4 @@ amd_b64_aligned:
     c3 = cert_amd_b64.read_text()
     assert "maskedAmdLdsConflictFree_of_bv32_cdna4_b64" in c3, c3
     assert "(halign_p : (p &&& 7#32) = 0#32)" in c3, c3
-    _check_lean_cert(cert_amd_b64)
+    verify_lean_cert(cert_amd_b64, allow_bv_decide=True)

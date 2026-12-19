@@ -147,7 +147,7 @@ arch = sm_90a
     assert any("PATTERN-09" in w for w in k["warnings"])
 
 
-def test_sass_emit_cert_typechecks(tmp_path: Path):
+def test_sass_emit_cert_typechecks(tmp_path: Path, verify_lean_cert):
     """Emitted SASS Lean 4 certificate typechecks independently via `lake env lean`."""
     sass = """
 arch = sm_120
@@ -161,19 +161,8 @@ arch = sm_120
     r = run_sass(sass, "--emit-cert", str(cert_path), tmp_path=tmp_path)
     assert r.returncode == 0, r.stderr
     assert cert_path.exists()
-    cert_txt = cert_path.read_text()
+    cert_txt = verify_lean_cert(cert_path)
     assert "MaskedBankConflictFree .load .b128" in cert_txt
-    code_lines = [ln for ln in cert_txt.splitlines() if "Zero `sorry`" not in ln]
-    code_body = "\n".join(code_lines)
-    assert "sorry" not in code_body and "native_decide" not in code_body
-    tc = subprocess.run(
-        ["lake", "env", "lean", str(cert_path)],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert tc.returncode == 0, tc.stdout + tc.stderr
 
 
 def test_sass_sm120_pipelined_uiadd3_voteu_and_predicated_ldgsts(tmp_path: Path):
@@ -214,7 +203,7 @@ arch = sm_120
     assert all(s["resolved"] and s["bank_conflict_free"] for s in k["sites"])
 
 
-def test_sass_suggest_fix_cert_typechecks(tmp_path: Path):
+def test_sass_suggest_fix_cert_typechecks(tmp_path: Path, verify_lean_cert):
     """`audit-sass --suggest-fix --emit-cert` emits kernel-checked Swizzle.Valid + BCF theorems."""
     sass = """
 arch = sm_120a
@@ -228,17 +217,9 @@ arch = sm_120a
     cert_path = tmp_path / "SassFixCert.lean"
     r = run_sass(sass, "--suggest-fix", "--emit-cert", str(cert_path), tmp_path=tmp_path)
     assert r.returncode == 0, r.stderr
-    txt = cert_path.read_text()
+    txt = verify_lean_cert(cert_path)
     assert "suggested_swizzle_valid" in txt
     assert "suggested_swizzle_bcf" in txt
-    tc = subprocess.run(
-        ["lake", "env", "lean", str(cert_path)],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert tc.returncode == 0, tc.stdout + tc.stderr
 
 
 def test_python_cli_audit_and_compare_sass(tmp_path: Path):
@@ -1053,7 +1034,7 @@ Function : k_param
     assert pp["worst_way"] == ps["worst_way"] == 32
 
 
-def test_sass_cert_skips_elected_atomic_and_strict_fails_conditional_param(tmp_path: Path):
+def test_sass_cert_skips_elected_atomic_and_strict_fails_conditional_param(tmp_path: Path, verify_lean_cert):
     """`--emit-cert` skips heuristically-suppressed elected `ATOMS` so Lean typechecks,
     and `--strict` fails closed on `CONDITIONAL_BCF` parametric `c[0x0]` strides."""
     sass_atom = """
@@ -1070,11 +1051,7 @@ def test_sass_cert_skips_elected_atomic_and_strict_fails_conditional_param(tmp_p
     cert_path = tmp_path / "ElectedCert.lean"
     r = run_sass(sass_atom, "--emit-cert", str(cert_path), tmp_path=tmp_path)
     assert r.returncode == 0, r.stderr
-    tc = subprocess.run(
-        ["lake", "env", "lean", str(cert_path)],
-        cwd=str(REPO_ROOT), capture_output=True, text=True, check=False,
-    )
-    assert tc.returncode == 0, tc.stdout + tc.stderr
+    verify_lean_cert(cert_path, require_theorems=False)
 
     sass_param = """
 	code for sm_90a
@@ -1418,7 +1395,7 @@ def test_sass_idempotent_shfl_bfly_reduction_sts_vs_real_write_race(tmp_path: Pa
     assert k["error_sites"] == 2
 
 
-def test_sass_emit_cert_full_parity_typechecks(tmp_path: Path):
+def test_sass_emit_cert_full_parity_typechecks(tmp_path: Path, verify_lean_cert):
     """`--emit-cert` emits kernel-checkable Lean 4 certs for BCF, WRF, idempotent STS, descriptors (certified+hi32), TMA, and TMEM."""
     sass = """
 	code for sm_100a
@@ -1471,14 +1448,7 @@ def test_sass_emit_cert_full_parity_typechecks(tmp_path: Path):
     assert "sass_tma_align16_sound" in cert_text
     assert "sass_tmem_bounds_sound" in cert_text
     # Independently typecheck the emitted Lean 4 certificate with Lean's kernel!
-    chk = subprocess.run(
-        ["lake", "env", "lean", str(cert_path)],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert chk.returncode == 0, f"Emitted SASS cert failed Lean kernel check:\n{chk.stdout}\n{chk.stderr}"
+    verify_lean_cert(cert_path)
 
 
 def test_sass_uiadd3_64_hopper_wgmma_desc_and_lds_broadcast_sts128(tmp_path: Path):

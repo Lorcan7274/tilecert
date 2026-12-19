@@ -617,7 +617,7 @@ def test_ptx_blackwell_umma_64bit_descriptor_decoding_and_validation(tmp_path: P
     assert any("sm_120" in e or "GeForce Blackwell" in e for e in d_sm120["kernels"][0]["errors"])
 
 
-def test_ptx_emit_cert_wgmma_and_umma_kernel_checked(tmp_path: Path):
+def test_ptx_emit_cert_wgmma_and_umma_kernel_checked(tmp_path: Path, verify_lean_cert):
     """--emit-cert emits universal ValidWgmmaDesc and ValidUmmaDesc theorems (both full and
     upper-half known-bits forms) that independently pass Lean 4 kernel checking."""
     wgmma_ptx = tmp_path / "cert_wgmma.ptx"
@@ -684,13 +684,9 @@ def test_ptx_emit_cert_wgmma_and_umma_kernel_checked(tmp_path: Path):
     assert "checkUmmaDescHiKbBool_sound" in body2
     assert "sorry" not in body2 and "native_decide" not in body2
 
-    # Independently kernel-check BOTH generated certificates with `lake env lean`
+    # Independently kernel-check BOTH generated certificates via session-batched `lake env lean`
     for cert in (wgmma_cert, umma_cert):
-        chk = subprocess.run(
-            ["lake", "env", "lean", str(cert)],
-            capture_output=True, text=True, cwd=str(ROOT), timeout=60,
-        )
-        assert chk.returncode == 0, f"Lean kernel check failed for {cert.name}:\n{chk.stdout}\n{chk.stderr}"
+        verify_lean_cert(cert)
 
 
 def test_ptx_real_flashinfer_blackwell_kda_umma():

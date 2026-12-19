@@ -23,6 +23,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+BV_DECIDE_AXIOMS = STD_AXIOMS | {"Lean.ofReduceBool", "Lean.trustCompiler"}
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -41,15 +42,15 @@ def _strip_lean_comments(text: str) -> str:
 
 def _run_lean_shard(
     shard_id: int,
-    entries: list[tuple[int, str, str, list[str], str]],
+    entries: list[tuple[int, str, str, list[str], str, bool]],
     env: dict[str, str],
 ) -> None:
     imports: list[str] = []
     seen_imports: set[str] = set()
     sections: list[str] = []
-    expected_thms: list[tuple[str, str]] = []
+    expected_thms: list[tuple[str, str, bool]] = []
 
-    for idx, label, text, thms, ns in entries:
+    for idx, label, text, thms, ns, allow_bv in entries:
         body_lines: list[str] = []
         for ln in text.splitlines():
             if re.match(r"^\s*import\s+", ln):
@@ -66,7 +67,7 @@ def _run_lean_shard(
         axiom_lines = []
         for t in thms:
             fq = f"{batch_ns}.{ns_prefix}{t}"
-            expected_thms.append((label, fq))
+            expected_thms.append((label, fq, allow_bv))
             axiom_lines.append(f"#print axioms {fq}")
 
         sections.append(
@@ -100,13 +101,20 @@ def _run_lean_shard(
         f"Forbidden sorry in Lean batch shard {shard_id}:\n{res.stdout}\n{res.stderr}"
     )
 
-    for label, fq in expected_thms:
+    for label, fq, allow_bv in expected_thms:
         m = re.search(rf"'{re.escape(fq)}' depends on axioms: \[([^\]]*)\]", res.stdout)
         if m:
             used = {a.strip() for a in m.group(1).split(",") if a.strip()}
-            assert used <= STD_AXIOMS, (
-                f"Non-standard axioms for {fq} ({label}): {used - STD_AXIOMS}"
-            )
+            if allow_bv:
+                extra = {
+                    a
+                    for a in used
+                    if a not in BV_DECIDE_AXIOMS
+                    and not re.search(r"\._native\.bv_decide\.ax_\d+_\d+$", a)
+                }
+            else:
+                extra = used - STD_AXIOMS
+            assert not extra, f"Non-standard axioms for {fq} ({label}): {extra}"
         else:
             assert f"'{fq}' does not depend on any axioms" in res.stdout, (
                 f"Missing #print axioms output for {fq} ({label}):\n{res.stdout}"
@@ -116,9 +124,15 @@ def _run_lean_shard(
 class _LeanCertBatch:
     def __init__(self, *, skip_lean: bool = False) -> None:
         self.skip_lean = skip_lean
-        self.entries: list[tuple[int, str, str, list[str], str]] = []
+        self.entries: list[tuple[int, str, str, list[str], str, bool]] = []
 
-    def add(self, cert_path: Path, *, require_theorems: bool = True) -> str:
+    def add(
+        self,
+        cert_path: Path,
+        *,
+        require_theorems: bool = True,
+        allow_bv_decide: bool = False,
+    ) -> str:
         text = cert_path.read_text(encoding="utf-8")
         stripped = _strip_lean_comments(text)
         for forbidden in ("sorry", "admit", "native_decide"):
@@ -133,7 +147,7 @@ class _LeanCertBatch:
         thms = re.findall(r"^theorem\s+([A-Za-z0-9_']+)", stripped, flags=re.M)
         if require_theorems:
             assert thms, f"No theorems found in emitted cert {cert_path}"
-        self.entries.append((len(self.entries), cert_path.name, text, thms, ns))
+        self.entries.append((len(self.entries), cert_path.name, text, thms, ns, allow_bv_decide))
         return text
 
     def flush(self) -> None:
@@ -145,12 +159,14 @@ class _LeanCertBatch:
         if elan_bin not in env.get("PATH", "").split(":"):
             env["PATH"] = elan_bin + ":" + env.get("PATH", "")
 
-        if len(self.entries) <= 2:
+        # Under pytest-xdist, each worker already runs in parallel — keep 1 shard per worker
+        # so 4 xdist workers don't spawn 8 concurrent `lake env lean` processes.
+        if len(self.entries) <= 2 or os.environ.get("PYTEST_XDIST_WORKER"):
             _run_lean_shard(0, self.entries, env)
             return
 
         # Greedy LPT bin-packing across 2 shards (by cert text size) to balance kernel work
-        shards: list[list[tuple[int, str, str, list[str], str]]] = [[], []]
+        shards: list[list[tuple[int, str, str, list[str], str, bool]]] = [[], []]
         loads = [0, 0]
         for entry in sorted(self.entries, key=lambda e: len(e[2]), reverse=True):
             tgt = 0 if loads[0] <= loads[1] else 1
