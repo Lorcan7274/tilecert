@@ -109,16 +109,29 @@ private def ptxParamSiteToJson (p : PtxParamSiteResult) : String :=
     p.modulus p.alignStep p.periodicityProved p.proofMethod p.verdict.toStr p.precondition
     p.goodResidues p.badResidues p.worstWay p.worstWitness p.sourceFile p.sourceLine
 
+private def ptxOverflowFindingToJson (ov : PtxOverflowFinding) : String :=
+  "{" ++ String.intercalate "," [
+    s!"\"pc\":{ov.pc}",
+    s!"\"opcode\":{ptxJsonStr ov.opcode}",
+    s!"\"kind\":{ptxJsonStr ov.kind.tag}",
+    s!"\"rule_id\":{ptxJsonStr ov.kind.sarifRuleId}",
+    s!"\"proved\":{ov.proved}",
+    s!"\"detail\":{ptxJsonStr ov.detail}",
+    s!"\"source_file\":{jsonOptStr ov.sourceFile}",
+    s!"\"source_line\":{jsonOptNat ov.sourceLine}"
+  ] ++ "}"
+
 def ptxKernelResultToJson (k : PtxKernelResult) : String :=
   let sitesJson := "[" ++ String.intercalate "," (k.sites.toList.map ptxSiteToJson) ++ "]"
   let paramSitesJson := "[" ++ String.intercalate "," (k.parametricSites.toList.map ptxParamSiteToJson) ++ "]"
   let globalSitesJson := "[" ++ String.intercalate "," (k.globalSites.toList.map ptxGlobalSiteToJson) ++ "]"
   let wgmmaDescsJson := "[" ++ String.intercalate "," (k.wgmmaDescReports.toList.map ptxWgmmaDescToJson) ++ "]"
   let ummaDescsJson := "[" ++ String.intercalate "," (k.ummaDescReports.toList.map ptxUmmaDescToJson) ++ "]"
+  let overflowJson := "[" ++ String.intercalate "," (k.overflowFindings.toList.map ptxOverflowFindingToJson) ++ "]"
   let resolvedTotal := k.smemSitesSliced + k.parametricSites.size
   let boundaryJson := jsonVerificationBoundary
-    ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity"]
-    ["generic_mem_warnings", "ptxas_fusion_heuristics", "accidental_fp64", "hot_int_div", "fp16_devectorization"]
+    ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub"]
+    ["generic_mem_warnings", "ptxas_fusion_heuristics", "accidental_fp64", "hot_int_div", "fp16_devectorization", "parametric_int32_offset_overflow"]
   "{" ++ String.intercalate "," [
     s!"\"name\":{ptxJsonStr k.name}",
     s!"\"arch\":{ptxJsonStr k.arch}",
@@ -176,6 +189,7 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     s!"\"assumptions\":{jsonStrList k.assumptions.toList}",
     s!"\"smem_site_reports\":{sitesJson}",
     s!"\"parametric_sites\":{paramSitesJson}",
+    s!"\"overflow_findings\":{overflowJson}",
     s!"\"errors\":{jsonStrList k.errors.toList}",
     s!"\"warnings\":{jsonStrList k.warnings.toList}"
   ] ++ "}"

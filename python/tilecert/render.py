@@ -491,6 +491,7 @@ def _print_lean_summary(
             if isinstance(w, str) and w.startswith((
                 "PATTERN-09", "GLOBAL-DEVEC", "NUMERIC-SLOWPATH",
                 "ACCIDENTAL-FP64", "HOT-INT-DIV", "FP16-DEVEC",
+                "INT32-OFFSET-OVERFLOW", "SHIFT-UB", "DIV-BY-ZERO",
             )):
                 print(f"  WARN [LINT]: {w}", file=stream)
         for e in k_errs:

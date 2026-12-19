@@ -101,6 +101,7 @@ def _run_lean_audit(
     want_sarif: bool,
     first_party_only: bool = False,
     check_global: bool = False,
+    check_overflow: bool = False,
 ) -> Tuple[int, Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]:
     def build_flags(with_cert: bool) -> List[str]:
         fl: List[str] = [artifact_path]
@@ -114,6 +115,8 @@ def _run_lean_audit(
             fl.append("--first-party-only")
         if check_global and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--check-global")
+        if check_overflow and subcmd == "audit-ptx":
+            fl.append("--check-overflow")
         if strict and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--strict")
         if subcmd in ("audit-ptx", "audit-amdgpu"):

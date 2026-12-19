@@ -3,6 +3,7 @@
 -/
 import TileCert.Isa.NumericLint
 import TileCert.Isa.Ptx.Descriptors
+import TileCert.Isa.Ptx.Overflow
 
 namespace TileCert.Isa
 
@@ -92,6 +93,7 @@ structure PtxKernelResult where
   smemOpsB128          : Nat := 0
   ptxasFusedGroups     : Nat := 0
   parametricSites      : Array PtxParamSiteResult := #[]
+  overflowFindings     : Array PtxOverflowFinding := #[]
   deriving Repr
 
 def smemLimitForArch (arch : String) : Nat :=
@@ -103,7 +105,7 @@ def smemLimitForArch (arch : String) : Nat :=
 /-- Audit one parsed NVPTX `.entry` kernel natively in Lean 4 (zero Python). -/
 def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     (maxSmemSites : Nat := 512) (alignedArgs : List (String × Nat) := [])
-    (constArgs : List (String × Nat) := []) : PtxKernelResult := Id.run do
+    (constArgs : List (String × Nat) := []) (checkOverflow : Bool := false) : PtxKernelResult := Id.run do
   let smemLimit := smemLimitForArch arch
   let aLow := arch.toLower
   let isSm100 := hasSub aLow "100" || hasSub aLow "103"
@@ -1605,6 +1607,18 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     | .b64 => smemOpsB64 := smemOpsB64 + 1
     | .b128 | .b256 | .ldmatrix_x1 | .ldmatrix_x2 | .ldmatrix_x4 => smemOpsB128 := smemOpsB128 + 1
 
+  let overflowFindings : Array PtxOverflowFinding :=
+    if checkOverflow then auditPtxAddressOverflow k constArgs else #[]
+  for ov in overflowFindings do
+    let loc := match ov.sourceFile, ov.sourceLine with
+      | some sf, some sl => s!" ({sf}:{sl})"
+      | _, _ => ""
+    let msg := s!"{ov.kind.tag} pc={ov.pc}{loc}: {ov.detail}"
+    if ov.proved then
+      errors := errors.push msg
+    else
+      warnings := warnings.push msg
+
   let assumptions : Array String :=
     (constArgs.map (fun p => s!"{p.1}={p.2}") ++
      alignedArgs.map (fun p => s!"{p.1}%{p.2}=0")).toArray
@@ -1649,7 +1663,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     smemOpsB64 := smemOpsB64,
     smemOpsB128 := smemOpsB128,
     ptxasFusedGroups := ptxasFusedGroups,
-    parametricSites := parametricSites
+    parametricSites := parametricSites,
+    overflowFindings := overflowFindings
   }
 
 /-- Audit an entire NVPTX module natively in Lean 4 (parallelized across kernels, with optional
@@ -1657,7 +1672,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
 def auditPtxTextFiltered (ptx : String) (arch : String := "sm_100a") (maxSmemSites : Nat := 512)
     (alignedArgs : List (String × Nat) := [])
     (constArgs : List (String × Nat) := [])
-    (firstPartyOnly : Bool := false) :
+    (firstPartyOnly : Bool := false)
+    (checkOverflow : Bool := false) :
     Array PtxKernelResult × Nat :=
   let (rawEntries, globalSmem, fileTable) := scanPtxRawEntries ptx
   let selected :=
@@ -1666,7 +1682,7 @@ def auditPtxTextFiltered (ptx : String) (arch : String := "sm_100a") (maxSmemSit
   let omitted := rawEntries.size - selected.size
   let res := parallelMapBalanced selected (fun (_, body) => body.size) fun (nm, body) =>
     let k := parsePtxKernelBody nm body globalSmem fileTable
-    auditPtxKernel k arch maxSmemSites alignedArgs constArgs
+    auditPtxKernel k arch maxSmemSites alignedArgs constArgs checkOverflow
   (res, omitted)
 
 /-- Audit an entire NVPTX module natively in Lean 4 (zero Python). -/

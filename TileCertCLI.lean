@@ -220,7 +220,7 @@ private def printUsage : IO Unit := do
   IO.println "  tilecert-lean check-parametric [--preset quack-uncapped|quack-capped | --swizzle-grid [--b-cap B --m-base M --s-min S --min-log-row L0 --max-log-row L1] | --grid-file F.json | --stride-param <name> [--elem-bytes E --align A]] [--arch sm90|sm100|cdna3|cdna4|cdna3And4] [--width <w>] [--access-pattern col|ldmatrix|transpose] [--name N] [--json] [--emit-cert F]"
   IO.println "  tilecert-lean optimize-parametric --kind <pad|swizzle|gf2> [--arch sm90|sm100|cdna3|cdna4|cdna3And4] [--width <w>] [--access-pattern col|ldmatrix|transpose] [--elem-bytes E] [--min-log-row L0] [--max-log-row L1] [--name N] [--emit-cert F] [--out-hpp F] [--json]"
   IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
-  IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--suggest-fix] [--emit-cert Out.lean]"
 
@@ -1365,6 +1365,7 @@ private structure AuditOpts where
   hotOnly        : Bool := false
   firstPartyOnly : Bool := false
   checkGlobal    : Bool := false
+  checkOverflow  : Bool := false
   strictMode     : Bool := false
   suggestFix     : Bool := false
   certOut        : Option String := none
@@ -1391,6 +1392,7 @@ private def parseAuditOpts (args : List String) (allowPtxFlags : Bool) : Except 
     | "--hot-only" :: tl => o := { o with hotOnly := true }; rest := tl
     | "--first-party-only" :: tl => o := { o with firstPartyOnly := true }; rest := tl
     | "--check-global" :: tl => o := { o with checkGlobal := true }; rest := tl
+    | "--check-overflow" :: tl => o := { o with checkOverflow := true }; rest := tl
     | "--strict" :: tl => o := { o with strictMode := true }; rest := tl
     | "--suggest-fix" :: tl => o := { o with suggestFix := true }; rest := tl
     | "--emit-cert" :: v :: tl => o := { o with certOut := some v }; rest := tl
@@ -1724,7 +1726,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
   let (defaultUri, text) ← match ← readAuditInputSafe o.filePath with
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-  let (rawKernels, omittedVendor) := auditPtxTextFiltered text arch o.maxSites o.alignedArgs o.constArgs o.firstPartyOnly
+  let (rawKernels, omittedVendor) := auditPtxTextFiltered text arch o.maxSites o.alignedArgs o.constArgs o.firstPartyOnly o.checkOverflow
   let kernels :=
     if !o.strictMode then rawKernels
     else rawKernels.map fun (k : PtxKernelResult) =>
@@ -1774,11 +1776,19 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
             else ""
           findings := findings ++ [{ ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }]
       for e in k.errors do
-        let rid := if (e.splitOn "TMEM").length > 1 || (e.splitOn "tmem").length > 1 || (e.splitOn "cta_group").length > 1 then "tilecert/tmem-error" else "tilecert/bounds-violation"
+        let rid :=
+          if e.startsWith "INT32-OFFSET-OVERFLOW" then "tilecert/int32-offset-overflow"
+          else if e.startsWith "SHIFT-UB" then "tilecert/shift-ub"
+          else if e.startsWith "DIV-BY-ZERO" then "tilecert/div-by-zero"
+          else if (e.splitOn "TMEM").length > 1 || (e.splitOn "tmem").length > 1 || (e.splitOn "cta_group").length > 1 then "tilecert/tmem-error"
+          else "tilecert/bounds-violation"
         findings := findings ++ [{ ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
       for w in k.warnings do
         let rule? : Option String :=
-          if w.startsWith "ACCIDENTAL-FP64" then some "tilecert/accidental-fp64"
+          if w.startsWith "INT32-OFFSET-OVERFLOW" then some "tilecert/int32-offset-overflow"
+          else if w.startsWith "SHIFT-UB" then some "tilecert/shift-ub"
+          else if w.startsWith "DIV-BY-ZERO" then some "tilecert/div-by-zero"
+          else if w.startsWith "ACCIDENTAL-FP64" then some "tilecert/accidental-fp64"
           else if w.startsWith "HOT-INT-DIV" then some "tilecert/hot-int-div"
           else if w.startsWith "FP16-DEVEC" then some "tilecert/fp16-devectorization"
           else none
