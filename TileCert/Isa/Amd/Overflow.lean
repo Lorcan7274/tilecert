@@ -181,9 +181,16 @@ private structure AmdOverflowMeta where
 private structure AmdOvState where
   env            : Std.HashMap String AmdOverflowMeta := {}
   carrySrc       : Std.HashMap String (String × AmdOverflowMeta) := {}
+  mulLoByPair    : Std.HashMap (String × String) String := {}
+  mulHiPairs     : Std.HashSet (String × String) := {}
   findings       : Array IsaOverflowFinding := #[]
   verifiedBounds : Array VerifiedAddressBound := #[]
   seenKeys       : Std.HashSet (Nat × Nat) := {}
+
+private def canonMulPair (a b : String) : String × String :=
+  let ta := trimStr a
+  let tb := trimStr b
+  if ta ≤ tb then (ta, tb) else (tb, ta)
 
 private def isConstAmdMeta (m : AmdOverflowMeta) : Bool :=
   m.range.lo == m.range.hi && m.paramNames.isEmpty && !m.usesGrid
@@ -411,16 +418,30 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
       -- 5. High-word widening multiplies (safe 64-bit)
       else if (op == "v_mul_hi_u32" || op == "v_mul_hi_i32" || op == "s_mul_hi_u32" || op == "s_mul_hi_i32") && ops.size ≥ 3 then
         let isU := op.endsWith "_u32"
+        let pairKey := canonMulPair ops[1]! ops[2]!
         let st1 := match evalAmdOvOperand st.env ops[1]! with
           | some m => st.checkWidening pc op isU m ins.sourceFile ins.sourceLine
           | none => st
         let st2 := match evalAmdOvOperand st1.env ops[2]! with
           | some m => st1.checkWidening pc op isU m ins.sourceFile ins.sourceLine
           | none => st1
-        { st2 with env := st2.env.insert dst { range := IntRange.s32Full, isWideHi := true } }
-      -- 6. 32-bit narrowing multiplies
+        -- Pairing: if `mul_lo` already ran on `(ops[1], ops[2])`, clear its 32-bit narrowing taint
+        -- because `(loReg, dst)` forms a true 64-bit product (e.g. LLVM 64x64 multiply lowering).
+        let env1 := match st2.mulLoByPair[pairKey]? with
+          | some loR =>
+              match st2.env[loR]? with
+              | some lm => st2.env.insert loR { lm with mul32Depth := 0, mulByParam := false }
+              | none => st2.env
+          | none => st2.env
+        { st2 with
+          env := env1.insert dst { range := IntRange.s32Full, isWideHi := true },
+          mulHiPairs := st2.mulHiPairs.insert pairKey }
+      -- 6. 32-bit narrowing multiplies (or low half of a 64-bit `mul_lo` + `mul_hi` pair)
       else if (op == "v_mul_lo_u32" || op == "v_mul_u32_u24" || op == "v_mul_i32_i24" ||
                op == "v_mad_u32_u24" || op == "v_mad_i32_i24" || op == "s_mul_i32") && ops.size ≥ 3 then
+        let isExactPairable := op == "v_mul_lo_u32" || op == "s_mul_i32"
+        let pairKey := canonMulPair ops[1]! ops[2]!
+        let alreadyHasHi := isExactPairable && st.mulHiPairs.contains pairKey
         let m2? := if (op == "v_mad_u32_u24" || op == "v_mad_i32_i24") && ops.size ≥ 4 then evalAmdOvOperand st.env ops[3]! else none
         match evalAmdOvOperand st.env ops[1]!, evalAmdOvOperand st.env ops[2]! with
         | some m0, some m1 =>
@@ -430,15 +451,17 @@ private def stepAmdOvInst (st : AmdOvState) (ins : RawAmdInst) : AmdOvState :=
             let params := match m2? with | some m2 => mergeAmdParams p01 m2.paramNames | none => p01
             let grid := m0.usesGrid || m1.usesGrid || (match m2? with | some m2 => m2.usesGrid | none => false)
             let mulP :=
-              m0.mulByParam || m1.mulByParam ||
-              ((!m0.paramNames.isEmpty && !isConstAmdMeta m1) || (!m1.paramNames.isEmpty && !isConstAmdMeta m0))
-            let depth := max m0.mul32Depth m1.mul32Depth + 1
+              if alreadyHasHi then false
+              else m0.mulByParam || m1.mulByParam ||
+                ((!m0.paramNames.isEmpty && !isConstAmdMeta m1) || (!m1.paramNames.isEmpty && !isConstAmdMeta m0))
+            let depth := if alreadyHasHi then 0 else max m0.mul32Depth m1.mul32Depth + 1
             let mRes : AmdOverflowMeta := {
               range := rng, paramNames := params, usesGrid := grid,
               mul32Depth := depth, mulByParam := mulP,
               srcPc := pc, srcOp := op
             }
-            { st with env := st.env.insert dst mRes }
+            let ml' := if isExactPairable && !alreadyHasHi then st.mulLoByPair.insert pairKey dst else st.mulLoByPair
+            { st with env := st.env.insert dst mRes, mulLoByPair := ml' }
         | _, _ => { st with env := st.env.erase dst }
       -- 7. Adds / subtracts (with carry tracking)
       else if (op == "v_add_co_u32" || op == "v_add_u32" || op == "v_add3_u32" ||

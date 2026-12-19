@@ -452,6 +452,39 @@ amd_safe_patterns:
     assert rc_ok == 0
     assert doc_ok["kernels"][0]["overflow_findings"] == []
 
+    # Safe LLVM 64x64 multiply lowering (HipKittens pattern):
+    # `s_mul_i32 s17, s28, s4` + `s_mul_hi_i32 s16, s28, s4` -> true 64-bit pair (s17, s16),
+    # then cross-term `s_mul_hi_u32 s21, s17, s30` + `s_mul_i32 s17, s17, s30` -> 0 findings!
+    amd_safe_64x64 = """\
+.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+.amdhsa_kernel amd_safe_64x64
+  .amdhsa_group_segment_fixed_size 0
+.end_amdhsa_kernel
+amd_safe_64x64:
+  s_load_dwordx2 s[12:13], s[0:1], 0x30
+  s_load_dwordx4 s[28:31], s[0:1], 0x40
+  s_mul_i32 s17, s28, s4
+  s_mul_hi_i32 s16, s28, s4
+  s_mul_i32 s20, s17, s31
+  s_mul_hi_u32 s21, s17, s30
+  s_add_i32 s20, s21, s20
+  s_mul_i32 s16, s16, s30
+  s_add_i32 s20, s20, s16
+  s_mul_i32 s17, s17, s30
+  s_add_u32 s16, s17, 0
+  s_addc_u32 s17, s20, 0
+  s_lshl_b64 s[16:17], s[16:17], 1
+  s_add_u32 s12, s12, s16
+  s_addc_u32 s13, s13, s17
+  v_mov_b32 v2, s12
+  v_mov_b32 v3, s13
+  global_load_dword v4, v[2:3], off
+  s_endpgm
+"""
+    rc_64, doc_64 = _run_amd_overflow(amd_safe_64x64, tmp_path, name="amd_safe_64x64.s")
+    assert rc_64 == 0
+    assert doc_64["kernels"][0]["overflow_findings"] == []
+
 
 # ---------------------------------------------------------------------------
 # Slice 4: --emit-cert Lean 4 kernel-checked certificates (PTX, SASS, AMDGPU)
