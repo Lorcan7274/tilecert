@@ -13,7 +13,7 @@ open TileCert.Hardware
 
 /-- Audit one parsed SASS function and produce bank-conflict, parametric, coalescing, and anti-pattern findings. -/
 def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal : Bool := false)
-    (checkOverflow : Bool := true) :
+    (checkOverflow : Bool := true) (checkLint : Bool := false) :
     SassKernelResult := Id.run do
   let mut instrs : Array SassInstr := #[]
   let mut labelToPc : Std.HashMap String Nat := {}
@@ -565,17 +565,18 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
     if hotMufuRcp64h > 0 && hotI2F > 0 && hotF2I > 0 then hotMufuRcp64h
     else if hotI2F > 0 && hotMufuRcp > 0 && hotF2I > 0 then hotMufuRcp
     else 0
-  let (nlCounts, nlWarns) := TileCert.Isa.finalizeNumericLint
-    isLegitFp64Name "`CALL`" hotCalls hotF32ToF64 hotFp64Alu hotF64ToF32
-    hotIntDivCnt s!"emulated integer div/rem sequence ({hotI2F} I2F, {hotMufuRcp64h + hotMufuRcp} MUFU.RCP*, {hotF2I} F2I)"
-    hotFp16Scalar hotFp16Packed "FP16/BF16 ALU ops (`HADD`/`HMUL`/`HFMA` or `.H0_H0` `H*2`) with 0 packed `H*2` ops"
-  warnings := warnings ++ nlWarns
-  stats := { stats with
-    hotNumericSlowpaths := nlCounts.hotNumericSlowpaths,
-    hotAccidentalFp64 := nlCounts.hotAccidentalFp64,
-    hotIntDivOps := nlCounts.hotIntDivOps,
-    hotFp16ScalarOps := nlCounts.hotFp16ScalarOps
-  }
+  if checkLint then
+    let (nlCounts, nlWarns) := TileCert.Isa.finalizeNumericLint
+      isLegitFp64Name "`CALL`" hotCalls hotF32ToF64 hotFp64Alu hotF64ToF32
+      hotIntDivCnt s!"emulated integer div/rem sequence ({hotI2F} I2F, {hotMufuRcp64h + hotMufuRcp} MUFU.RCP*, {hotF2I} F2I)"
+      hotFp16Scalar hotFp16Packed "FP16/BF16 ALU ops (`HADD`/`HMUL`/`HFMA` or `.H0_H0` `H*2`) with 0 packed `H*2` ops"
+    warnings := warnings ++ nlWarns
+    stats := { stats with
+      hotNumericSlowpaths := nlCounts.hotNumericSlowpaths,
+      hotAccidentalFp64 := nlCounts.hotAccidentalFp64,
+      hotIntDivOps := nlCounts.hotIntDivOps,
+      hotFp16ScalarOps := nlCounts.hotFp16ScalarOps
+    }
 
   let ovRes : OvAuditResult :=
     if checkOverflow then auditSassAddressOverflowFull instrs labelToPc else {}
@@ -603,11 +604,11 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
 /-- Audit all functions in a `cuobjdump --dump-sass` / `nvdisasm` text dump in parallel. -/
 def auditSassText (text : String) (archOverride : Option String := none)
     (checkGlobal : Bool := false) (checkOverflow : Bool := true)
-    (maxWorkers : Nat := 8) : Array SassKernelResult :=
+    (maxWorkers : Nat := 8) (checkLint : Bool := false) : Array SassKernelResult :=
   let funcs := splitSassFunctions text
   parallelMapBalanced funcs (fun (_, _, bodyLines) => bodyLines.size + 1) (fun (detectedArch, fnName, bodyLines) =>
     let arch := archOverride.getD detectedArch
-    auditSassFunction arch fnName bodyLines checkGlobal checkOverflow) maxWorkers
+    auditSassFunction arch fnName bodyLines checkGlobal checkOverflow checkLint) maxWorkers
 
 
 end TileCert.Isa

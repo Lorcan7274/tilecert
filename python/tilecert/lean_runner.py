@@ -114,6 +114,7 @@ def _run_lean_audit(
     first_party_only: bool = False,
     check_global: bool = False,
     check_overflow: bool = True,
+    lint: bool = False,
     threads: Optional[int] = None,
 ) -> Tuple[int, Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]:
     def build_flags(with_cert: bool) -> List[str]:
@@ -130,6 +131,8 @@ def _run_lean_audit(
             fl.append("--check-global")
         if not check_overflow and subcmd in ("audit-ptx", "audit-sass", "audit-amdgpu", "audit-ttgir"):
             fl.append("--no-check-overflow")
+        if lint and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
+            fl.append("--lint")
         if strict and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
             fl.append("--strict")
         if subcmd in ("audit-ptx", "audit-amdgpu"):

@@ -1866,11 +1866,14 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     (lines : Array String) (fileTable : Std.HashMap Nat String := {})
     (constArgs : List (String × Nat) := [])
     (alignedArgs : List (String × Nat) := [])
-    (checkOverflow : Bool := true) : AmdKernelResult := Id.run do
+    (checkOverflow : Bool := true)
+    (checkLint : Bool := false) : AmdKernelResult := Id.run do
   let instrs := lines.map parseAmdLine
   let loopInfo := computeLoopAnalysis instrs lines
   let (gDevecB, gDevecHotB, gDevecWarns) := detectAmdGlobalDevecBursts instrs loopInfo.depths
-  let (numSlow, accFp64, intDiv, fp16Devec, numWarns) := detectAmdNumericGuardrails name lines loopInfo.depths
+  let (numSlow, accFp64, intDiv, fp16Devec, numWarns) :=
+    if checkLint then detectAmdNumericGuardrails name lines loopInfo.depths
+    else (0, 0, 0, 0, #[])
   let ovRes : OvAuditResult :=
     if checkOverflow then auditAmdAddressOverflowFull lines fileTable constArgs else {}
   let ovFindings := ovRes.findings
@@ -2246,7 +2249,8 @@ def auditAmdAsmTextFiltered (text : String) (archOpt : Option AmdGpuArch := none
     (alignedArgs : List (String × Nat) := [])
     (firstPartyOnly : Bool := false)
     (checkOverflow : Bool := true)
-    (maxWorkers : Nat := 8) : Array AmdKernelResult × Nat :=
+    (maxWorkers : Nat := 8)
+    (checkLint : Bool := false) : Array AmdKernelResult × Nat :=
   let arch := archOpt.getD (detectAmdArch text)
   let lineArr := fastSplitLines text
   let fileTable := parseDwarfFileTable lineArr
@@ -2256,7 +2260,7 @@ def auditAmdAsmTextFiltered (text : String) (archOpt : Option AmdGpuArch := none
     else parsed
   let omitted := parsed.size - selected.size
   let res := parallelMapBalanced selected (fun (_, _, body) => body.size + 1) (fun (nm, m, body) =>
-    auditAmdKernelLines nm arch m body fileTable constArgs alignedArgs checkOverflow) maxWorkers
+    auditAmdKernelLines nm arch m body fileTable constArgs alignedArgs checkOverflow checkLint) maxWorkers
   (res, omitted)
 
 /-- Audit an entire AMDGPU `.s` or `llvm-objdump` text natively in Lean 4 (zero Python). -/

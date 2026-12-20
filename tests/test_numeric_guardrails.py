@@ -82,7 +82,17 @@ Function : fp32_accum_of_fp16_and_cold_call
 """
     )
 
-    r_json = _run_lean(["audit-sass", str(sass_file), "--json"])
+    # Default off in audit (no numeric lint warnings or counts without --lint)
+    r_def = _run_lean(["audit-sass", str(sass_file), "--json"])
+    assert r_def.returncode == 0, r_def.stderr
+    def_bad = {k["name"]: k for k in json.loads(r_def.stdout)["kernels"]}["bad_numeric_kernel"]
+    assert def_bad["stats"]["hot_numeric_slowpaths"] == 0
+    assert def_bad["stats"]["hot_accidental_fp64"] == 0
+    assert def_bad["stats"]["hot_int_div"] == 0
+    assert def_bad["stats"]["hot_fp16_scalar_ops"] == 0
+    assert not any(w.startswith(("NUMERIC-SLOWPATH", "ACCIDENTAL-FP64", "HOT-INT-DIV", "FP16-DEVEC")) for w in def_bad["warnings"])
+
+    r_json = _run_lean(["audit-sass", str(sass_file), "--lint", "--json"])
     assert r_json.returncode == 0, r_json.stderr
     doc = json.loads(r_json.stdout)
     ks = {k["name"]: k for k in doc["kernels"]}
@@ -118,7 +128,7 @@ Function : fp32_accum_of_fp16_and_cold_call
     assert clean["warnings"] == []
 
     # SARIF rule IDs
-    r_sarif = _run_lean(["audit-sass", str(sass_file), "--format", "sarif"])
+    r_sarif = _run_lean(["audit-sass", str(sass_file), "--lint", "--format", "sarif"])
     assert r_sarif.returncode == 0, r_sarif.stderr
     rules = {res["ruleId"] for res in json.loads(r_sarif.stdout)["runs"][0]["results"]}
     assert {
@@ -180,7 +190,17 @@ clean_amd_packed_and_double_f64:
 """
     )
 
-    r_json = _run_lean(["audit-amdgpu", str(asm_file), "--arch", "gfx950", "--json"])
+    # Default off without --lint
+    r_def = _run_lean(["audit-amdgpu", str(asm_file), "--arch", "gfx950", "--json"])
+    assert r_def.returncode == 0, r_def.stderr
+    def_bad = {k["name"]: k for k in json.loads(r_def.stdout)["kernels"]}["bad_amd_numeric"]
+    assert def_bad["hot_numeric_slowpaths"] == 0
+    assert def_bad["hot_accidental_fp64"] == 0
+    assert def_bad["hot_int_div"] == 0
+    assert def_bad["hot_fp16_scalar_ops"] == 0
+    assert not any(w.startswith(("NUMERIC-SLOWPATH", "ACCIDENTAL-FP64", "HOT-INT-DIV", "FP16-DEVEC")) for w in def_bad["warnings"])
+
+    r_json = _run_lean(["audit-amdgpu", str(asm_file), "--arch", "gfx950", "--lint", "--json"])
     assert r_json.returncode == 0, r_json.stderr
     ks = {k["name"]: k for k in json.loads(r_json.stdout)["kernels"]}
 
@@ -202,7 +222,7 @@ clean_amd_packed_and_double_f64:
     assert clean["hot_fp16_scalar_ops"] == 0
     assert clean["hot_numeric_slowpaths"] == 0
 
-    r_sarif = _run_lean(["audit-amdgpu", str(asm_file), "--arch", "gfx950", "--format", "sarif"])
+    r_sarif = _run_lean(["audit-amdgpu", str(asm_file), "--arch", "gfx950", "--lint", "--format", "sarif"])
     assert r_sarif.returncode == 0, r_sarif.stderr
     rules = {res["ruleId"] for res in json.loads(r_sarif.stdout)["runs"][0]["results"]}
     assert {
@@ -263,7 +283,13 @@ LOOP2:
 """
     )
 
-    r_json = _run_lean(["audit-ptx", str(ptx_file), "--arch", "sm_90a", "--json"])
+    # Default off without --lint
+    r_def = _run_lean(["audit-ptx", str(ptx_file), "--arch", "sm_90a", "--json"])
+    assert r_def.returncode == 0, r_def.stderr
+    def_bad = {k["name"]: k for k in json.loads(r_def.stdout)["kernels"]}["bad_ptx_numeric"]
+    assert not any(w.startswith(("ACCIDENTAL-FP64", "HOT-INT-DIV")) for w in def_bad["warnings"])
+
+    r_json = _run_lean(["audit-ptx", str(ptx_file), "--arch", "sm_90a", "--lint", "--json"])
     assert r_json.returncode == 0, r_json.stderr
     ks = {k["name"]: k for k in json.loads(r_json.stdout)["kernels"]}
 
@@ -278,7 +304,7 @@ LOOP2:
     legit = ks["legit_ptx_fp64"]
     assert not any(w.startswith(("ACCIDENTAL-FP64", "HOT-INT-DIV")) for w in legit["warnings"])
 
-    r_sarif = _run_lean(["audit-ptx", str(ptx_file), "--arch", "sm_90a", "--format", "sarif"])
+    r_sarif = _run_lean(["audit-ptx", str(ptx_file), "--arch", "sm_90a", "--lint", "--format", "sarif"])
     assert r_sarif.returncode == 0, r_sarif.stderr
     rules = {res["ruleId"] for res in json.loads(r_sarif.stdout)["runs"][0]["results"]}
     assert {"tilecert/accidental-fp64", "tilecert/hot-int-div"}.issubset(rules)
@@ -311,7 +337,7 @@ __global__ void clean_float_lit(float* out, const float* in, int n) {
     )
     sarif_out = tmp_path / "double_lit.sarif"
     r_cli = subprocess.run(
-        [*TILECERT_CLI, "audit", str(cu_file), "--arch", "sm_90a", "--compiler", "clang", "--sarif", str(sarif_out)],
+        [*TILECERT_CLI, "audit", str(cu_file), "--arch", "sm_90a", "--compiler", "clang", "--lint", "--sarif", str(sarif_out)],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
@@ -356,7 +382,7 @@ Function : packed_sm90_fp16_with_broadcast
     /*0080*/                   EXIT ;
 """
     )
-    r = _run_lean(["audit-sass", str(sass_file), "--arch", "sm_90a", "--json"])
+    r = _run_lean(["audit-sass", str(sass_file), "--arch", "sm_90a", "--lint", "--json"])
     assert r.returncode == 0, r.stderr
     ks = {k["name"]: k for k in json.loads(r.stdout)["kernels"]}
 
@@ -434,7 +460,7 @@ template __attribute__((global)) void legit_templated_kernel<double>(const doubl
     )
     if c.returncode != 0:
         pytest.skip(f"clang++ AMDGPU target unavailable: {c.stderr}")
-    r = _run_lean(["audit-amdgpu", str(asm_file), "--arch", "cdna3", "--json"])
+    r = _run_lean(["audit-amdgpu", str(asm_file), "--arch", "cdna3", "--lint", "--json"])
     assert r.returncode == 0, r.stderr
     ks = {k["name"]: k for k in json.loads(r.stdout)["kernels"]}
 
@@ -500,7 +526,7 @@ L0:
 }
 """
     )
-    r_b = _run_lean(["audit-ptx", str(before_ptx), "--arch", "sm_90a", "--json"])
+    r_b = _run_lean(["audit-ptx", str(before_ptx), "--arch", "sm_90a", "--lint", "--json"])
     assert r_b.returncode == 0, r_b.stderr
     bk = json.loads(r_b.stdout)["kernels"][0]
     assert bk["hot_int_div"] == 1
@@ -509,7 +535,7 @@ L0:
     assert bk["hot_numeric_slowpaths"] == 0
     assert any(w.startswith("FP16-DEVEC") for w in bk["warnings"])
 
-    r_sarif = _run_lean(["audit-ptx", str(before_ptx), "--arch", "sm_90a", "--format", "sarif"])
+    r_sarif = _run_lean(["audit-ptx", str(before_ptx), "--arch", "sm_90a", "--lint", "--format", "sarif"])
     assert r_sarif.returncode == 0
     rules = {res["ruleId"] for res in json.loads(r_sarif.stdout)["runs"][0]["results"]}
     assert {"tilecert/hot-int-div", "tilecert/fp16-devectorization"}.issubset(rules)

@@ -198,7 +198,7 @@ private def verifyExpr (expr : LayoutExpr) (arch : GpuArch) (elemBytesOpt : Opti
 private def tilecertVersion : String := "0.5.5"
 
 private def printUsage : IO Unit := do
-  IO.println s!"tilecert-lean {tilecertVersion} — Verified GPU Memory-Layout Auditor & Optimizer"
+  IO.println s!"tilecert-lean {tilecertVersion}: Verified GPU Memory-Layout Auditor & Optimizer"
   IO.println "Usage:"
   IO.println "  tilecert-lean --version | -V"
   IO.println "  tilecert-lean --help | -h"
@@ -213,9 +213,9 @@ private def printUsage : IO Unit := do
   IO.println "  tilecert-lean optimize [--layout \"<expr>\" | --rows R --cols C --elem-bytes E | --expr \"<sexpr>\" | --ptx-expr \"<sexpr>\"] [--arch sm80..sm121a|cdna3|cdna4|cdna3And4] [--width <w>] [--access-mode linear|col] [--name N] [--out-hpp F] [--out-lean F]"
   IO.println "  tilecert-lean check-parametric [--preset quack-uncapped|quack-capped | --swizzle-grid [--b-cap B --m-base M --s-min S --min-log-row L0 --max-log-row L1] | --grid-file F.json | --stride-param <name> [--elem-bytes E --align A]] [--arch sm90|sm100|cdna3|cdna4|cdna3And4] [--width <w>] [--access-pattern col|ldmatrix|transpose] [--name N] [--json] [--emit-cert F]"
   IO.println "  tilecert-lean optimize-parametric --kind <pad|swizzle|gf2> [--arch sm90|sm100|cdna3|cdna4|cdna3And4] [--width <w>] [--access-pattern col|ldmatrix|transpose] [--elem-bytes E] [--min-log-row L0] [--max-log-row L1] [--name N] [--emit-cert F] [--out-hpp F] [--json]"
-  IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
-  IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
-  IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-amdgpu <file.s> [--arch cdna3|cdna4|gfx942|gfx950] [--assume spec] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--lint] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--lint] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
+  IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--lint] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--strict] [--baseline B.json] [--no-check-overflow] [--suggest-fix] [--emit-cert Out.lean]"
 
 private def fastFindCollision2D (f : Nat → Nat → Nat) (rows cols : Nat) :
@@ -998,7 +998,7 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
   let workers ← resolveAuditWorkers o
-  let (rawKernels, omittedVendor) := auditAmdAsmTextFiltered text archOpt o.constArgs o.alignedArgs o.firstPartyOnly o.checkOverflow workers
+  let (rawKernels, omittedVendor) := auditAmdAsmTextFiltered text archOpt o.constArgs o.alignedArgs o.firstPartyOnly o.checkOverflow workers o.lint
   let kernels :=
     if !o.strictMode then rawKernels
     else rawKernels.map fun (k : AmdKernelResult) =>
@@ -1177,7 +1177,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
   let workers ← resolveAuditWorkers o
-  let (rawKernels, omittedVendor) := auditPtxTextFiltered text arch o.maxSites o.alignedArgs o.constArgs o.firstPartyOnly o.checkOverflow workers
+  let (rawKernels, omittedVendor) := auditPtxTextFiltered text arch o.maxSites o.alignedArgs o.constArgs o.firstPartyOnly o.checkOverflow workers o.lint
   let kernels :=
     if !o.strictMode then rawKernels
     else rawKernels.map fun (k : PtxKernelResult) =>
@@ -1336,7 +1336,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
   let workers ← resolveAuditWorkers o
-  let rawKernels := auditSassText text archOverride o.checkGlobal o.checkOverflow workers
+  let rawKernels := auditSassText text archOverride o.checkGlobal o.checkOverflow workers o.lint
   let kernels :=
     if o.firstPartyOnly then rawKernels.filter (fun k => !isVendorMangledKernel k.name)
     else rawKernels

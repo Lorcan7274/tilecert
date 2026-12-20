@@ -222,7 +222,7 @@ COLD_PATH:
     bra.uni MERGE_EXIT;
 }
 """
-    r_ok = _run_lean(["audit-ptx", "-", "--arch", "sm_90a", "--json"], ptx_clean)
+    r_ok = _run_lean(["audit-ptx", "-", "--arch", "sm_90a", "--lint", "--json"], ptx_clean)
     assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
     k_ok = json.loads(r_ok.stdout)["kernels"][0]
     assert k_ok["hot_int_div"] == 0, k_ok
@@ -230,7 +230,7 @@ COLD_PATH:
 
     # Moving the div.u32 inside REAL_LOOP MUST still be flagged
     ptx_hot = ptx_clean.replace("REAL_LOOP:\n", "REAL_LOOP:\n    div.u32 %r6, %r4, 7;\n")
-    r_hot = _run_lean(["audit-ptx", "-", "--arch", "sm_90a", "--json"], ptx_hot)
+    r_hot = _run_lean(["audit-ptx", "-", "--arch", "sm_90a", "--lint", "--json"], ptx_hot)
     assert r_hot.returncode == 0, r_hot.stdout + r_hot.stderr
     k_hot = json.loads(r_hot.stdout)["kernels"][0]
     assert k_hot["hot_int_div"] == 1, k_hot
@@ -257,7 +257,7 @@ def test_bug2_sass_cold_upward_jump_over_preheader_not_hot_int_div() -> None:
         /*00c0*/  IADD3 R8, R2, 0x1, RZ ;
         /*00d0*/  BRA 0x0030 ;
 """
-    r_ok = _run_lean(["audit-sass", "-", "--arch", "sm_120", "--json"], sass_clean)
+    r_ok = _run_lean(["audit-sass", "-", "--arch", "sm_120", "--lint", "--json"], sass_clean)
     assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
     k_ok = json.loads(r_ok.stdout)["kernels"][0]
     assert k_ok["hot_int_div"] == 0, k_ok
@@ -268,7 +268,7 @@ def test_bug2_sass_cold_upward_jump_over_preheader_not_hot_int_div() -> None:
         "/*0080*/  IADD3 R7, R7, 0x1, RZ ;",
         "/*0080*/  I2F.RP R9, R7 ;\n        /*0084*/  MUFU.RCP R10, R9 ;\n        /*0088*/  F2I.TRUNC R11, R10 ;\n        /*008c*/  IADD3 R7, R7, 0x1, RZ ;",
     )
-    r_hot = _run_lean(["audit-sass", "-", "--arch", "sm_120", "--json"], sass_hot)
+    r_hot = _run_lean(["audit-sass", "-", "--arch", "sm_120", "--lint", "--json"], sass_hot)
     assert r_hot.returncode == 0, r_hot.stdout + r_hot.stderr
     k_hot = json.loads(r_hot.stdout)["kernels"][0]
     assert k_hot["hot_int_div"] >= 1, k_hot
@@ -302,7 +302,7 @@ amd_preheader_div:
     .amdhsa_group_segment_fixed_size 0
 .end_amdhsa_kernel
 """
-    r_ok = _run_lean(["audit-amdgpu", "-", "--arch", "gfx942", "--json"], asm_clean)
+    r_ok = _run_lean(["audit-amdgpu", "-", "--arch", "gfx942", "--lint", "--json"], asm_clean)
     assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
     k_ok = json.loads(r_ok.stdout)["kernels"][0]
     assert k_ok["hot_int_div"] == 0, k_ok

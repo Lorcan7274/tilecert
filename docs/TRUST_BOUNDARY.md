@@ -19,7 +19,7 @@ Core theorems use standard Lean axioms (`{propext, Classical.choice, Quot.sound}
 | Parametric preconditions | Modular stride periodicity and `BitVec 32` parameter-sweep certificates | [Parametric.lean](../TileCert/Hardware/Parametric.lean) |
 | Descriptors & TMEM | TMA, 64-bit `wgmma`/`tcgen05` descriptors, Blackwell TMEM bounds, block-scaled layouts | [DescriptorModel.lean](../TileCert/Hardware/DescriptorModel.lean), [TmemModel.lean](../TileCert/Hardware/TmemModel.lean) |
 | Extracted address slices (`--emit-cert`) | `IntRange` 32-bit widening, shift-range, and non-zero divisor safety on the extracted `AddrIr` program | [OverflowSoundness.lean](../TileCert/Isa/OverflowSoundness.lean) |
-| Extracted barrier traces (`--emit-cert`) | Multi-warp SMEM initialization across full-CTA barriers on the extracted `BarrierOp` trace | [BarrierSoundness.lean](../TileCert/Isa/BarrierSoundness.lean) |
+| Extracted barrier traces (`--emit-cert`) | Multi-warp SMEM initialization and loop-carried SMEM/LDS WAR races across full-CTA barriers on extracted `BarrierOp` traces | [BarrierSoundness.lean](../TileCert/Isa/BarrierSoundness.lean) |
 | Triton `.ttgir` layouts | Shared/TMEM encoding validity and canonical col-0 `b128` bank-conflict freedom | [Ttgir.lean](../TileCert/Isa/Ttgir.lean) |
 
 ## Static ISA lints (not Lean proofs)
@@ -29,7 +29,7 @@ These are fast compiler-output checks and CI regression guardrails:
 - Parametric 32-bit address-offset overflow, shift-UB, and div-by-zero checks across PTX, SASS, AMDGPU, and TTGIR (disable with `--no-check-overflow`)
 - Hot-loop register spills (`LDL`/`STL`, `scratch_*`)
 - Contiguous narrow global loads/stores (`GLOBAL-DEVEC`) and `LDS.64` split loads
-- Hot-loop numeric traps (`NUMERIC-SLOWPATH`, `ACCIDENTAL-FP64`, `HOT-INT-DIV`, `FP16-DEVEC`)
+- Opt-in hot-loop ISA perf lints (`NUMERIC-SLOWPATH`, `ACCIDENTAL-FP64`, `HOT-INT-DIV`, `FP16-DEVEC`; off by default in `audit`, enable with `--lint`, on in `diff`)
 - `ptxas` fusion heuristics and `tilecert diff` vectorization diffs
 
 ## Unproved TCB & fail-closed behavior

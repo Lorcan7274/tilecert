@@ -250,6 +250,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
     g_ana.add_argument("--check-global", action="store_true", help="Report uncoalesced global memory accesses")
     g_ana.add_argument("--check-overflow", dest="check_overflow", action="store_true", default=True, help="Check address-sink 32-bit integer overflow, shift UB, and address div-by-zero (default: on)")
     g_ana.add_argument("--no-check-overflow", dest="check_overflow", action="store_false", help="Disable address-sink overflow / shift-UB / div-by-zero checks")
+    g_ana.add_argument("--lint", dest="lint", action="store_true", default=False, help="Enable opt-in heuristic ISA performance lints (ACCIDENTAL-FP64, HOT-INT-DIV, NUMERIC-SLOWPATH, FP16-DEVEC)")
     g_ana.add_argument("--strict", action="store_true", help="Fail on unverified/opaque memory sites")
     g_ana.add_argument("--assume", action="append", default=[], help="Symbolic assumption: name=val or name%%mod=0")
 
@@ -423,6 +424,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                     first_party_only=args.first_party_only,
                     check_global=args.check_global,
                     check_overflow=args.check_overflow,
+                    lint=args.lint,
                     threads=_threads_for_file(idx),
                 )
                 if j_obj is None:
@@ -899,11 +901,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"tilecert {__version__}")
         return 0
     if not argv or argv[0] in ("-h", "--help"):
-        print(f"TileCert v{__version__} — Lean 4 GPU memory-layout, bank-conflict, spill & numeric verifier")
+        print(f"TileCert v{__version__}: Lean 4 GPU memory-layout, bank-conflict, and descriptor verifier")
         print("\nUsage: tilecert <command> [options]")
         print("\nCore:")
         print("  audit     <files|dirs...>   Audit kernels, binaries & headers (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin, .so, .hsaco, .cuh)")
-        print("  diff      <before> <after>  Compare two kernels or binaries for bank-conflict, spill, vectorization & numeric regressions")
+        print("  diff      <before> <after>  Compare two kernels or binaries for bank-conflict, spill, vectorization & perf-lint regressions")
         print("  layout    <flags>           Verify CuTe layouts, TMA/SF descriptors & parametric swizzles")
         print("  optimize  <flags>           Synthesize & prove bank-conflict-free swizzle/padding layouts + C++20 headers")
         print("\nIntegrations:")

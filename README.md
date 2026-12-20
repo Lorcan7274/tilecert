@@ -102,7 +102,7 @@ Runtime-parameterized sites (`ld.param` in PTX, `c[0x0]` in SASS, `s_load_dword*
 
 ## Trust Boundary
 
-Lean 4 checks layout algebra, bank/LDS conflict freedom, parametric preconditions, descriptors/TMEM, and extracted address/barrier certificates (standard axioms only; zero `sorry`, `admit`, or `native_decide`). Static ISA lints (spills, FP64, hot int-div, de-vectorization, parametric overflow warnings) are heuristic guardrails, and the parsers/slicers/extractors sit in the unproved TCB. See [docs/TRUST_BOUNDARY.md](docs/TRUST_BOUNDARY.md) for the exact breakdown.
+Lean 4 checks layout algebra, bank/LDS conflict freedom, parametric preconditions, descriptors/TMEM, and extracted address/barrier certificates (standard axioms only; zero `sorry`, `admit`, or `native_decide`). Static memory guardrails (spills, `LDS.64` splits, de-vectorization, parametric overflow warnings) and opt-in `--lint` ISA perf checks (`ACCIDENTAL-FP64`, `HOT-INT-DIV`, `NUMERIC-SLOWPATH`, `FP16-DEVEC`) are heuristic, and the parsers/slicers/extractors sit in the unproved TCB. See [docs/TRUST_BOUNDARY.md](docs/TRUST_BOUNDARY.md) and [docs/SCOPE_AND_LANDSCAPE.md](docs/SCOPE_AND_LANDSCAPE.md) for the exact breakdown.
 
 ## Validation
 

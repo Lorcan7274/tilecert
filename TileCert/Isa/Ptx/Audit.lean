@@ -129,7 +129,8 @@ def smemLimitForArch (arch : String) : Nat :=
 /-- Audit one parsed NVPTX `.entry` kernel natively in Lean 4 (zero Python). -/
 def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     (maxSmemSites : Nat := 512) (alignedArgs : List (String × Nat) := [])
-    (constArgs : List (String × Nat) := []) (checkOverflow : Bool := true) : PtxKernelResult := Id.run do
+    (constArgs : List (String × Nat) := []) (checkOverflow : Bool := true)
+    (checkLint : Bool := false) : PtxKernelResult := Id.run do
   let smemLimit := smemLimitForArch arch
   let aLow := arch.toLower
   let isSm100 := hasSub aLow "100" || hasSub aLow "103"
@@ -489,45 +490,48 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
 
   -- CFG-aware SMEM symbolic slicing + Lean MaskedBankConflictFree + Bounds + Uninit-Read verification
   let cfg := buildPtxCfg k
-  -- Static PTX numeric lowering guardrails (delegated to TileCert.Isa.NumericLint)
-  let mut hasGlobalFp64 := TileCert.Isa.isLegitFp64KernelName k.name
-  let mut hotPtxF32ToF64 : Nat := 0
-  let mut hotPtxFp64Alu : Nat := 0
-  let mut hotPtxF64ToF32 : Nat := 0
+  -- Opt-in static PTX numeric lowering lints (delegated to TileCert.Isa.NumericLint, `--lint`)
   let mut hotPtxIntDiv : Nat := 0
-  let mut hotPtxFp16Scalar : Nat := 0
-  let mut hotPtxFp16Packed : Nat := 0
-  for pc in [0:k.insts.size] do
-    let ins := k.insts[pc]!
-    if ins.isLabel then continue
-    let op := ins.opcode
-    if (op.startsWith "ld.global" || op.startsWith "st.global") && op.endsWith ".f64" then
-      hasGlobalFp64 := true
-    let inLp := if pc < cfg.loopPcs.size then cfg.loopPcs[pc]! else false
-    if !inLp then continue
-    if op.startsWith "cvt." && op.endsWith ".f64.f32" then
-      hotPtxF32ToF64 := hotPtxF32ToF64 + 1
-    else if op.startsWith "cvt." && op.endsWith ".f32.f64" then
-      hotPtxF64ToF32 := hotPtxF64ToF32 + 1
-    else if (op.startsWith "add." || op.startsWith "sub." || op.startsWith "mul." ||
-             op.startsWith "fma." || op.startsWith "div.") && op.endsWith ".f64" then
-      hotPtxFp64Alu := hotPtxFp64Alu + 1
-    else if (op.startsWith "div." || op.startsWith "rem.") &&
-            (op.endsWith ".s32" || op.endsWith ".u32" || op.endsWith ".s64" || op.endsWith ".u64") then
-      hotPtxIntDiv := hotPtxIntDiv + 1
-    else if (op.startsWith "add." || op.startsWith "sub." || op.startsWith "mul." || op.startsWith "fma.") &&
-            (op.endsWith ".f16" || op.endsWith ".bf16") then
-      hotPtxFp16Scalar := hotPtxFp16Scalar + 1
-    else if (op.startsWith "add." || op.startsWith "sub." || op.startsWith "mul." || op.startsWith "fma.") &&
-            (op.endsWith ".f16x2" || op.endsWith ".bf16x2") then
-      hotPtxFp16Packed := hotPtxFp16Packed + 1
-  let (ptxNlCounts, ptxNlWarns) := TileCert.Isa.finalizeNumericLint
-    hasGlobalFp64 "" 0 hotPtxF32ToF64 hotPtxFp64Alu hotPtxF64ToF32
-    hotPtxIntDiv s!"{hotPtxIntDiv}x integer `div`/`rem` instruction(s)"
-    hotPtxFp16Scalar hotPtxFp16Packed "FP16/BF16 ALU ops (`.f16`/`.bf16`) with 0 packed `.f16x2`/`.bf16x2` ops"
-  warnings := warnings ++ ptxNlWarns
-  let ptxAccFp64Cnt := ptxNlCounts.hotAccidentalFp64
-  let ptxFp16DevecCnt := ptxNlCounts.hotFp16ScalarOps
+  let mut ptxAccFp64Cnt : Nat := 0
+  let mut ptxFp16DevecCnt : Nat := 0
+  if checkLint then
+    let mut hasGlobalFp64 := TileCert.Isa.isLegitFp64KernelName k.name
+    let mut hotPtxF32ToF64 : Nat := 0
+    let mut hotPtxFp64Alu : Nat := 0
+    let mut hotPtxF64ToF32 : Nat := 0
+    let mut hotPtxFp16Scalar : Nat := 0
+    let mut hotPtxFp16Packed : Nat := 0
+    for pc in [0:k.insts.size] do
+      let ins := k.insts[pc]!
+      if ins.isLabel then continue
+      let op := ins.opcode
+      if (op.startsWith "ld.global" || op.startsWith "st.global") && op.endsWith ".f64" then
+        hasGlobalFp64 := true
+      let inLp := if pc < cfg.loopPcs.size then cfg.loopPcs[pc]! else false
+      if !inLp then continue
+      if op.startsWith "cvt." && op.endsWith ".f64.f32" then
+        hotPtxF32ToF64 := hotPtxF32ToF64 + 1
+      else if op.startsWith "cvt." && op.endsWith ".f32.f64" then
+        hotPtxF64ToF32 := hotPtxF64ToF32 + 1
+      else if (op.startsWith "add." || op.startsWith "sub." || op.startsWith "mul." ||
+               op.startsWith "fma." || op.startsWith "div.") && op.endsWith ".f64" then
+        hotPtxFp64Alu := hotPtxFp64Alu + 1
+      else if (op.startsWith "div." || op.startsWith "rem.") &&
+              (op.endsWith ".s32" || op.endsWith ".u32" || op.endsWith ".s64" || op.endsWith ".u64") then
+        hotPtxIntDiv := hotPtxIntDiv + 1
+      else if (op.startsWith "add." || op.startsWith "sub." || op.startsWith "mul." || op.startsWith "fma.") &&
+              (op.endsWith ".f16" || op.endsWith ".bf16") then
+        hotPtxFp16Scalar := hotPtxFp16Scalar + 1
+      else if (op.startsWith "add." || op.startsWith "sub." || op.startsWith "mul." || op.startsWith "fma.") &&
+              (op.endsWith ".f16x2" || op.endsWith ".bf16x2") then
+        hotPtxFp16Packed := hotPtxFp16Packed + 1
+    let (ptxNlCounts, ptxNlWarns) := TileCert.Isa.finalizeNumericLint
+      hasGlobalFp64 "" 0 hotPtxF32ToF64 hotPtxFp64Alu hotPtxF64ToF32
+      hotPtxIntDiv s!"{hotPtxIntDiv}x integer `div`/`rem` instruction(s)"
+      hotPtxFp16Scalar hotPtxFp16Packed "FP16/BF16 ALU ops (`.f16`/`.bf16`) with 0 packed `.f16x2`/`.bf16x2` ops"
+    warnings := warnings ++ ptxNlWarns
+    ptxAccFp64Cnt := ptxNlCounts.hotAccidentalFp64
+    ptxFp16DevecCnt := ptxNlCounts.hotFp16ScalarOps
   let loopIvs := detectLoopIvs k cfg
   let mut allDefs : Std.HashMap String (Array Nat) := {}
   for pc in [0:k.insts.size] do
@@ -1816,7 +1820,8 @@ def auditPtxTextFiltered (ptx : String) (arch : String := "sm_100a") (maxSmemSit
     (constArgs : List (String × Nat) := [])
     (firstPartyOnly : Bool := false)
     (checkOverflow : Bool := true)
-    (maxWorkers : Nat := 8) :
+    (maxWorkers : Nat := 8)
+    (checkLint : Bool := false) :
     Array PtxKernelResult × Nat :=
   let (rawEntries, globalSmem, fileTable) := scanPtxRawEntries ptx
   let selected :=
@@ -1825,7 +1830,7 @@ def auditPtxTextFiltered (ptx : String) (arch : String := "sm_100a") (maxSmemSit
   let omitted := rawEntries.size - selected.size
   let res := parallelMapBalanced selected (fun (_, body) => body.size) (fun (nm, body) =>
     let k := parsePtxKernelBody nm body globalSmem fileTable
-    auditPtxKernel k arch maxSmemSites alignedArgs constArgs checkOverflow) maxWorkers
+    auditPtxKernel k arch maxSmemSites alignedArgs constArgs checkOverflow checkLint) maxWorkers
   (res, omitted)
 
 /-- Audit an entire NVPTX module natively in Lean 4 (zero Python). -/

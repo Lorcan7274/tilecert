@@ -223,6 +223,7 @@ structure AuditOpts where
   firstPartyOnly : Bool := false
   checkGlobal    : Bool := false
   checkOverflow  : Bool := true
+  lint           : Bool := false
   strictMode     : Bool := false
   suggestFix     : Bool := false
   certOut        : Option String := none
@@ -253,6 +254,8 @@ def parseAuditOpts (args : List String) (allowPtxFlags : Bool) : Except String A
     | "--check-global" :: tl => o := { o with checkGlobal := true }; rest := tl
     | "--check-overflow" :: tl => o := { o with checkOverflow := true }; rest := tl
     | "--no-check-overflow" :: tl => o := { o with checkOverflow := false }; rest := tl
+    | "--lint" :: tl => o := { o with lint := true }; rest := tl
+    | "--no-lint" :: tl => o := { o with lint := false }; rest := tl
     | "--strict" :: tl => o := { o with strictMode := true }; rest := tl
     | "--suggest-fix" :: tl => o := { o with suggestFix := true }; rest := tl
     | "--emit-cert" :: v :: tl => o := { o with certOut := some v }; rest := tl

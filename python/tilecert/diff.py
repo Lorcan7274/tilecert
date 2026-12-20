@@ -542,6 +542,7 @@ def _audit_single_for_compare(
         suggest_fix=False, hot_only=False, strict=False,
         assumes=[], cert_path=None, want_sarif=False,
         first_party_only=first_party_only,
+        lint=True,
         threads=threads,
     )
     if j_obj is None:
