@@ -973,6 +973,14 @@ private def cmdOptimize (args : List String) : IO UInt32 := do
           IO.eprintln "ERROR: optimize requires --layout, --expr/--ptx-expr, or --rows R --cols C"
           return 2
 
+private def resolveAuditWorkers (o : AuditOpts) : IO Nat := do
+  if o.threads > 0 then
+    return o.threads
+  if let some envStr ← IO.getEnv "TILECERT_THREADS" then
+    if let some n := envStr.trimAscii.toString.toNat? then
+      if n > 0 then return n
+  return 8
+
 private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
   let o ← match parseAuditOpts args false with
     | .ok o => pure o
@@ -989,7 +997,8 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
   let (defaultUri, text) ← match ← readAuditInputSafe o.filePath with
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-  let (rawKernels, omittedVendor) := auditAmdAsmTextFiltered text archOpt o.constArgs o.alignedArgs o.firstPartyOnly o.checkOverflow
+  let workers ← resolveAuditWorkers o
+  let (rawKernels, omittedVendor) := auditAmdAsmTextFiltered text archOpt o.constArgs o.alignedArgs o.firstPartyOnly o.checkOverflow workers
   let kernels :=
     if !o.strictMode then rawKernels
     else rawKernels.map fun (k : AmdKernelResult) =>
@@ -1167,7 +1176,8 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
   let (defaultUri, text) ← match ← readAuditInputSafe o.filePath with
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-  let (rawKernels, omittedVendor) := auditPtxTextFiltered text arch o.maxSites o.alignedArgs o.constArgs o.firstPartyOnly o.checkOverflow
+  let workers ← resolveAuditWorkers o
+  let (rawKernels, omittedVendor) := auditPtxTextFiltered text arch o.maxSites o.alignedArgs o.constArgs o.firstPartyOnly o.checkOverflow workers
   let kernels :=
     if !o.strictMode then rawKernels
     else rawKernels.map fun (k : PtxKernelResult) =>
@@ -1325,7 +1335,8 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
   let (srcName, text) ← match ← readAuditInputSafe o.filePath with
     | .ok pair => pure pair
     | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-  let rawKernels := auditSassText text archOverride o.checkGlobal o.checkOverflow
+  let workers ← resolveAuditWorkers o
+  let rawKernels := auditSassText text archOverride o.checkGlobal o.checkOverflow workers
   let kernels :=
     if o.firstPartyOnly then rawKernels.filter (fun k => !isVendorMangledKernel k.name)
     else rawKernels

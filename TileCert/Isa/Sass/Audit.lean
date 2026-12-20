@@ -600,15 +600,14 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
     addrIrCertStatus := ovRes.addrIrCertStatus
   }
 
-/-- Audit all functions in a `cuobjdump --dump-sass` / `nvdisasm` text dump. -/
+/-- Audit all functions in a `cuobjdump --dump-sass` / `nvdisasm` text dump in parallel. -/
 def auditSassText (text : String) (archOverride : Option String := none)
-    (checkGlobal : Bool := false) (checkOverflow : Bool := true) : Array SassKernelResult := Id.run do
+    (checkGlobal : Bool := false) (checkOverflow : Bool := true)
+    (maxWorkers : Nat := 8) : Array SassKernelResult :=
   let funcs := splitSassFunctions text
-  let mut out : Array SassKernelResult := #[]
-  for (detectedArch, fnName, bodyLines) in funcs do
+  parallelMapBalanced funcs (fun (_, _, bodyLines) => bodyLines.size + 1) (fun (detectedArch, fnName, bodyLines) =>
     let arch := archOverride.getD detectedArch
-    out := out.push (auditSassFunction arch fnName bodyLines checkGlobal checkOverflow)
-  return out
+    auditSassFunction arch fnName bodyLines checkGlobal checkOverflow) maxWorkers
 
 
 end TileCert.Isa

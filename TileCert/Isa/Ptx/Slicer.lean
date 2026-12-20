@@ -838,9 +838,9 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
     let u := UInt32.ofNat ((iv % (0x100000000 : Int)).toNat)
     return some (Array.replicate 32 u)
   if t == "%tid.x" then
-    return some ((Array.range 32).map fun l => UInt32.ofNat (warpIdx * 32 + l))
+    return some (mapLanes32 fun l => UInt32.ofNat (warpIdx * 32 + l))
   if t == "%laneid" then
-    return some ((Array.range 32).map UInt32.ofNat)
+    return some (mapLanes32 UInt32.ofNat)
   if t == "%warpid" then
     return some (Array.replicate 32 (UInt32.ofNat warpIdx))
   if t == "%tid.y" || t == "%tid.z" then
@@ -870,7 +870,7 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
               else some (Array.replicate 32 (UInt32.ofNat 0x1f))
             match ev si.srcs[0]!, ev si.srcs[1]!, clampOpt with
             | some vsrc, some voff, some vcl =>
-                return some ((Array.range 32).map (fun i =>
+                return some (mapLanes32 (fun i =>
                   let srcL := evalPtxShflLane mode i voff[i]!.toNat vcl[i]!.toNat
                   vsrc[srcL % 32]!))
             | _, _, _ => return none
@@ -899,7 +899,7 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
             if srcElems.size == 2 && dop.endsWith "32" then
               match ev srcElems[0]!, ev srcElems[1]! with
               | some vlo, some vhi =>
-                  return some ((Array.range 32).map fun i =>
+                  return some (mapLanes32 fun i =>
                     evalPtxUnOp .zext16 vlo[i]! ||| (evalPtxUnOp .zext16 vhi[i]! <<< 16))
               | _, _ => return none
             else return none
@@ -918,7 +918,7 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
       | some va, some vb =>
           let okDiv := (bOp != .div && bOp != .rem) || vb.all (fun x => x != 0)
           if okDiv then
-            return some ((Array.range 32).map (fun i => evalPtxBinOp bOp va[i]! vb[i]!))
+            return some (mapLanes32 (fun i => evalPtxBinOp bOp va[i]! vb[i]!))
           else return none
       | _, _ => return none
     else return none
@@ -931,18 +931,18 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
           else if dop.startsWith "mad.hi.s" then .mulHiS
           else if dop.startsWith "mad.hi." then .mulHiU
           else .mul
-        return some ((Array.range 32).map (fun i => evalPtxBinOp mulOp va[i]! vb[i]! + vc[i]!))
+        return some (mapLanes32 (fun i => evalPtxBinOp mulOp va[i]! vb[i]! + vc[i]!))
     | _, _, _ => return none
   else if let some uOp := ptxUnOpOf? dop then
     if si.srcs.size ≥ 1 then
       match ev si.srcs[0]! with
-      | some va => return some ((Array.range 32).map (fun i => evalPtxUnOp uOp va[i]!))
+      | some va => return some (mapLanes32 (fun i => evalPtxUnOp uOp va[i]!))
       | none => return none
     else return none
   else if isDefaultPrmt dop && si.srcs.size ≥ 3 then
     match ev si.srcs[0]!, ev si.srcs[1]!, ev si.srcs[2]! with
     | some va, some vb, some vs =>
-        return some ((Array.range 32).map (fun i => evalPtxPrmt va[i]! vb[i]! vs[i]!))
+        return some (mapLanes32 (fun i => evalPtxPrmt va[i]! vb[i]! vs[i]!))
     | _, _, _ => return none
   else if let some mode := ptxShflModeOf? dop then
     if si.srcs.size ≥ 2 then
@@ -951,7 +951,7 @@ partial def sliceLocalVal32 (k : ParsedPtxKernel) (cfg : PtxCfg)
         else some (Array.replicate 32 (UInt32.ofNat 0x1f))
       match ev si.srcs[0]!, ev si.srcs[1]!, clampOpt with
       | some vsrc, some voff, some vcl =>
-          return some ((Array.range 32).map (fun i =>
+          return some (mapLanes32 (fun i =>
             let srcL := evalPtxShflLane mode i voff[i]!.toNat vcl[i]!.toNat
             vsrc[srcL % 32]!))
       | _, _, _ => return none

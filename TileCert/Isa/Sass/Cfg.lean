@@ -54,6 +54,13 @@ private def isLeadingPcDirective (t : String) : Bool :=
   | _ :: rest :: _ => (trimStr rest).startsWith "."
   | _ => false
 
+/-- Fast zero-allocation check for a leading `/*` (SASS `/*pc*/` instruction line) after whitespace. -/
+@[inline] private def isSassPcCommentLine (s : String) : Bool := Id.run do
+  let n := s.utf8ByteSize
+  let mut i := 0
+  while i < n && isAsciiWs (fastByteAt s i) do i := i + 1
+  return i + 1 < n && fastByteAt s i == 47 && fastByteAt s (i + 1) == 42
+
 /-- Split a `cuobjdump --dump-sass` / `nvdisasm` dump into `(arch, funcName, lines)`. -/
 def splitSassFunctions (text : String) : Array (String × String × Array String) := Id.run do
   let rawLines := fastSplitLines text
@@ -64,6 +71,13 @@ def splitSassFunctions (text : String) : Array (String × String × Array String
   let mut curBody : Array String := #[]
   let mut out : Array (String × String × Array String) := #[]
   for ln in rawLines do
+    if curName.isSome && isSassPcCommentLine ln then
+      curBody := curBody.push ln
+      continue
+    let b0 := firstNonWsByte ln
+    if b0 == 0 then
+      if curName.isSome then curBody := curBody.push ln
+      continue
     let t := trimStr ln
     if fastHasSub t "arch = sm_" then
       let parts := t.splitOn "arch = "

@@ -17,7 +17,7 @@ from tilecert.binaries import (
     _extract_sass_smem_ops,
     _unpack_binary,
 )
-from tilecert.lean_runner import _find_lean_cli, _lean_cli_missing_msg, _run_lean_audit
+from tilecert.lean_runner import _find_lean_cli, _lean_cli_missing_msg, _run_lean_audit, available_cpus
 from tilecert.render import _is_parametric_always_conflict
 from tilecert.toolchain import (
     _detect_ptx_arch,
@@ -482,6 +482,7 @@ def _audit_single_for_compare(
     first_party_only: bool = False,
     includes: Optional[List[str]] = None,
     defines: Optional[List[str]] = None,
+    threads: Optional[int] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not os.path.isfile(fpath):
         return None, f"file not found: {fpath}"
@@ -541,6 +542,7 @@ def _audit_single_for_compare(
         suggest_fix=False, hot_only=False, strict=False,
         assumes=[], cert_path=None, want_sarif=False,
         first_party_only=first_party_only,
+        threads=threads,
     )
     if j_obj is None:
         return None, f"tilecert-lean exited {rc}: {stderr_txt}"
@@ -573,17 +575,20 @@ def cmd_diff(argv: List[str]) -> int:
         print(_lean_cli_missing_msg(), file=sys.stderr)
         return 2
 
+    diff_threads = max(1, available_cpus() // 2)
     with tempfile.TemporaryDirectory(prefix="tilecert_cmp_") as tmpdir:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             fb = pool.submit(
                 _audit_single_for_compare,
                 args.before, args.arch, lean_cli or "", tmpdir, "before",
                 first_party_only=args.first_party_only, includes=args.include, defines=args.define,
+                threads=diff_threads,
             )
             fa = pool.submit(
                 _audit_single_for_compare,
                 args.after, args.arch, lean_cli or "", tmpdir, "after",
                 first_party_only=args.first_party_only, includes=args.include, defines=args.define,
+                threads=diff_threads,
             )
             b_doc, b_err = fb.result()
             a_doc, a_err = fa.result()

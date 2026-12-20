@@ -1201,6 +1201,8 @@ structure AmdJoinSnap where
   scc?       : Option Bool := none
   vSym       : Array (Option (AmdSymExpr × Nat)) := #[]
   sSym       : Array (Option (AmdSymExpr × Nat)) := #[]
+  vVer       : Array UInt64 := #[]
+  sVer       : Array UInt64 := #[]
 
 def joinSymArrays (snaps : Array (Array (Option (AmdSymExpr × Nat)))) (sz : Nat) :
     Array (Option (AmdSymExpr × Nat)) := Id.run do
@@ -1227,42 +1229,62 @@ def joinRegArrays
     (alignSnaps : Array (Array Bool))
     (ivSnaps : Array (Array (List (Nat × Nat))))
     (stSnaps : Array (Array (Option (Nat × Nat))))
+    (verSnaps : Array (Array UInt64))
     (sz : Nat) :
-    Array (Option (Array UInt32)) × Array Bool × Array (List (Nat × Nat)) × Array (Option (Nat × Nat)) := Id.run do
+    Array (Option (Array UInt32)) × Array Bool × Array (List (Nat × Nat)) × Array (Option (Nat × Nat)) × Array UInt64 := Id.run do
   let mut outRegs : Array (Option (Array UInt32)) := Array.replicate sz none
   let mut outAl   : Array Bool := Array.replicate sz false
   let mut outIvs  : Array (List (Nat × Nat)) := Array.replicate sz []
   let mut outSt   : Array (Option (Nat × Nat)) := Array.replicate sz none
+  let mut outVer  : Array UInt64 := Array.replicate sz 0
   if snaps.isEmpty then
-    return (outRegs, outAl, outIvs, outSt)
+    return (outRegs, outAl, outIvs, outSt, outVer)
+  let s0 := snaps[0]!
+  let hasVers := verSnaps.size == snaps.size && !verSnaps[0]!.isEmpty
   for i in [0:sz] do
     let first? : Option (Array UInt32) :=
-      if i < snaps[0]!.size then snaps[0]![i]! else none
+      if i < s0.size then s0[i]! else none
     match first? with
     | none => pure ()
     | some firstArr =>
+        let v0 : UInt64 := if hasVers && i < verSnaps[0]!.size then verSnaps[0]![i]! else 0
         let mut allEq := true
+        let mut allSameVer := (v0 != 0)
         for k in [1:snaps.size] do
-          let other? : Option (Array UInt32) :=
-            if i < snaps[k]!.size then snaps[k]![i]! else none
-          match other? with
-          | some arr => if arr != firstArr then allEq := false
-          | none => allEq := false
+          let vk : UInt64 := if hasVers && i < verSnaps[k]!.size then verSnaps[k]![i]! else 0
+          if allSameVer && vk == v0 then
+            pure ()
+          else
+            allSameVer := false
+            let other? : Option (Array UInt32) :=
+              if i < snaps[k]!.size then snaps[k]![i]! else none
+            match other? with
+            | some arr =>
+                if arr != firstArr then
+                  allEq := false
+                  break
+            | none =>
+                allEq := false
+                break
         if allEq then
           outRegs := outRegs.set! i (some firstArr)
+          if allSameVer then outVer := outVer.set! i v0
           let al := alignSnaps.any fun a => if i < a.size then a[i]! else false
-          outAl := outAl.set! i al
+          if al then outAl := outAl.set! i true
           let mut mergedIvs : List (Nat × Nat) := []
           for ivA in ivSnaps do
             if i < ivA.size then
-              mergedIvs := mergeIvList mergedIvs ivA[i]!
-          outIvs := outIvs.set! i mergedIvs
+              let ivs := ivA[i]!
+              if !ivs.isEmpty then
+                mergedIvs := mergeIvList mergedIvs ivs
+          if !mergedIvs.isEmpty then outIvs := outIvs.set! i mergedIvs
           let firstSt : Option (Nat × Nat) :=
             if !stSnaps.isEmpty && i < stSnaps[0]!.size then stSnaps[0]![i]! else none
-          let stAgree := stSnaps.all fun stA =>
-            (if i < stA.size then stA[i]! else none) == firstSt
-          outSt := outSt.set! i (if stAgree then firstSt else none)
-  return (outRegs, outAl, outIvs, outSt)
+          if firstSt.isSome then
+            let stAgree := stSnaps.all fun stA =>
+              (if i < stA.size then stA[i]! else none) == firstSt
+            if stAgree then outSt := outSt.set! i firstSt
+  return (outRegs, outAl, outIvs, outSt, outVer)
 
 def joinMaskMaps (maps : Array (Std.HashMap String Nat)) : Std.HashMap String Nat := Id.run do
   if h : 0 < maps.size then
@@ -1335,13 +1357,34 @@ def syncSgprPairSregs (sregs : Array (Option (Array UInt32))) (dstTok : String)
       else sregs
   | _ => sregs
 
+def syncSgprPairSregsVer (sregs : Array (Option (Array UInt32))) (sVer : Array UInt64)
+    (regVer : UInt64) (dstTok : String) (m? : Option Nat) :
+    Array (Option (Array UInt32)) × Array UInt64 × UInt64 :=
+  match parseRegRange? dstTok with
+  | some ⟨.sgpr, lo, hi⟩ =>
+      if hi == lo + 1 && hi < sregs.size then
+        let v1 := regVer
+        let v2 := regVer + 1
+        let sVer' := (sVer.set! lo v1).set! hi v2
+        match m? with
+        | some m =>
+            let loArr := Array.replicate 64 (UInt32.ofNat (m &&& 0xFFFFFFFF))
+            let hiArr := Array.replicate 64 (UInt32.ofNat ((m >>> 32) &&& 0xFFFFFFFF))
+            ((sregs.set! lo (some loArr)).set! hi (some hiArr), sVer', regVer + 2)
+        | none =>
+            ((sregs.set! lo none).set! hi none, sVer', regVer + 2)
+      else (sregs, sVer, regVer)
+  | _ => (sregs, sVer, regVer)
+
 def joinSnaps (snaps : Array AmdJoinSnap) : AmdJoinSnap :=
-  let (vregs, vAl, vIvs, vSt) := joinRegArrays
+  if h1 : snaps.size = 1 then snaps[0]'(by omega)
+  else
+  let (vregs, vAl, vIvs, vSt, vVerJ) := joinRegArrays
     (snaps.map (·.vregs)) (snaps.map (·.vAligned))
-    (snaps.map (·.vIvStrides)) (snaps.map (·.vStage)) 256
-  let (sregs, sAl, sIvs, sSt) := joinRegArrays
+    (snaps.map (·.vIvStrides)) (snaps.map (·.vStage)) (snaps.map (·.vVer)) 256
+  let (sregs, sAl, sIvs, sSt, sVerJ) := joinRegArrays
     (snaps.map (·.sregs)) (snaps.map (·.sAligned))
-    (snaps.map (·.sIvStrides)) (snaps.map (·.sStage)) 128
+    (snaps.map (·.sIvStrides)) (snaps.map (·.sStage)) (snaps.map (·.sVer)) 128
   let em :=
     if snaps.isEmpty then fullWaveMask64
     else snaps.foldl (fun acc s => acc ||| s.execMask) 0
@@ -1360,6 +1403,7 @@ def joinSnaps (snaps : Array AmdJoinSnap) : AmdJoinSnap :=
     vIvStrides := vIvs, sIvStrides := sIvs,
     vStage := vSt, sStage := sSt,
     execMask := em, sgprMasks := sgprM, savedExec := savedE, laneSpills := spills, scc? := sccJoined,
-    vSym := vSymJ, sSym := sSymJ }
+    vSym := vSymJ, sSym := sSymJ,
+    vVer := vVerJ, sVer := sVerJ }
 
 end TileCert.Isa

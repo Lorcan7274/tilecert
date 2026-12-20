@@ -58,6 +58,7 @@ from tilecert.lean_runner import (
     _resolve_repo_root as _resolve_repo_root,
     _run_lean_audit as _run_lean_audit,
     _split_eq_flags as _split_eq_flags,
+    available_cpus as available_cpus,
     main_lean_proxy as main_lean_proxy,
 )
 from tilecert.render import (
@@ -303,6 +304,28 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
     sarif_docs: List[Tuple[Dict[str, Any], str]] = []
     total_err = total_conf = total_fixes = compile_errors = 0
 
+    def _file_size_safe(p: str) -> int:
+        try:
+            return os.path.getsize(p)
+        except OSError:
+            return 0
+
+    file_sizes = [_file_size_safe(p) for p in files]
+    total_file_bytes = max(1, sum(file_sizes))
+    cpus = available_cpus()
+    max_jobs = args.jobs if args.jobs > 0 else min(4, cpus)
+    active_jobs = min(max_jobs, max(1, len(files)))
+    base_lean_threads = max(1, cpus // active_jobs)
+
+    def _threads_for_file(idx: int) -> int:
+        if active_jobs <= 1:
+            return cpus
+        sz = file_sizes[idx]
+        if sz >= 2 * 1024 * 1024:
+            prop = (cpus * sz + total_file_bytes - 1) // total_file_bytes
+            return min(cpus, max(base_lean_threads, prop))
+        return base_lean_threads
+
     with tempfile.TemporaryDirectory(prefix="tilecert_audit_") as tmpdir:
         def _process_one_file(idx: int, fpath: str):
             low = fpath.lower()
@@ -400,6 +423,7 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                     first_party_only=args.first_party_only,
                     check_global=args.check_global,
                     check_overflow=args.check_overflow,
+                    threads=_threads_for_file(idx),
                 )
                 if j_obj is None:
                     msg = f"tilecert-lean exited {rc}: {stderr_txt}"
@@ -421,18 +445,12 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                 file_print.append(("audit_res", (fpath, subcmd, j_obj, cert_out)))
             return file_json, file_sarif, file_stderr, file_print, file_compile_errors
 
-        max_jobs = args.jobs if args.jobs > 0 else min(4, os.cpu_count() or 1)
-        if len(files) > 1 and max_jobs > 1:
+        if len(files) > 1 and active_jobs > 1:
             ordered_results: List[Any] = [None] * len(files)
             # Schedule largest files first (LPT) so tail latency approaches the single largest file,
             # while still writing results into `ordered_results[idx]` for deterministic output order.
-            def _file_size_safe(p: str) -> int:
-                try:
-                    return os.path.getsize(p)
-                except OSError:
-                    return 0
-            submit_order = sorted(range(len(files)), key=lambda i: _file_size_safe(files[i]), reverse=True)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_jobs, len(files))) as pool:
+            submit_order = sorted(range(len(files)), key=lambda i: file_sizes[i], reverse=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=active_jobs) as pool:
                 fut_map = {pool.submit(_process_one_file, idx, files[idx]): idx for idx in submit_order}
                 for fut in concurrent.futures.as_completed(fut_map):
                     ordered_results[fut_map[fut]] = fut.result()

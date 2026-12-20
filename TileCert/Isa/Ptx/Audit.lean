@@ -1111,8 +1111,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
 
       let bcf := worstWay ≤ 1
       let addrs0 : Array Nat :=
-        if hasExtraIv then (Array.range 32).map (fun l => expr.evalMulti l #[] 0)
-        else (Array.range 32).map (fun l => expr.eval l 0 0 0)
+        if hasExtraIv then mapLanes32 (fun l => expr.evalMulti l #[] 0)
+        else mapLanes32 (fun l => expr.eval l 0 0 0)
       if bcf then sitesBcf := sitesBcf + 1
       else
         sitesConf := sitesConf + 1
@@ -1326,7 +1326,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   match analysis.goodResidues.head? with
                   | some r0 =>
                       let p0 := r0 + analysis.modulus
-                      some (p0, (Array.range 32).map fun l => expr.evalWithParam pv p0 l 0)
+                      some (p0, mapLanes32 fun l => expr.evalWithParam pv p0 l 0)
                   | none => none
                 parametricSites := parametricSites.push {
                   pc := pcI, opcode := op, accessBytes := ab, accessWidth := w,
@@ -1815,16 +1815,17 @@ def auditPtxTextFiltered (ptx : String) (arch : String := "sm_100a") (maxSmemSit
     (alignedArgs : List (String × Nat) := [])
     (constArgs : List (String × Nat) := [])
     (firstPartyOnly : Bool := false)
-    (checkOverflow : Bool := true) :
+    (checkOverflow : Bool := true)
+    (maxWorkers : Nat := 8) :
     Array PtxKernelResult × Nat :=
   let (rawEntries, globalSmem, fileTable) := scanPtxRawEntries ptx
   let selected :=
     if firstPartyOnly then rawEntries.filter (fun (nm, _) => !isVendorMangledKernel nm)
     else rawEntries
   let omitted := rawEntries.size - selected.size
-  let res := parallelMapBalanced selected (fun (_, body) => body.size) fun (nm, body) =>
+  let res := parallelMapBalanced selected (fun (_, body) => body.size) (fun (nm, body) =>
     let k := parsePtxKernelBody nm body globalSmem fileTable
-    auditPtxKernel k arch maxSmemSites alignedArgs constArgs checkOverflow
+    auditPtxKernel k arch maxSmemSites alignedArgs constArgs checkOverflow) maxWorkers
   (res, omitted)
 
 /-- Audit an entire NVPTX module natively in Lean 4 (zero Python). -/

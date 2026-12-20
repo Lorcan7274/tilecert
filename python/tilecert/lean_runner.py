@@ -25,6 +25,17 @@ BUNDLED_LEAN_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin
 LEAN_CLI = os.path.join(REPO_ROOT, ".lake", "build", "bin", "tilecert-lean")
 
 
+def available_cpus() -> int:
+    """Return usable CPU count respecting Linux affinity masks / cgroups (`taskset`, Docker, CI)."""
+    try:
+        aff = os.sched_getaffinity(0)
+        if aff:
+            return max(1, len(aff))
+    except (AttributeError, OSError):
+        pass
+    return max(1, os.cpu_count() or 4)
+
+
 def _is_executable_file(path: Optional[str]) -> bool:
     return bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
 
@@ -103,6 +114,7 @@ def _run_lean_audit(
     first_party_only: bool = False,
     check_global: bool = False,
     check_overflow: bool = True,
+    threads: Optional[int] = None,
 ) -> Tuple[int, Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]:
     def build_flags(with_cert: bool) -> List[str]:
         fl: List[str] = [artifact_path]
@@ -123,6 +135,8 @@ def _run_lean_audit(
         if subcmd in ("audit-ptx", "audit-amdgpu"):
             for a in assumes:
                 fl += ["--assume", a]
+        if threads and threads > 0 and subcmd in ("audit-ptx", "audit-amdgpu", "audit-sass"):
+            fl += ["--threads", str(threads)]
         if with_cert and cert_path:
             fl += ["--emit-cert", cert_path]
         return fl

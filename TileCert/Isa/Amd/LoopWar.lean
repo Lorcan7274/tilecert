@@ -250,6 +250,103 @@ private def fmtAmdSiteLoc (s : AmdSiteResult) : String :=
   | some sf, some sl => s!"{sf}:{sl}"
   | _, _ => s!"pc={s.pc}"
 
+/-- Fast static CFG pre-check: returns `true` iff at least one natural loop in `loopInfo`
+    contains an `s_barrier` (without split-barrier `s_barrier_signal`/`s_sendmsg`) AND has
+    at least one unbarriered header LDS write (`ds_write*`/`buffer_load_* lds`) AND at least
+    one unbarriered tail LDS read (`ds_read*`). Avoids running a Wave-1 simulation on kernels
+    whose loops already have trailing/guarded barriers. -/
+def hasAmdLoopWarCandidate (metaInfo : AmdKernelMeta) (lines : Array String)
+    (instrs : Array AmdInstr) (loopInfo : LoopAnalysis) : Bool := Id.run do
+  if let some maxWg := metaInfo.maxFlatWorkgroupSize then
+    if maxWg ≤ metaInfo.wavefrontSize then return false
+  if loopInfo.loopHdrs.isEmpty || loopInfo.blkStart.isEmpty then return false
+  let numBbs := loopInfo.blkStart.size
+  for (hdrBb, backBbs) in loopInfo.loopHdrs.toList do
+    if hdrBb ≥ numBbs then continue
+    let loopBbs := computeAmdLoopBodyBbs loopInfo.preds hdrBb backBbs
+    let mut barBbs : Array Nat := #[]
+    let mut hasCustomSync := false
+    for bb in loopBbs.toList do
+      if bb < numBbs then
+        let mut bbHasBar := false
+        for pc in [loopInfo.blkStart[bb]! : loopInfo.blkEnd[bb]!] do
+          if pc < lines.size then
+            if isBarrierLine lines[pc]! then bbHasBar := true
+            if isCustomSyncLine lines[pc]! then hasCustomSync := true
+        if bbHasBar then barBbs := barBbs.push bb
+    if barBbs.isEmpty || hasCustomSync then continue
+
+    let mut afterBarBbs : Std.HashSet Nat := {}
+    let mut qAb : Array Nat := #[]
+    for b in barBbs do
+      for su in loopInfo.succs[b]! do
+        if loopBbs.contains su && su != hdrBb && !afterBarBbs.contains su then
+          afterBarBbs := afterBarBbs.insert su; qAb := qAb.push su
+    while !qAb.isEmpty do
+      let u := qAb[qAb.size - 1]!; qAb := qAb.pop
+      if u < numBbs then
+        for su in loopInfo.succs[u]! do
+          if loopBbs.contains su && su != hdrBb && !afterBarBbs.contains su then
+            afterBarBbs := afterBarBbs.insert su; qAb := qAb.push su
+
+    let mut hasPreW := false
+    let mut fwdVis : Std.HashSet Nat := ({} : Std.HashSet Nat).insert hdrBb
+    let mut fwdQ : Array Nat := #[hdrBb]
+    while !fwdQ.isEmpty && !hasPreW do
+      let bb := fwdQ[fwdQ.size - 1]!; fwdQ := fwdQ.pop
+      if bb ≥ numBbs then continue
+      let mut hitBar := false
+      for pc in [loopInfo.blkStart[bb]! : loopInfo.blkEnd[bb]!] do
+        if pc < lines.size && isBarrierLine lines[pc]! then hitBar := true; break
+        if !afterBarBbs.contains bb && pc < instrs.size then
+          match instrs[pc]! with
+          | .dsMem _ _ .store _ _ _ | .bufferLoadLds => hasPreW := true; break
+          | _ => pure ()
+      if !hitBar && !hasPreW then
+        for su in loopInfo.succs[bb]! do
+          if loopBbs.contains su && su != hdrBb && !fwdVis.contains su then
+            fwdVis := fwdVis.insert su; fwdQ := fwdQ.push su
+    if !hasPreW then continue
+
+    let mut beforeBarBbs : Std.HashSet Nat := {}
+    let mut qBb : Array Nat := #[]
+    for b in barBbs do
+      if b != hdrBb then
+        for pr in loopInfo.preds[b]! do
+          if loopBbs.contains pr && !beforeBarBbs.contains pr then
+            beforeBarBbs := beforeBarBbs.insert pr; qBb := qBb.push pr
+    while !qBb.isEmpty do
+      let u := qBb[qBb.size - 1]!; qBb := qBb.pop
+      if u != hdrBb && u < numBbs then
+        for pr in loopInfo.preds[u]! do
+          if loopBbs.contains pr && !beforeBarBbs.contains pr then
+            beforeBarBbs := beforeBarBbs.insert pr; qBb := qBb.push pr
+
+    let mut bwdVis : Std.HashSet Nat := {}
+    let mut bwdQ : Array Nat := #[]
+    for u in backBbs do
+      if loopBbs.contains u && !bwdVis.contains u then
+        bwdVis := bwdVis.insert u; bwdQ := bwdQ.push u
+    while !bwdQ.isEmpty do
+      let bb := bwdQ[bwdQ.size - 1]!; bwdQ := bwdQ.pop
+      if bb ≥ numBbs then continue
+      let st := loopInfo.blkStart[bb]!
+      let en := loopInfo.blkEnd[bb]!
+      let mut hitBar := false
+      let mut k := en
+      while k > st do
+        k := k - 1
+        if k < lines.size && isBarrierLine lines[k]! then hitBar := true; break
+        if !beforeBarBbs.contains bb && k < instrs.size then
+          match instrs[k]! with
+          | .dsMem _ _ .load _ _ _ => return true
+          | _ => pure ()
+      if !hitBar && bb != hdrBb then
+        for pr in loopInfo.preds[bb]! do
+          if loopBbs.contains pr && !bwdVis.contains pr then
+            bwdVis := bwdVis.insert pr; bwdQ := bwdQ.push pr
+  return false
+
 /-- Detect formally verified loop-carried cross-wavefront LDS WAR races across all natural
     loops in an AMDGPU kernel, using concrete 64-lane LDS site results for Wave 0 and Wave 1. -/
 def auditAmdLoopWarRaces (metaInfo : AmdKernelMeta) (lines : Array String)
@@ -260,18 +357,15 @@ def auditAmdLoopWarRaces (metaInfo : AmdKernelMeta) (lines : Array String)
     if maxWg ≤ metaInfo.wavefrontSize then return #[]
   if loopInfo.loopHdrs.isEmpty || loopInfo.blkStart.isEmpty then return #[]
   let numBbs := loopInfo.blkStart.size
-  -- Index sites by `(pc, offset)` for Wave 0 and Wave 1
+  -- Index sites by PC for Wave 0 and Wave 1
   let mut w0ByPc : Std.HashMap Nat (Array AmdSiteResult) := {}
   for s in sitesW0 do
     w0ByPc := w0ByPc.insert s.pc ((w0ByPc[s.pc]?.getD #[]).push s)
   let mut w1ByPc : Std.HashMap Nat (Array AmdSiteResult) := {}
   for s in sitesW1 do
     w1ByPc := w1ByPc.insert s.pc ((w1ByPc[s.pc]?.getD #[]).push s)
-  -- Pre-index all register definitions by regKey
-  let mut allDefs : Std.HashMap Nat (Array Nat) := {}
-  for pc in [0:instrs.size] do
-    for rk in amdDefRegKeys instrs[pc]! do
-      allDefs := allDefs.insert rk ((allDefs[rk]?.getD #[]).push pc)
+  -- Lazy def-index (only built if a loop actually has both `preWrites` and `postReads`)
+  let mut allDefsOpt : Option (Std.HashMap Nat (Array Nat)) := none
 
   let mut findings : Array LoopWarFinding := #[]
   let mut seenHdrs : Std.HashSet Nat := {}
@@ -389,61 +483,88 @@ def auditAmdLoopWarRaces (metaInfo : AmdKernelMeta) (lines : Array String)
 
     if postReads.isEmpty then continue
 
+    let allDefs : Std.HashMap Nat (Array Nat) :=
+      match allDefsOpt with
+      | some m => m
+      | none => Id.run do
+          let mut m : Std.HashMap Nat (Array Nat) := {}
+          for pc in [0:instrs.size] do
+            for rk in amdDefRegKeys instrs[pc]! do
+              m := m.insert rk ((m[rk]?.getD #[]).push pc)
+          return m
+    allDefsOpt := some allDefs
+
     let (loopCarried, m0Carried) := computeAmdLoopCarried instrs lines loopInfo loopBbs
     let hdrPc := loopInfo.blkStart[hdrBb]!
     let mut foundForLoop := false
+    let maxPre := min preWrites.size 24
+    let maxPost := min postReads.size 24
 
-    for wPc in preWrites do
+    -- Pre-filter non-staged writes and reads once (O(W + R) instead of O(W * R))
+    let mut w0Clean : Array (Nat × AmdSiteResult) := #[]
+    let mut w1Clean : Array (Nat × AmdSiteResult) := #[]
+    for wi in [0:maxPre] do
+      let wPc := preWrites[wi]!
+      for ws in (w0ByPc[wPc]?.getD #[]) do
+        if ((ws.isStore && ws.kind == .store) || ws.isDirectLds) &&
+           !amdSiteDependsOnCarried instrs allDefs loopCarried m0Carried ws then
+          w0Clean := w0Clean.push (wPc, ws)
+      for ws in (w1ByPc[wPc]?.getD #[]) do
+        if ((ws.isStore && ws.kind == .store) || ws.isDirectLds) &&
+           !amdSiteDependsOnCarried instrs allDefs loopCarried m0Carried ws then
+          w1Clean := w1Clean.push (wPc, ws)
+
+    let mut r0Clean : Array (Nat × AmdSiteResult) := #[]
+    let mut r1Clean : Array (Nat × AmdSiteResult) := #[]
+    for ri in [0:maxPost] do
+      let rPc := postReads[ri]!
+      for rs in (w0ByPc[rPc]?.getD #[]) do
+        if !rs.isStore && rs.kind == .load && !rs.isDirectLds &&
+           !amdSiteDependsOnCarried instrs allDefs loopCarried m0Carried rs then
+          r0Clean := r0Clean.push (rPc, rs)
+      for rs in (w1ByPc[rPc]?.getD #[]) do
+        if !rs.isStore && rs.kind == .load && !rs.isDirectLds &&
+           !amdSiteDependsOnCarried instrs allDefs loopCarried m0Carried rs then
+          r1Clean := r1Clean.push (rPc, rs)
+
+    -- Direction A: Wave 0 writes in `preWrites`, Wave 1 reads in `postReads`
+    for (wPc, ws) in w0Clean do
       if foundForLoop then break
-      let w0List := (w0ByPc[wPc]?.getD #[]).filter (fun s => (s.isStore && s.kind == .store) || s.isDirectLds)
-      let w1List := (w1ByPc[wPc]?.getD #[]).filter (fun s => (s.isStore && s.kind == .store) || s.isDirectLds)
-      for rPc in postReads do
+      for (rPc, rs) in r1Clean do
         if foundForLoop then break
-        let r0List := (w0ByPc[rPc]?.getD #[]).filter (fun s => !s.isStore && s.kind == .load && !s.isDirectLds)
-        let r1List := (w1ByPc[rPc]?.getD #[]).filter (fun s => !s.isStore && s.kind == .load && !s.isDirectLds)
+        if let some (wLo, wHi, rLo, rHi, ovLo, ovHi) := findExactLaneOverlap? ws rs then
+          let witness : List BarrierOp := [.writeRange 0 wLo wHi, .barrier, .readRange 1 rLo rHi]
+          if !checkLoopWarRaceFree 2 witness then
+            findings := findings.push {
+              hdrPc := hdrPc, readPc := rPc, writePc := wPc,
+              baseSym := "lds",
+              readLoc := fmtAmdSiteLoc rs, writeLoc := fmtAmdSiteLoc ws,
+              readOp := rs.opcode, writeOp := ws.opcode,
+              overlapLo := ovLo, overlapHi := ovHi,
+              witnessOps := witness
+            }
+            seenHdrs := seenHdrs.insert hdrBb
+            foundForLoop := true
 
-        -- Direction A: Wave 0 writes in `preWrites`, Wave 1 reads in `postReads`
-        for ws in w0List do
+    -- Direction B: Wave 1 writes in `preWrites`, Wave 0 reads in `postReads`
+    if !foundForLoop then
+      for (wPc, ws) in w1Clean do
+        if foundForLoop then break
+        for (rPc, rs) in r0Clean do
           if foundForLoop then break
-          if amdSiteDependsOnCarried instrs allDefs loopCarried m0Carried ws then continue
-          for rs in r1List do
-            if foundForLoop then break
-            if amdSiteDependsOnCarried instrs allDefs loopCarried m0Carried rs then continue
-            if let some (wLo, wHi, rLo, rHi, ovLo, ovHi) := findExactLaneOverlap? ws rs then
-              let witness : List BarrierOp := [.writeRange 0 wLo wHi, .barrier, .readRange 1 rLo rHi]
-              if !checkLoopWarRaceFree 2 witness then
-                findings := findings.push {
-                  hdrPc := hdrPc, readPc := rPc, writePc := wPc,
-                  baseSym := "lds",
-                  readLoc := fmtAmdSiteLoc rs, writeLoc := fmtAmdSiteLoc ws,
-                  readOp := rs.opcode, writeOp := ws.opcode,
-                  overlapLo := ovLo, overlapHi := ovHi,
-                  witnessOps := witness
-                }
-                seenHdrs := seenHdrs.insert hdrBb
-                foundForLoop := true
-
-        -- Direction B: Wave 1 writes in `preWrites`, Wave 0 reads in `postReads`
-        if !foundForLoop then
-          for ws in w1List do
-            if foundForLoop then break
-            if amdSiteDependsOnCarried instrs allDefs loopCarried m0Carried ws then continue
-            for rs in r0List do
-              if foundForLoop then break
-              if amdSiteDependsOnCarried instrs allDefs loopCarried m0Carried rs then continue
-              if let some (wLo, wHi, rLo, rHi, ovLo, ovHi) := findExactLaneOverlap? ws rs then
-                let witness : List BarrierOp := [.writeRange 1 wLo wHi, .barrier, .readRange 0 rLo rHi]
-                if !checkLoopWarRaceFree 2 witness then
-                  findings := findings.push {
-                    hdrPc := hdrPc, readPc := rPc, writePc := wPc,
-                    baseSym := "lds",
-                    readLoc := fmtAmdSiteLoc rs, writeLoc := fmtAmdSiteLoc ws,
-                    readOp := rs.opcode, writeOp := ws.opcode,
-                    overlapLo := ovLo, overlapHi := ovHi,
-                    witnessOps := witness
-                  }
-                  seenHdrs := seenHdrs.insert hdrBb
-                  foundForLoop := true
+          if let some (wLo, wHi, rLo, rHi, ovLo, ovHi) := findExactLaneOverlap? ws rs then
+            let witness : List BarrierOp := [.writeRange 1 wLo wHi, .barrier, .readRange 0 rLo rHi]
+            if !checkLoopWarRaceFree 2 witness then
+              findings := findings.push {
+                hdrPc := hdrPc, readPc := rPc, writePc := wPc,
+                baseSym := "lds",
+                readLoc := fmtAmdSiteLoc rs, writeLoc := fmtAmdSiteLoc ws,
+                readOp := rs.opcode, writeOp := ws.opcode,
+                overlapLo := ovLo, overlapHi := ovHi,
+                witnessOps := witness
+              }
+              seenHdrs := seenHdrs.insert hdrBb
+              foundForLoop := true
 
   return findings
 

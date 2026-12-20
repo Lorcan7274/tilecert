@@ -425,6 +425,20 @@ def isVendorMangledKernel (name : String) : Bool :=
   fastHasSub name "_ZN3cub" || fastHasSub name "_ZN6thrust" || fastHasSub name "_ZN4cuda" ||
   fastHasSub name "_ZN6hipcub" || fastHasSub name "_ZN7rocprim" || fastHasSub name "_ZN14at_cuda_detail3cub"
 
+/-- Direct 32-lane array builder without allocating an intermediate `Array.range 32`. -/
+@[inline] def mapLanes32 {α : Type} (f : Nat → α) : Array α := Id.run do
+  let mut out : Array α := Array.mkEmpty 32
+  for i in [0:32] do
+    out := out.push (f i)
+  return out
+
+/-- Direct 64-lane array builder without allocating an intermediate `Array.range 64`. -/
+@[inline] def mapLanes64 {α : Type} (f : Nat → α) : Array α := Id.run do
+  let mut out : Array α := Array.mkEmpty 64
+  for i in [0:64] do
+    out := out.push (f i)
+  return out
+
 /-- Deterministic load-balanced parallel map using greedy LPT (Longest Processing Time first)
     bin packing by `weight`, avoiding straggler chunks when a few kernels dominate runtime.
     Reassembles output in exact original index order. -/
@@ -448,13 +462,18 @@ def parallelMapBalanced {α β : Type} (xs : Array α) (weight : α → Nat)
           bestLoad := loads[b]!
       buckets := buckets.set! best (buckets[best]!.push (idx, item))
       loads := loads.set! best (bestLoad + max 1 w)
-    let mut tasks : Array (Task (Array (Nat × β))) := Array.mkEmpty nw
-    for b in [0:nw] do
+    -- Spawn `nw - 1` background workers and execute bucket 0 on the calling thread
+    -- to avoid an extra OS thread spawn and idle wait on the main thread.
+    let mut tasks : Array (Task (Array (Nat × β))) := Array.mkEmpty (nw - 1)
+    for b in [1:nw] do
       let items := buckets[b]!
       if !items.isEmpty then
         tasks := tasks.push (Task.spawn (prio := .dedicated) fun _ =>
           items.map fun (idx, item) => (idx, f item))
+    let mainRes : Array (Nat × β) := buckets[0]!.map fun (idx, item) => (idx, f item)
     let mut slots : Array (Option β) := Array.replicate n none
+    for (idx, val) in mainRes do
+      slots := slots.set! idx (some val)
     for t in tasks do
       for (idx, val) in t.get do
         slots := slots.set! idx (some val)

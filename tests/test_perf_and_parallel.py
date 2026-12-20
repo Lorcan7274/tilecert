@@ -124,3 +124,88 @@ def test_read_head_and_compile_commands_cache(tmp_path: Path) -> None:
     os.utime(cc, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
     incs2, defs2, std2 = _load_compile_commands_flags(str(cc), str(cu))
     assert defs2 == ["BAR=2"] and std2 == "c++17" and any(p.endswith("incB") for p in incs2)
+
+
+_MIN_AMD_MULTI = "\n".join(
+    f"""\
+\t.text
+\t.globl\tk_amd_{i}
+\t.type\tk_amd_{i},@function
+k_amd_{i}:
+\tv_lshlrev_b32_e32 v1, 2, v0
+\tds_write_b32 v1, v2
+\ts_waitcnt lgkmcnt(0)
+\ts_barrier
+\tds_read_b32 v3, v1
+\ts_endpgm
+"""
+    for i in range(6)
+)
+
+_MIN_SASS_MULTI = "\n".join(
+    f"""\
+\tFunction : k_sass_{i}
+\t.headerflags    @"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM90"
+        /*0000*/                   S2R R0, SR_TID.X ;
+        /*0010*/                   SHF.L.U32 R1, R0, 0x2, RZ ;
+        /*0020*/                   STS [R1], R2 ;
+        /*0030*/                   BAR.SYNC 0x0 ;
+        /*0040*/                   LDS R3, [R1] ;
+        /*0050*/                   EXIT ;
+"""
+    for i in range(6)
+)
+
+
+def test_threads_flag_and_env_determinism(tmp_path: Path) -> None:
+    lean_cli = _find_lean_cli()
+    assert lean_cli is not None
+
+    ptx_multi = tmp_path / "multi.ptx"
+    ptx_multi.write_text(
+        ".version 8.5\n.target sm_90\n.address_size 64\n"
+        + "\n".join(
+            _MIN_PTX.format(name=f"k_ptx_{i}").split(".address_size 64\n", 1)[1]
+            for i in range(6)
+        ),
+        encoding="utf-8",
+    )
+    amd_multi = tmp_path / "multi.s"
+    amd_multi.write_text(_MIN_AMD_MULTI, encoding="utf-8")
+    sass_multi = tmp_path / "multi.sass"
+    sass_multi.write_text(_MIN_SASS_MULTI, encoding="utf-8")
+
+    cases = [
+        (["audit-ptx", str(ptx_multi), "--arch", "sm_90", "--json"], 6),
+        (["audit-amdgpu", str(amd_multi), "--arch", "gfx942", "--json"], 6),
+        (["audit-sass", str(sass_multi), "--arch", "sm_90", "--json"], 6),
+    ]
+    for base_cmd, expected_k in cases:
+        r1 = subprocess.run(
+            [lean_cli, *base_cmd, "--threads", "1"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        r4 = subprocess.run(
+            [lean_cli, *base_cmd, "--threads", "4"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        env = dict(os.environ)
+        env["TILECERT_THREADS"] = "2"
+        r_env = subprocess.run(
+            [lean_cli, *base_cmd],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert r1.returncode == 0, f"{base_cmd} --threads 1 failed: {r1.stderr}"
+        assert r4.returncode == 0, f"{base_cmd} --threads 4 failed: {r4.stderr}"
+        assert r_env.returncode == 0, f"{base_cmd} TILECERT_THREADS=2 failed: {r_env.stderr}"
+        assert r1.stdout == r4.stdout, f"Mismatch between --threads 1 and 4 for {base_cmd}"
+        assert r1.stdout == r_env.stdout, f"Mismatch for TILECERT_THREADS=2 for {base_cmd}"
+        doc = json.loads(r1.stdout)
+        assert len(doc["kernels"]) == expected_k
