@@ -74,6 +74,7 @@ def emitSarifJson (version : String) (findings : List SarifFinding) : String :=
   "{\"id\":\"tilecert/uninit-read\",\"shortDescription\":{\"text\":\"Read of uninitialized shared memory / LDS\"}}," ++
   "{\"id\":\"tilecert/alignment-trap\",\"shortDescription\":{\"text\":\"Misaligned shared-memory / LDS access\"}}," ++
   "{\"id\":\"tilecert/write-race\",\"shortDescription\":{\"text\":\"Concurrent write collision in shared memory / LDS\"}}," ++
+  "{\"id\":\"tilecert/loop-war-race\",\"shortDescription\":{\"text\":\"Cross-warp shared-memory write-after-read race across a loop back-edge\"}}," ++
   "{\"id\":\"tilecert/tmem-error\",\"shortDescription\":{\"text\":\"Blackwell TMEM allocation, packing, or sync error\"}}," ++
   "{\"id\":\"tilecert/descriptor-error\",\"shortDescription\":{\"text\":\"Invalid 64-bit Hopper WGMMA or Blackwell UMMA matrix descriptor\"}}," ++
   "{\"id\":\"tilecert/invalid-swizzle\",\"shortDescription\":{\"text\":\"Invalid CuTe Swizzle parameter invariant\"}}," ++

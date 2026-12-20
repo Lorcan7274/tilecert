@@ -109,6 +109,21 @@ private def ptxParamSiteToJson (p : PtxParamSiteResult) : String :=
     p.modulus p.alignStep p.periodicityProved p.proofMethod p.verdict.toStr p.precondition
     p.goodResidues p.badResidues p.worstWay p.worstWitness p.sourceFile p.sourceLine
 
+private def ptxLoopWarToJson (lw : LoopWarFinding) : String :=
+  "{" ++ String.intercalate "," [
+    s!"\"hdr_pc\":{lw.hdrPc}",
+    s!"\"read_pc\":{lw.readPc}",
+    s!"\"write_pc\":{lw.writePc}",
+    s!"\"base_sym\":{ptxJsonStr lw.baseSym}",
+    s!"\"read_loc\":{ptxJsonStr lw.readLoc}",
+    s!"\"write_loc\":{ptxJsonStr lw.writeLoc}",
+    s!"\"read_op\":{ptxJsonStr lw.readOp}",
+    s!"\"write_op\":{ptxJsonStr lw.writeOp}",
+    s!"\"overlap_lo\":{lw.overlapLo}",
+    s!"\"overlap_hi\":{lw.overlapHi}",
+    "\"lean_verified\":true"
+  ] ++ "}"
+
 def ptxKernelResultToJson (k : PtxKernelResult) : String :=
   let sitesJson := "[" ++ String.intercalate "," (k.sites.toList.map ptxSiteToJson) ++ "]"
   let paramSitesJson := "[" ++ String.intercalate "," (k.parametricSites.toList.map ptxParamSiteToJson) ++ "]"
@@ -116,6 +131,7 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
   let wgmmaDescsJson := "[" ++ String.intercalate "," (k.wgmmaDescReports.toList.map ptxWgmmaDescToJson) ++ "]"
   let ummaDescsJson := "[" ++ String.intercalate "," (k.ummaDescReports.toList.map ptxUmmaDescToJson) ++ "]"
   let overflowJson := "[" ++ String.intercalate "," (k.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
+  let loopWarJson := "[" ++ String.intercalate "," (k.loopWarFindings.toList.map ptxLoopWarToJson) ++ "]"
   let resolvedTotal := k.smemSitesSliced + k.parametricSites.size
   let covJson := ({
     sitesTotal := k.smemSitesTotal,
@@ -126,7 +142,7 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     barrierCertStatus := k.barrierCertStatus
   } : CertCoverage).toJson
   let boundaryJson := jsonVerificationBoundary
-    ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub"]
+    ["layout_bank_conflicts", "alignment", "bounds", "wgmma_umma_descriptors", "tma_alignment", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub", "loop_war_races"]
     ["generic_mem_warnings", "ptxas_fusion_heuristics", "accidental_fp64", "hot_int_div", "fp16_devectorization", "parametric_int32_offset_overflow"]
   "{" ++ String.intercalate "," [
     s!"\"name\":{ptxJsonStr k.name}",
@@ -187,6 +203,7 @@ def ptxKernelResultToJson (k : PtxKernelResult) : String :=
     s!"\"smem_site_reports\":{sitesJson}",
     s!"\"parametric_sites\":{paramSitesJson}",
     s!"\"overflow_findings\":{overflowJson}",
+    s!"\"loop_war_findings\":{loopWarJson}",
     s!"\"errors\":{jsonStrList k.errors.toList}",
     s!"\"warnings\":{jsonStrList k.warnings.toList}"
   ] ++ "}"
@@ -245,7 +262,7 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
       (match ps.accessWidth with | .b8 | .b16 | .b32 | .b64 | .b128 => true | _ => false)
   let hasOverflowBounds := ks.any fun k => !k.verifiedAddressBounds.isEmpty
   let hasAddrIr := ks.any fun k => !k.verifiedAddrIr.isEmpty
-  let hasBarrierCert := ks.any fun k => !k.verifiedBarrierOps.isEmpty
+  let hasBarrierCert := ks.any fun k => !k.verifiedBarrierOps.isEmpty || !k.loopWarFindings.isEmpty
   let mut lines : Array String := #[
     "import TileCert.Hardware.BankModel",
     "import TileCert.Hardware.Parametric",
@@ -552,6 +569,20 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
       lines := lines ++ emitAddrIrCertLines kIdx kTag "NVPTX" k.verifiedAddrIr
     if !k.verifiedBarrierOps.isEmpty then
       lines := lines ++ emitBarrierCertLines kIdx kTag "NVPTX" k.verifiedBarrierNumWarps k.verifiedBarrierOps
+    let mut lwIdx := 0
+    for lw in k.loopWarFindings do
+      if !checkLoopWarRaceFree 2 lw.witnessOps then
+        let defNm := s!"k{kIdx}_{kTag}_loop_war_body_{lwIdx}"
+        let thmNm := s!"k{kIdx}_{kTag}_loop_war_race_{lwIdx}"
+        let body := String.intercalate ", " (lw.witnessOps.map fmtBarrierOp)
+        lines := lines.push s!"/-- Extracted loop-carried SMEM WAR race witness at loop hdr pc={lw.hdrPc} (`{sanitizeCommentStr lw.readOp}` vs `{sanitizeCommentStr lw.writeOp}`, `{sanitizeCommentStr lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi})). -/"
+        lines := lines.push s!"def {defNm} : List BarrierOp := [ {body} ]"
+        lines := lines.push ""
+        lines := lines.push s!"theorem {thmNm} :"
+        lines := lines.push s!"    ¬ TraceWarRaceFree 2 (unrollLoop {defNm} 2) :="
+        lines := lines.push s!"  checkLoopWarRaceFree_false_implies_race 2 {defNm} (by decide)"
+        lines := lines.push ""
+        lwIdx := lwIdx + 1
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.Ptx"
   return String.intercalate "\n" lines.toList ++ "\n"

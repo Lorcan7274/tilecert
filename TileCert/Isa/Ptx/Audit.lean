@@ -5,6 +5,7 @@ import TileCert.Isa.NumericLint
 import TileCert.Isa.BarrierSoundness
 import TileCert.Isa.Ptx.Descriptors
 import TileCert.Isa.Ptx.Overflow
+import TileCert.Isa.Ptx.LoopWar
 
 namespace TileCert.Isa
 
@@ -101,6 +102,7 @@ structure PtxKernelResult where
   verifiedBarrierNumWarps : Nat := 1
   verifiedBarrierOps      : List BarrierOp := []
   barrierCertStatus       : String := "none"
+  loopWarFindings         : Array LoopWarFinding := #[]
   deriving Repr
 
 private def extractContiguousRanges (loBound hiBound : Nat) (touched : Array Bool)
@@ -1738,6 +1740,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     else
       warnings := warnings.push msg
 
+  let loopWarFindings := auditPtxLoopWarRaces k cfg allDefs maxLegalWarps constArgs
+  for lw in loopWarFindings do
+    errors := errors.push s!"LOOP-WAR-RACE ({lw.readLoc} `{lw.readOp}` vs {lw.writeLoc} `{lw.writeOp}`, loop hdr pc={lw.hdrPc}, `{lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi})): cross-warp SMEM write-after-read race across loop back-edge; add `__syncthreads()` (`bar.sync 0`) before loop end"
+
   let assumptions : Array String :=
     (constArgs.map (fun p => s!"{p.1}={p.2}") ++
      alignedArgs.map (fun p => s!"{p.1}%{p.2}=0")).toArray
@@ -1799,7 +1805,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
     addrIrCertStatus := ovRes.addrIrCertStatus,
     verifiedBarrierNumWarps := maxLegalWarps,
     verifiedBarrierOps := verifiedBarrierOps,
-    barrierCertStatus := barrierCertStatus
+    barrierCertStatus := barrierCertStatus,
+    loopWarFindings := loopWarFindings
   }
 
 /-- Audit an entire NVPTX module natively in Lean 4 (parallelized across kernels, with optional

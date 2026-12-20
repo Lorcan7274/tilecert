@@ -728,6 +728,7 @@ def CertCoverage.toJson (c : CertCoverage) : String :=
 inductive KernelErrorKind where
   | overflow          -- already emitted with exact location via `overflowFindings`
   | siteDuplicate     -- already emitted with exact location via per-site reports
+  | loopWarRace
   | uninitRead
   | alignmentTrap
   | tmemError
@@ -740,6 +741,7 @@ inductive KernelErrorKind where
 def KernelErrorKind.sarifRuleId? : KernelErrorKind → Option String
   | .overflow        => none
   | .siteDuplicate   => none
+  | .loopWarRace     => some "tilecert/loop-war-race"
   | .uninitRead      => some "tilecert/uninit-read"
   | .alignmentTrap   => some "tilecert/alignment-trap"
   | .tmemError       => some "tilecert/tmem-error"
@@ -751,6 +753,8 @@ def KernelErrorKind.sarifRuleId? : KernelErrorKind → Option String
 def classifyKernelError (e : String) (hasSiteReports : Bool := true) : KernelErrorKind :=
   if e.startsWith "INT32-OFFSET-OVERFLOW" || e.startsWith "SHIFT-UB" || e.startsWith "DIV-BY-ZERO" then
     .overflow
+  else if e.startsWith "LOOP-WAR-RACE" then
+    .loopWarRace
   else if e.startsWith "strict mode:" then
     .strictCoverage
   else if hasSiteReports &&

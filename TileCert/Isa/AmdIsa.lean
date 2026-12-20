@@ -6,5 +6,6 @@ import TileCert.Isa.Amd.Semantics
 import TileCert.Isa.Amd.Parse
 import TileCert.Isa.Amd.Symbolic
 import TileCert.Isa.Amd.Overflow
+import TileCert.Isa.Amd.LoopWar
 import TileCert.Isa.Amd.Audit
 import TileCert.Isa.Amd.Emit

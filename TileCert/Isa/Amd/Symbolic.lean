@@ -5,6 +5,7 @@
 import Std.Data.HashSet
 import TileCert.Hardware.Parametric
 import TileCert.Isa.OverflowSoundness
+import TileCert.Isa.BarrierSoundness
 import TileCert.Isa.Amd.Parse
 
 namespace TileCert.Isa
@@ -57,12 +58,14 @@ structure AmdGlobalSiteResult where
   deriving Repr
 
 structure AmdKernelMeta where
-  lds        : Nat := 0
-  scratch    : Nat := 0
-  vgpr       : Nat := 0
-  sgpr       : Nat := 0
-  vgprSpills : Nat := 0
-  sgprSpills : Nat := 0
+  lds                  : Nat := 0
+  scratch              : Nat := 0
+  vgpr                 : Nat := 0
+  sgpr                 : Nat := 0
+  vgprSpills           : Nat := 0
+  sgprSpills           : Nat := 0
+  maxFlatWorkgroupSize : Option Nat := none
+  wavefrontSize        : Nat := 64
   deriving Repr
 
 def AmdKernelMeta.ldsBytes (m : AmdKernelMeta) : Nat := m.lds
@@ -149,6 +152,7 @@ structure AmdKernelResult where
   verifiedAddressBounds : Array VerifiedAddressBound := #[]
   verifiedAddrIr       : List AddrIrInstr := []
   addrIrCertStatus     : String := "none"
+  loopWarFindings      : Array LoopWarFinding := #[]
   deriving Repr
 
 def stripInlineComment (s : String) : String := Id.run do
@@ -735,6 +739,12 @@ structure LoopAnalysis where
   loopTails : Std.HashMap Nat Nat
   regIvs    : Array (Nat × Nat × Nat × Nat)  -- (hdr, tail, regKey, stride)
   m0Ivs     : Array (Nat × Nat × Nat)        -- (hdr, tail, stride)
+  blkStart  : Array Nat := #[]
+  blkEnd    : Array Nat := #[]
+  pcToBb    : Array Nat := #[]
+  succs     : Array (Array Nat) := #[]
+  preds     : Array (Array Nat) := #[]
+  loopHdrs  : Std.HashMap Nat (Array Nat) := {}
 
 /-- Parse exact ELF byte address from an `llvm-objdump -d` comment (`// 00000004FA7C: ...`). -/
 def parseObjdumpByteAddr? (rawLine : String) : Option Nat :=
@@ -901,7 +911,23 @@ def computeLoopAnalysis (instrs : Array AmdInstr) (lines : Array String) : LoopA
               if let some c := parseUInt32Lit? a then
                 if c.toNat > 0 then m0Ivs := m0Ivs.push (hdr, tail, c.toNat)
         | _ => pure ()
-  return { depths := depths, loopTails := loopTails, regIvs := regIvs, m0Ivs := m0Ivs }
+  let mut preds : Array (Array Nat) := Array.replicate numBbs #[]
+  for u in [0:numBbs] do
+    for v in succs[u]! do
+      if v < numBbs && !(preds[v]!.contains u) then
+        preds := preds.set! v (preds[v]!.push u)
+  return {
+    depths := depths,
+    loopTails := loopTails,
+    regIvs := regIvs,
+    m0Ivs := m0Ivs,
+    blkStart := blkStart,
+    blkEnd := blkEnd,
+    pcToBb := pcToBb,
+    succs := succs,
+    preds := preds,
+    loopHdrs := loopHdrs
+  }
 
 def mergeIvList (xs ys : List (Nat × Nat)) : List (Nat × Nat) :=
   ys.foldl (fun acc (hdr, st) =>

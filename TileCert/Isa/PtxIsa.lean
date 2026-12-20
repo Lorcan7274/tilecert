@@ -9,5 +9,6 @@ import TileCert.Isa.Ptx.SymExpr
 import TileCert.Isa.Ptx.Slicer
 import TileCert.Isa.Ptx.Descriptors
 import TileCert.Isa.Ptx.Overflow
+import TileCert.Isa.Ptx.LoopWar
 import TileCert.Isa.Ptx.Audit
 import TileCert.Isa.Ptx.Emit

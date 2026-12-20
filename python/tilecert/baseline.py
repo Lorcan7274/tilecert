@@ -25,6 +25,7 @@ _RULES: Dict[str, Tuple[str, str, str]] = {
     "uninit_read":              ("tilecert/uninit-read",              "error",   "Read from uninitialized shared memory / LDS"),
     "alignment_trap":           ("tilecert/alignment-trap",           "error",   "Misaligned shared-memory / LDS vector access"),
     "write_race":               ("tilecert/write-race",               "error",   "Intra-warp / wavefront write-write data race"),
+    "loop_war_race":            ("tilecert/loop-war-race",            "error",   "Cross-warp shared-memory write-after-read race across a loop back-edge"),
     "tmem_error":               ("tilecert/tmem-error",               "error",   "Blackwell tcgen05 TMEM packing or column-bounds error"),
     "descriptor_error":         ("tilecert/descriptor-error",         "error",   "Invalid 64-bit Hopper WGMMA or Blackwell UMMA matrix descriptor"),
     "invalid_swizzle":          ("tilecert/invalid-swizzle",          "error",   "Invalid shared-memory swizzle or layout encoding"),
@@ -62,6 +63,8 @@ def _to_int(v: Any, default: int = 0) -> int:
 
 def _classify_err(msg: str) -> str:
     low = msg.lower()
+    if "loop-war-race" in low:
+        return "loop_war_race"
     if "tmem" in low or "tcgen05" in low:
         return "tmem_error"
     if "exceeds" in low and any(k in low for k in ("smem", "lds", "shared", "capacity", "limit")):

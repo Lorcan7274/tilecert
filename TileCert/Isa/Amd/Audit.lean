@@ -5,6 +5,7 @@
 import TileCert.Isa.NumericLint
 import TileCert.Isa.Amd.Symbolic
 import TileCert.Isa.Amd.Overflow
+import TileCert.Isa.Amd.LoopWar
 
 namespace TileCert.Isa
 
@@ -17,7 +18,7 @@ def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInfo : AmdK
     (fileTable : Std.HashMap Nat String := {})
     (constArgs : List (String × Nat) := [])
     (alignedArgs : List (String × Nat) := [])
-    (waveIdx : Nat := 0) : (AmdKernelResult × Bool) := Id.run do
+    (waveIdx : Nat := 0) (tidYMode : Bool := false) : (AmdKernelResult × Bool) := Id.run do
   let mut isLibCache : Std.HashMap Nat Bool := {}
   for (fid, fpath) in fileTable.toList do
     isLibCache := isLibCache.insert fid (TileCert.Isa.isLibraryOrHeaderPath fpath)
@@ -45,11 +46,18 @@ def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInfo : AmdK
   let mut anyParamSym : Bool := false
   let mut parametricSites : Array AmdParamSiteResult := #[]
 
-  let v0Arr : Array UInt32 := (Array.range 64).map (fun l => UInt32.ofNat (waveIdx * 64 + l))
+  let v0Arr : Array UInt32 :=
+    if tidYMode then
+      (Array.range 64).map (fun l => UInt32.ofNat ((waveIdx <<< 10) ||| l))
+    else
+      (Array.range 64).map (fun l => UInt32.ofNat (waveIdx * 64 + l))
   let zeroArr : Array UInt32 := Array.replicate 64 0
+  let v1Arr : Array UInt32 :=
+    if tidYMode then Array.replicate 64 (UInt32.ofNat waveIdx)
+    else zeroArr
   let onesArr : Array UInt32 := Array.replicate 64 0xFFFFFFFF
   vregs := vregs.set! 0 (some v0Arr)
-  vregs := vregs.set! 1 (some zeroArr)
+  vregs := vregs.set! 1 (some v1Arr)
   vregs := vregs.set! 2 (some zeroArr)
 
   let reqCycle := arch.bankCycleBytes
@@ -1737,6 +1745,16 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     if ov.proved then ovErrors := ovErrors.push msg
     else ovWarns := ovWarns.push msg
   let (res0Raw, sawWaveSkip) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 0
+  let loopWarFindings : Array LoopWarFinding :=
+    if !loopInfo.loopHdrs.isEmpty && lines.any isBarrierLine then
+      let tidY := amdUsesTidY lines instrs
+      let (resW1, _) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 1 tidY
+      auditAmdLoopWarRaces metaInfo lines instrs loopInfo res0Raw.sites resW1.sites
+    else #[]
+  let mut lwErrors : Array String := #[]
+  for lw in loopWarFindings do
+    lwErrors := lwErrors.push
+      s!"LOOP-WAR-RACE ({lw.readLoc} `{lw.readOp}` vs {lw.writeLoc} `{lw.writeOp}`, loop hdr pc={lw.hdrPc}, `{lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi})): cross-wavefront LDS write-after-read race across loop back-edge; add `__syncthreads()` (`s_barrier`) before loop end"
   let res0 := { res0Raw with
     globalDevecBursts := gDevecB,
     globalDevecHotBursts := gDevecHotB,
@@ -1748,7 +1766,8 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     verifiedAddressBounds := ovBounds,
     verifiedAddrIr := ovAddrIr,
     addrIrCertStatus := ovRes.addrIrCertStatus,
-    errors := res0Raw.errors ++ ovErrors,
+    loopWarFindings := loopWarFindings,
+    errors := res0Raw.errors ++ ovErrors ++ lwErrors,
     warnings := res0Raw.warnings ++ gDevecWarns ++ numWarns ++ ovWarns
   }
   let hasDeadSite := res0.sites.any (fun s => s.activeLanes == 0)
@@ -1899,6 +1918,12 @@ def parseAmdYamlMeta (lines : Array String) : Std.HashMap String AmdKernelMeta :
     else if ln.startsWith ".sgpr_spill_count:" then
       let (vTok, _) := splitFirstWs (stripInlineComment (ln.drop 18).toString)
       if let some n := parseNatHexOrDec? vTok then curMeta := { curMeta with sgprSpills := n }
+    else if ln.startsWith ".max_flat_workgroup_size:" then
+      let (vTok, _) := splitFirstWs (stripInlineComment (ln.drop 25).toString)
+      if let some n := parseNatHexOrDec? vTok then curMeta := { curMeta with maxFlatWorkgroupSize := some n }
+    else if ln.startsWith ".wavefront_size:" then
+      let (vTok, _) := splitFirstWs (stripInlineComment (ln.drop 16).toString)
+      if let some n := parseNatHexOrDec? vTok then curMeta := { curMeta with wavefrontSize := n }
   metaMap := flush metaMap curKey curMeta
   return metaMap
 
