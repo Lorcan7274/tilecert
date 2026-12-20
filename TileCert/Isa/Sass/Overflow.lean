@@ -681,7 +681,7 @@ private def resolveSassOvTarget? (labelToPc : Std.HashMap String Nat) (rawTok : 
   return labelToPc.get? (fastSlice s0 lo hi)
 
 private def computeSassCfKills (instrs : Array SassInstr) (labelToPc : Std.HashMap String Nat) :
-    Std.HashSet Nat × Array String × Bool := Id.run do
+    Std.HashSet Nat × Std.HashSet String × Bool := Id.run do
   let mut pcToIdx : Std.HashMap Nat Nat := {}
   for idx in [0:instrs.size] do
     pcToIdx := pcToIdx.insert instrs[idx]!.pc idx
@@ -704,30 +704,34 @@ private def computeSassCfKills (instrs : Array SassInstr) (labelToPc : Std.HashM
               resolved := true
         if !resolved then hasUnresolvedCf := true
   let mut defsSet : Std.HashSet String := {}
-  let mut defsArr : Array String := #[]
   for idx in [firstCfIdx:instrs.size] do
     let (written, _) := sassInstrWrittenRegs instrs[idx]!
     for r in written do
-      if !defsSet.contains r then
-        defsSet := defsSet.insert r
-        defsArr := defsArr.push r
-  return (targets, defsArr, hasUnresolvedCf)
+      defsSet := defsSet.insert r
+  return (targets, defsSet, hasUnresolvedCf)
 
 private def killSassRegs (st : SassOvState) (regs : Array String) : SassOvState :=
   let env' := regs.foldl (fun e r => e.erase r) st.env
   let ir' := regs.foldl (fun b r => killSassIr b r) st.acc.ir
   { st.withIr ir' with env := env' }
 
+private def killSassRegSet (st : SassOvState) (killSet : Std.HashSet String) : SassOvState := Id.run do
+  if killSet.isEmpty || st.env.isEmpty then return st
+  let mut toKill : Array String := #[]
+  for (r, _) in st.env.toList do
+    if killSet.contains r then toKill := toKill.push r
+  return killSassRegs st toKill
+
 /-- Analyze parsed NVIDIA SASS instructions for address-sink 32-bit integer offset overflow
     and provable shift-amount UB, returning structured `OvAuditResult`. -/
 def auditSassAddressOverflowFull (instrs : Array SassInstr)
     (labelToPc : Std.HashMap String Nat := {}) : OvAuditResult := Id.run do
   let sinkPcs := computeSassAddressSinkPcs instrs
-  let (branchTargets, cfKillRegs, hasUnresolvedCf) := computeSassCfKills instrs labelToPc
+  let (branchTargets, cfKillSet, hasUnresolvedCf) := computeSassCfKills instrs labelToPc
   let mut st : SassOvState := {}
   for idx in [0:instrs.size] do
     if branchTargets.contains idx then
-      st := killSassRegs st cfKillRegs
+      st := killSassRegSet st cfKillSet
     let ins := instrs[idx]!
     let deadG := match ins.guard with | some (true, _, 7) => true | _ => false
     if !deadG then
@@ -744,7 +748,7 @@ def auditSassAddressOverflowFull (instrs : Array SassInstr)
           st := killSassRegs st written
       if isSassIndirectCfOp ins.baseOp ||
          (ins.guard.isNone && (ins.baseOp == "BRA" || ins.baseOp == "JMP" || ins.baseOp == "RET" || ins.baseOp == "EXIT")) then
-        st := killSassRegs st cfKillRegs
+        st := killSassRegSet st cfKillSet
   let irFinal := if hasUnresolvedCf then { st.acc.ir with truncated := true } else st.acc.ir
   let (finalIr, certStatus) := irFinal.finalizeWithStatus
   let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds

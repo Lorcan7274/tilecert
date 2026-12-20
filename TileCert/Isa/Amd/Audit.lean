@@ -20,8 +20,14 @@ def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInfo : AmdK
     (alignedArgs : List (String × Nat) := [])
     (waveIdx : Nat := 0) (tidYMode : Bool := false) : (AmdKernelResult × Bool) := Id.run do
   let mut isLibCache : Std.HashMap Nat Bool := {}
+  let mut fileByBase : Std.HashMap String String := {}
   for (fid, fpath) in fileTable.toList do
     isLibCache := isLibCache.insert fid (TileCert.Isa.isLibraryOrHeaderPath fpath)
+    let base := match fpath.splitOn "/" with
+      | [] => fpath
+      | parts => parts.getLast!
+    if !fileByBase.contains base then
+      fileByBase := fileByBase.insert base fpath
 
   let mut ldsBytes := metaInfo.lds
   if ldsBytes == 0 then
@@ -311,11 +317,7 @@ def auditAmdKernelLinesWave (name : String) (arch : AmdGpuArch) (metaInfo : AmdK
           if (primaryIsLib || primaryFile?.isNone) && !inlineFrames.isEmpty then
             let resolveFramePath (fp : String) : String :=
               if fp.contains '/' then fp
-              else
-                let suffix := "/" ++ fp
-                match fileTable.toList.find? (fun (_, full) => full == fp || full.endsWith suffix) with
-                | some (_, full) => full
-                | none => fp
+              else fileByBase.getD fp fp
             inlineFrames.findSome? fun (fp, fl) =>
               let resolved := resolveFramePath fp
               if !TileCert.Isa.isLibraryOrHeaderPath resolved then some (resolved, fl)
@@ -1745,12 +1747,19 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     if ov.proved then ovErrors := ovErrors.push msg
     else ovWarns := ovWarns.push msg
   let (res0Raw, sawWaveSkip) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 0
-  let loopWarFindings : Array LoopWarFinding :=
-    if !loopInfo.loopHdrs.isEmpty && lines.any isBarrierLine then
-      let tidY := amdUsesTidY lines instrs
-      let (resW1, _) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 1 tidY
-      auditAmdLoopWarRaces metaInfo lines instrs loopInfo res0Raw.sites resW1.sites
-    else #[]
+  let maxWaves : Nat :=
+    match metaInfo.maxFlatWorkgroupSize with
+    | some wg =>
+        let wf := max 1 metaInfo.wavefrontSize
+        min 8 (max 1 ((wg + wf - 1) / wf))
+    | none => 8
+  let mut cachedW1? : Option AmdKernelResult := none
+  let mut loopWarFindings : Array LoopWarFinding := #[]
+  if maxWaves > 1 && !loopInfo.loopHdrs.isEmpty && lines.any isBarrierLine then
+    let tidY := amdUsesTidY lines instrs
+    let (resW1, _) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs 1 tidY
+    if !tidY then cachedW1? := some resW1
+    loopWarFindings := auditAmdLoopWarRaces metaInfo lines instrs loopInfo res0Raw.sites resW1.sites
   let mut lwErrors : Array String := #[]
   for lw in loopWarFindings do
     lwErrors := lwErrors.push
@@ -1770,10 +1779,23 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
     errors := res0Raw.errors ++ ovErrors ++ lwErrors,
     warnings := res0Raw.warnings ++ gDevecWarns ++ numWarns ++ ovWarns
   }
-  let hasDeadSite := res0.sites.any (fun s => s.activeLanes == 0)
-  if !sawWaveSkip && !hasDeadSite then
+  let mut deadCount := 0
+  for s in res0.sites do
+    if s.activeLanes == 0 then deadCount := deadCount + 1
+  let hasDeadSite := deadCount > 0
+  -- Count static LDS sites in `instrs`: if every LDS site is already sliced and live on wave 0,
+  -- wave-specialization probing cannot discover any new site or revive any dead site.
+  let mut staticLdsSites := 0
+  for ins in instrs do
+    match ins with
+    | .dsMem _ _ _ _ offs _ =>
+        staticLdsSites := staticLdsSites + (if offs.length == 2 then 1 else max 1 offs.length)
+    | .bufferLoadLds =>
+        staticLdsSites := staticLdsSites + 1
+    | _ => pure ()
+  if maxWaves ≤ 1 || (!sawWaveSkip && !hasDeadSite) || (!hasDeadSite && res0.ldsSitesTotal ≥ staticLdsSites) then
     return res0
-  -- Wave-specialization probing: re-simulate consumer wavefronts `waveIdx = 1..7` so blocks
+  -- Wave-specialization probing: re-simulate consumer wavefronts `waveIdx = 1..(maxWaves-1)` so blocks
   -- guarded by `v0 >= 64` / `wave_id >= 1` (`s_and_saveexec_b64` + `s_cbranch_execz` or
   -- `s_cmp_ge_u32` + `s_cbranch_scc0`) are verified on their live wavefronts instead of dead wave 0.
   let mut siteMap : Std.HashMap (Nat × Nat) AmdSiteResult := {}
@@ -1787,8 +1809,15 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
   let mut extraSliced : Nat := 0
   let mut extraDirectTotal : Nat := 0
   let mut extraDirectSliced : Nat := 0
-  for wi in [1:8] do
-    let (rw, _) := auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs wi
+  for wi in [1:maxWaves] do
+    if deadCount == 0 && res0.ldsSitesTotal + extraTotal ≥ staticLdsSites then break
+    let rw : AmdKernelResult :=
+      if wi == 1 then
+        match cachedW1? with
+        | some r1 => r1
+        | none => (auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs wi).1
+      else
+        (auditAmdKernelLinesWave name arch metaInfo lines instrs loopInfo fileTable constArgs alignedArgs wi).1
     for s in rw.sites do
       if s.activeLanes == 0 then continue
       let key := (s.pc, s.offset)
@@ -1808,6 +1837,7 @@ def auditAmdKernelLines (name : String) (arch : AmdGpuArch) (metaInfo : AmdKerne
             extraErrors := extraErrors.push s!"Misaligned LDS `{s.opcode}` at pc={s.pc} (offset={s.offset}, wave={wi})"
       | some prev =>
           if prev.activeLanes == 0 then
+            deadCount := deadCount - 1
             siteMap := siteMap.insert key s
             if !s.bankConflictFree then
               let kindLbl := match s.kind with | .store => "store" | .load => "load" | .atomic => "atomic"

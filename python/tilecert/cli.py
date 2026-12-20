@@ -13,6 +13,7 @@ Python handles only outer-loop developer ergonomics:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import glob
 import hashlib
 import json
@@ -85,6 +86,7 @@ from tilecert.toolchain import (
     _nvcc_candidates as _nvcc_candidates,
     _nvdisasm_candidates as _nvdisasm_candidates,
     _ptxas_candidates as _ptxas_candidates,
+    _read_head as _read_head,
     _which_excluding as _which_excluding,
     compile_cu_to_ptx as compile_cu_to_ptx,
     compile_cu_to_sass as compile_cu_to_sass,
@@ -257,6 +259,10 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
     g_out.add_argument("--baseline", default=None, help="Diff-only baseline JSON (exit 1 only on new findings)")
     g_out.add_argument("--quiet", "-q", action="store_true", help="Suppress per-kernel stdout summaries")
     g_out.add_argument("--fail-on-conflict", action="store_true", help="Exit 1 on bank conflicts in addition to hard errors")
+    g_out.add_argument(
+        "-j", "--jobs", type=int, default=0,
+        help="Parallel worker threads for multi-file audits (default: auto, up to 4; pass 1 for serial)",
+    )
     args = p.parse_args(argv)
 
     lean_cli = _find_lean_cli()
@@ -298,10 +304,15 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
     total_err = total_conf = total_fixes = compile_errors = 0
 
     with tempfile.TemporaryDirectory(prefix="tilecert_audit_") as tmpdir:
-        for idx, fpath in enumerate(files):
+        def _process_one_file(idx: int, fpath: str):
             low = fpath.lower()
             jobs: List[Tuple[str, str, str]] = []
             sass_ops: Optional[Dict[str, Dict[str, int]]] = None
+            file_json: List[Dict[str, Any]] = []
+            file_sarif: List[Tuple[Dict[str, Any], str]] = []
+            file_stderr: List[str] = []
+            file_print: List[Tuple[str, Any]] = []
+            file_compile_errors = 0
             if low.endswith(".cu"):
                 cc_inc, cc_def, cc_std = _load_compile_commands_flags(args.compile_commands, fpath)
                 if args.sass:
@@ -311,10 +322,9 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                         cc_std or args.std, cc_inc + args.include, cc_def + args.define,
                     )
                     if not ok:
-                        print(f"[FAIL] {fpath}: CUDA->SASS compilation failed:\n{err}", file=sys.stderr)
-                        all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
-                        compile_errors += 1
-                        continue
+                        file_stderr.append(f"[FAIL] {fpath}: CUDA->SASS compilation failed:\n{err}")
+                        file_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
+                        return file_json, file_sarif, file_stderr, file_print, 1
                     jobs = [("audit-sass", out_sass, ea)]
                 else:
                     out_ptx = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.ptx")
@@ -323,10 +333,9 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                         cc_std or args.std, cc_inc + args.include, cc_def + args.define,
                     )
                     if not ok:
-                        print(f"[FAIL] {fpath}: CUDA->PTX compilation failed:\n{err}", file=sys.stderr)
-                        all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
-                        compile_errors += 1
-                        continue
+                        file_stderr.append(f"[FAIL] {fpath}: CUDA->PTX compilation failed:\n{err}")
+                        file_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
+                        return file_json, file_sarif, file_stderr, file_print, 1
                     jobs = [("audit-ptx", out_ptx, ea)]
             elif low.endswith(".hip"):
                 out_s = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.s")
@@ -336,23 +345,21 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                     cc_std or args.std, cc_inc + args.include, cc_def + args.define,
                 )
                 if not ok:
-                    print(f"[FAIL] {fpath}: HIP->AMDGPU compilation failed:\n{err}", file=sys.stderr)
-                    all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
-                    compile_errors += 1
-                    continue
+                    file_stderr.append(f"[FAIL] {fpath}: HIP->AMDGPU compilation failed:\n{err}")
+                    file_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
+                    return file_json, file_sarif, file_stderr, file_print, 1
                 jobs = [("audit-amdgpu", out_s, ea)]
             elif low.endswith(".ptx"):
                 if args.sass:
                     out_sass = os.path.join(tmpdir, f"{idx}_{Path(fpath).stem}.sass")
                     ok, ea, err = compile_ptx_to_sass(fpath, out_sass, args.arch)
                     if not ok:
-                        print(f"[FAIL] {fpath}: PTX->SASS assembly failed:\n{err}", file=sys.stderr)
-                        all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
-                        compile_errors += 1
-                        continue
+                        file_stderr.append(f"[FAIL] {fpath}: PTX->SASS assembly failed:\n{err}")
+                        file_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
+                        return file_json, file_sarif, file_stderr, file_print, 1
                     jobs = [("audit-sass", out_sass, ea)]
                 else:
-                    ea = _detect_ptx_arch(Path(fpath).read_text(errors="replace")) if args.arch == "auto" else args.arch
+                    ea = _detect_ptx_arch(_read_head(fpath, 8192)) if args.arch == "auto" else args.arch
                     jobs = [("audit-ptx", fpath, ea)]
             elif low.endswith(".sass"):
                 jobs = [("audit-sass", fpath, args.arch)]
@@ -365,21 +372,14 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                 if (low.endswith(NVIDIA_BIN_EXTS) or ".so." in low) and not any(sub == "audit-sass" for sub, _, _ in jobs):
                     sass_ops = _extract_sass_smem_ops(fpath)
                 if err:
-                    print(f"[FAIL] {fpath}: {err}", file=sys.stderr)
-                    all_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
-                    compile_errors += 1
-                    continue
+                    file_stderr.append(f"[FAIL] {fpath}: {err}")
+                    file_json.append({"source_file": fpath, "ok": False, "compile_error": err, "kernels": []})
+                    return file_json, file_sarif, file_stderr, file_print, 1
                 if not jobs and sass_ops:
                     rec = {"source_file": fpath, "kernels": [], "sass_smem_ops": sass_ops}
-                    all_json.append(rec)
-                    if not args.quiet:
-                        for sk, sd in sass_ops.items():
-                            if sd.get("total", 0) > 0:
-                                print(
-                                    f"[SASS] {fpath} :: {sk} LDS.32={sd['lds_32']} LDS.64={sd['lds_64']} LDS.128={sd['lds_128']} "
-                                    f"STS.32={sd['sts_32']} STS.64={sd['sts_64']} STS.128={sd['sts_128']}"
-                                )
-                    continue
+                    file_json.append(rec)
+                    file_print.append(("sass_only", (fpath, sass_ops)))
+                    return file_json, file_sarif, file_stderr, file_print, 0
 
             for ji, (subcmd, artifact_path, eff_arch) in enumerate(jobs):
                 cert_out: Optional[str] = None
@@ -403,9 +403,9 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                 )
                 if j_obj is None:
                     msg = f"tilecert-lean exited {rc}: {stderr_txt}"
-                    print(f"[FAIL] {fpath}: {msg}", file=sys.stderr)
-                    all_json.append({"source_file": fpath, "ok": False, "compile_error": msg, "kernels": []})
-                    compile_errors += 1
+                    file_stderr.append(f"[FAIL] {fpath}: {msg}")
+                    file_json.append({"source_file": fpath, "ok": False, "compile_error": msg, "kernels": []})
+                    file_compile_errors += 1
                     continue
                 j_obj["source_file"] = fpath
                 if sass_ops:
@@ -415,57 +415,100 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                             k["sass_smem_ops"] = sass_ops[k["name"]]
                 art_prov = _detect_triton_artifact_provenance(fpath, artifact_path, prog=prog)
                 _annotate_ownership(subcmd, j_obj, artifact_provenance=art_prov, sarif_obj=s_obj)
-                all_json.append(j_obj)
+                file_json.append(j_obj)
                 if s_obj is not None:
-                    sarif_docs.append((s_obj, fpath))
-                if not args.quiet:
-                    ec, cc, fc = _print_lean_summary(
-                        fpath, subcmd, j_obj, check_global=args.check_global, user_only=args.user_only
-                    )
-                else:
-                    ec = sum(len(k.get("errors") or []) for k in (j_obj.get("kernels") or []) if isinstance(k, dict)) + len(j_obj.get("errors") or [])
-                    if subcmd == "audit-ttgir":
-                        if args.user_only:
-                            cc = int(j_obj.get("user_layout_conflicts", 0))
-                        else:
-                            ttg_sites = j_obj.get("shared_allocs") or j_obj.get("sites") or []
-                            cc = sum(1 for s in ttg_sites if isinstance(s, dict) and not s.get("bank_conflict_free", s.get("bcf", True)))
-                    else:
-                        cc = 0
-                        for k in (j_obj.get("kernels") or []):
-                            if isinstance(k, dict):
-                                kc_q = int(k.get("smem_sites_bank_conflicts", k.get("conflict_sites", k.get("lds_sites_bank_conflicts", 0))))
-                                if args.user_only:
-                                    kc_q = max(0, kc_q - int(k.get("compiler_lowered_conflicts", 0)))
-                                cc += kc_q + sum(1 for ps in (k.get("parametric_sites") or []) if _is_parametric_always_conflict(ps))
-                    fc = len(j_obj.get("suggested_fixes") or [])
-                total_err += ec
-                total_conf += cc
-                total_fixes += fc
-                if not args.quiet and cert_out and os.path.isfile(cert_out):
-                    print(f"  EMITTED_CERT={cert_out}")
+                    file_sarif.append((s_obj, fpath))
+                file_print.append(("audit_res", (fpath, subcmd, j_obj, cert_out)))
+            return file_json, file_sarif, file_stderr, file_print, file_compile_errors
 
-    # Explicit CuTe / C++ / Python headers passed directly to `tilecert audit`
-    for hf in header_files:
-        scan_cmd = [lean_cli, "scan", hf]
-        if args.arch != "auto":
-            scan_cmd += ["--arch", args.arch]
-        rs = subprocess.run(scan_cmd, text=True, capture_output=True)
-        if not args.quiet:
-            if rs.stdout.strip():
-                print(rs.stdout.strip())
-            if rs.stderr.strip():
-                print(rs.stderr.strip(), file=sys.stderr)
-        all_json.append({"source": hf, "kind": "header-scan", "ok": rs.returncode == 0})
-        if args.sarif:
-            rs_s = subprocess.run(scan_cmd + ["--format", "sarif"], text=True, capture_output=True)
-            try:
-                if rs_s.stdout.strip():
-                    sarif_docs.append((json.loads(rs_s.stdout), hf))
-            except json.JSONDecodeError:
-                pass
-        if rs.returncode != 0:
-            total_err += 1
+        max_jobs = args.jobs if args.jobs > 0 else min(4, os.cpu_count() or 1)
+        if len(files) > 1 and max_jobs > 1:
+            ordered_results: List[Any] = [None] * len(files)
+            # Schedule largest files first (LPT) so tail latency approaches the single largest file,
+            # while still writing results into `ordered_results[idx]` for deterministic output order.
+            def _file_size_safe(p: str) -> int:
+                try:
+                    return os.path.getsize(p)
+                except OSError:
+                    return 0
+            submit_order = sorted(range(len(files)), key=lambda i: _file_size_safe(files[i]), reverse=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_jobs, len(files))) as pool:
+                fut_map = {pool.submit(_process_one_file, idx, files[idx]): idx for idx in submit_order}
+                for fut in concurrent.futures.as_completed(fut_map):
+                    ordered_results[fut_map[fut]] = fut.result()
+        else:
+            ordered_results = [_process_one_file(idx, fp) for idx, fp in enumerate(files)]
+
+        for file_json, file_sarif, file_stderr, file_print, file_ce in ordered_results:
+            compile_errors += file_ce
+            for em in file_stderr:
+                print(em, file=sys.stderr)
+            all_json.extend(file_json)
+            sarif_docs.extend(file_sarif)
+            for kind_p, payload in file_print:
+                if kind_p == "sass_only":
+                    if not args.quiet:
+                        fp_s, sass_ops = payload
+                        for sk, sd in sass_ops.items():
+                            if sd.get("total", 0) > 0:
+                                print(
+                                    f"[SASS] {fp_s} :: {sk} LDS.32={sd['lds_32']} LDS.64={sd['lds_64']} LDS.128={sd['lds_128']} "
+                                    f"STS.32={sd['sts_32']} STS.64={sd['sts_64']} STS.128={sd['sts_128']}"
+                                )
+                else:
+                    fp_a, subcmd, j_obj, cert_out = payload
+                    if not args.quiet:
+                        ec, cc, fc = _print_lean_summary(
+                            fp_a, subcmd, j_obj, check_global=args.check_global, user_only=args.user_only
+                        )
+                    else:
+                        ec = sum(len(k.get("errors") or []) for k in (j_obj.get("kernels") or []) if isinstance(k, dict)) + len(j_obj.get("errors") or [])
+                        if subcmd == "audit-ttgir":
+                            if args.user_only:
+                                cc = int(j_obj.get("user_layout_conflicts", 0))
+                            else:
+                                ttg_sites = j_obj.get("shared_allocs") or j_obj.get("sites") or []
+                                cc = sum(1 for s in ttg_sites if isinstance(s, dict) and not s.get("bank_conflict_free", s.get("bcf", True)))
+                        else:
+                            cc = 0
+                            for k in (j_obj.get("kernels") or []):
+                                if isinstance(k, dict):
+                                    kc_q = int(k.get("smem_sites_bank_conflicts", k.get("conflict_sites", k.get("lds_sites_bank_conflicts", 0))))
+                                    if args.user_only:
+                                        kc_q = max(0, kc_q - int(k.get("compiler_lowered_conflicts", 0)))
+                                    cc += kc_q + sum(1 for ps in (k.get("parametric_sites") or []) if _is_parametric_always_conflict(ps))
+                        fc = len(j_obj.get("suggested_fixes") or [])
+                    total_err += ec
+                    total_conf += cc
+                    total_fixes += fc
+                    if not args.quiet and cert_out and os.path.isfile(cert_out):
+                        print(f"  EMITTED_CERT={cert_out}")
+
+        # Explicit CuTe / C++ / Python headers passed directly to `tilecert audit`
+        for hi, hf in enumerate(header_files):
+            scan_cmd = [lean_cli, "scan", hf]
+            if args.arch != "auto":
+                scan_cmd += ["--arch", args.arch]
+            scan_sarif_tmp: Optional[str] = None
+            if args.sarif:
+                scan_sarif_tmp = os.path.join(tmpdir, f"scan_{hi}.sarif")
+                scan_cmd += ["--sarif-out", scan_sarif_tmp]
+            rs = subprocess.run(scan_cmd, text=True, capture_output=True)
+            if not args.quiet:
+                if rs.stdout.strip():
+                    print(rs.stdout.strip())
+                if rs.stderr.strip():
+                    print(rs.stderr.strip(), file=sys.stderr)
+            all_json.append({"source": hf, "kind": "header-scan", "ok": rs.returncode == 0})
+            if scan_sarif_tmp and os.path.isfile(scan_sarif_tmp):
+                try:
+                    raw_ss = Path(scan_sarif_tmp).read_text(encoding="utf-8")
+                    if raw_ss.strip():
+                        sarif_docs.append((json.loads(raw_ss), hf))
+                except (OSError, json.JSONDecodeError):
+                    pass
+            if rs.returncode != 0:
+                total_err += 1
 
     # Auto-discovered parametric swizzle grids (.tilecert-grid.json / tilecert-grid.json)
     for gf in grid_files:
@@ -719,7 +762,7 @@ def _cmd_wrap_compiler(argv: List[str], kind: str) -> int:
                     arch = a.split("=", 1)[1].split(":")[0]
                     break
         elif not use_sass:
-            arch = _detect_ptx_arch(Path(tmp_out).read_text(errors="replace"))
+            arch = _detect_ptx_arch(_read_head(tmp_out, 8192))
         lrc, j_obj, _, _ = _run_lean_audit(lean_cli, subcmd, audit_target, arch, True, False, strict, [], None, False)
         if j_obj is None:
             return 0

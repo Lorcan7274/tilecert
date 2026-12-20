@@ -226,6 +226,7 @@ structure AuditOpts where
   strictMode     : Bool := false
   suggestFix     : Bool := false
   certOut        : Option String := none
+  sarifOut       : Option String := none
   maxCertSites   : Nat := 32
   baselinePath   : Option String := none
   constArgs      : List (String × Nat) := []
@@ -254,6 +255,7 @@ def parseAuditOpts (args : List String) (allowPtxFlags : Bool) : Except String A
     | "--strict" :: tl => o := { o with strictMode := true }; rest := tl
     | "--suggest-fix" :: tl => o := { o with suggestFix := true }; rest := tl
     | "--emit-cert" :: v :: tl => o := { o with certOut := some v }; rest := tl
+    | "--sarif-out" :: v :: tl => o := { o with sarifOut := some v }; rest := tl
     | "--baseline" :: v :: tl => o := { o with baselinePath := some v }; rest := tl
     | "--max-cert-sites" :: v :: tl =>
         match v.toNat? with
@@ -276,7 +278,7 @@ def parseAuditOpts (args : List String) (allowPtxFlags : Bool) : Except String A
         | _ => return .error s!"invalid --align-arg '{v}' (expected name:bytes)"
     | [tok] =>
         if tok == "--arch" || tok == "--assume" || tok == "--format" ||
-           tok == "--emit-cert" || tok == "--baseline" || tok == "--max-cert-sites" ||
+           tok == "--emit-cert" || tok == "--sarif-out" || tok == "--baseline" || tok == "--max-cert-sites" ||
            (allowPtxFlags && (tok == "--max-sites" || tok == "--align-arg")) then
           return .error s!"missing argument for '{tok}'"
         else if tok != "-" && tok.startsWith "-" then

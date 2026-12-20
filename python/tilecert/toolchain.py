@@ -570,13 +570,22 @@ def compile_cu_to_ptx(
     return False, eff_arch, _format_compile_error(last_err, "cuda")
 
 
+def _read_head(path: str, max_bytes: int = 8192) -> str:
+    """Read at most `max_bytes` from the start of a text file (avoids loading multi-MB PTX/SASS/ASM)."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def compile_ptx_to_sass(
     ptx_path: str,
     out_sass: str,
     arch: str = "auto",
 ) -> Tuple[bool, str, str]:
     """Assemble `.ptx` to `.cubin` with `ptxas` (CPU-only) and disassemble to SASS."""
-    eff_arch = _detect_ptx_arch(Path(ptx_path).read_text(errors="replace")) if arch == "auto" else arch
+    eff_arch = _detect_ptx_arch(_read_head(ptx_path, 8192)) if arch == "auto" else arch
     ptxas_bin = _find_tool("TILECERT_PTXAS", _ptxas_candidates())
     if not ptxas_bin:
         return False, eff_arch, "ptxas not found to assemble .ptx to SASS"
@@ -743,6 +752,47 @@ def compile_hip_to_asm(
     return False, eff_arch, _format_compile_error(last_err, "hip")
 
 
+_CC_INDEX_CACHE: Dict[Tuple[str, int], Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]] = {}
+
+
+def _get_compile_commands_index(
+    cc_path: str,
+) -> Optional[Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]]:
+    try:
+        cc_real = os.path.realpath(cc_path)
+        mtime_ns = os.stat(cc_real).st_mtime_ns
+    except OSError:
+        return None
+    key = (cc_real, mtime_ns)
+    cached = _CC_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        entries = json.loads(Path(cc_real).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(entries, list):
+        return None
+    by_real: Dict[str, Dict[str, Any]] = {}
+    by_base: Dict[str, Dict[str, Any]] = {}
+    for ent in entries:
+        if not isinstance(ent, dict):
+            continue
+        ef = str(ent.get("file", ""))
+        edir = str(ent.get("directory", ""))
+        cand = os.path.realpath(ef if os.path.isabs(ef) else os.path.join(edir, ef))
+        if cand not in by_real:
+            by_real[cand] = ent
+        base = os.path.basename(ef)
+        if base and base not in by_base:
+            by_base[base] = ent
+    res = (by_real, by_base)
+    if len(_CC_INDEX_CACHE) > 16:
+        _CC_INDEX_CACHE.clear()
+    _CC_INDEX_CACHE[key] = res
+    return res
+
+
 def _load_compile_commands_flags(
     cc_path: Optional[str], target_file: str
 ) -> Tuple[List[str], List[str], Optional[str]]:
@@ -750,29 +800,12 @@ def _load_compile_commands_flags(
     if not cc_path or not os.path.isfile(cc_path):
         return [], [], None
     import shlex
-    try:
-        entries = json.loads(Path(cc_path).read_text(encoding="utf-8"))
-    except Exception:
+    idx = _get_compile_commands_index(cc_path)
+    if idx is None:
         return [], [], None
-    if not isinstance(entries, list):
-        return [], [], None
+    by_real, by_base = idx
     target_abs = os.path.realpath(target_file)
-    target_base = os.path.basename(target_file)
-    matched: Optional[Dict[str, Any]] = None
-    for ent in entries:
-        if not isinstance(ent, dict):
-            continue
-        ef = str(ent.get("file", ""))
-        edir = str(ent.get("directory", ""))
-        cand = os.path.realpath(ef if os.path.isabs(ef) else os.path.join(edir, ef))
-        if cand == target_abs:
-            matched = ent
-            break
-    if matched is None:
-        for ent in entries:
-            if isinstance(ent, dict) and os.path.basename(str(ent.get("file", ""))) == target_base:
-                matched = ent
-                break
+    matched = by_real.get(target_abs) or by_base.get(os.path.basename(target_file))
     if matched is None:
         return [], [], None
     edir = str(matched.get("directory", ""))

@@ -135,7 +135,9 @@ def _detect_triton_artifact_provenance(
         meta_json = parent / f"{stem}.json"
         if meta_json.is_file():
             try:
-                meta = json.loads(meta_json.read_text(encoding="utf-8", errors="replace")[:8192])
+                with open(meta_json, "rb") as mfh:
+                    meta_head = mfh.read(8192).decode("utf-8", errors="replace")
+                meta = json.loads(meta_head)
                 if isinstance(meta, dict) and (
                     "triton_version" in meta
                     or ("num_warps" in meta and "num_stages" in meta and "hash" in meta)
@@ -147,7 +149,8 @@ def _detect_triton_artifact_provenance(
         pass
     try:
         if artifact_path and os.path.isfile(artifact_path):
-            head = Path(artifact_path).read_text(encoding="utf-8", errors="replace")[:65536]
+            with open(artifact_path, "rb") as afh:
+                head = afh.read(65536).decode("utf-8", errors="replace")
             if _TRITON_DWARF_PY_RE.search(head) or _TRITON_META_RE.search(head):
                 return "triton-binary-lowering"
     except OSError:

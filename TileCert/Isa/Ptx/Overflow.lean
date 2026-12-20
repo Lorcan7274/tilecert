@@ -593,7 +593,7 @@ private def stepPtxOvInst (st : PtxOvState) (pc : Nat) (inst : RawPtxInst)
     control-flow point (`bra`/`brx`/`call`/`ret`/`exit` or branch target), and whether
     any unmodeled indirect/unresolved control transfer exists (which fails closed on
     certificate emission). -/
-private def computePtxCfKills (k : ParsedPtxKernel) : Std.HashSet Nat × Array String × Bool := Id.run do
+private def computePtxCfKills (k : ParsedPtxKernel) : Std.HashSet Nat × Std.HashSet String × Bool := Id.run do
   let insts := k.insts
   let mut targets : Std.HashSet Nat := {}
   let mut firstCfPc : Nat := insts.size
@@ -621,19 +621,29 @@ private def computePtxCfKills (k : ParsedPtxKernel) : Std.HashSet Nat × Array S
             | none => hasUnresolvedCf := true
           else hasUnresolvedCf := true
   let mut defsSet : Std.HashSet String := {}
-  let mut defsArr : Array String := #[]
   for pc in [firstCfPc:insts.size] do
     let ins := insts[pc]!
     if !ins.isLabel && !isPtxStoreLikeDst ins then
       if let some d := ins.dst then
         let dr := stripPtxReg d
-        if isPtxRegName dr && !defsSet.contains dr then
+        if isPtxRegName dr then
           defsSet := defsSet.insert dr
-          defsArr := defsArr.push dr
-  return (targets, defsArr, hasUnresolvedCf)
+  return (targets, defsSet, hasUnresolvedCf)
 
-private def PtxOvState.killMany (st : PtxOvState) (regs : Array String) : PtxOvState :=
-  regs.foldl (fun s r => s.killReg r) st
+/-- Kill only registers currently live in `env` or `nonzeroRegs` that belong to `killSet`,
+    reducing control-flow kill cost from O(|branches| * |all_regs|) to O(|insts|) amortized. -/
+private def PtxOvState.killMany (st : PtxOvState) (killSet : Std.HashSet String) : PtxOvState := Id.run do
+  if killSet.isEmpty || (st.env.isEmpty && st.nonzeroRegs.isEmpty) then
+    return st
+  let mut toKill : Array String := #[]
+  for (r, _) in st.env.toList do
+    if killSet.contains r then toKill := toKill.push r
+  for r in st.nonzeroRegs.toList do
+    if killSet.contains r && !st.env.contains r then toKill := toKill.push r
+  let mut s := st
+  for r in toKill do
+    s := s.killReg r
+  return s
 
 /-- Analyze a parsed NVPTX kernel for address-sink 32-bit integer offset overflow,
     provable shift-amount UB, and unguarded address-calculation division by zero,

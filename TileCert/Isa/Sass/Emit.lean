@@ -253,32 +253,33 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"source_line\":{jsonOptNat s.sourceLine}" ++
     "}"
   let paramJsons := k.parametricSites.toList.map sassParamSiteToJson
-  let mut errList : List String := []
+  let mut errArr : Array String := #[]
   let mut hotConflicts : Nat := 0
   for s in k.sites do
     let pcHex := String.ofList (Nat.toDigits 16 s.pc)
     if !s.bankConflictFree && s.inLoop then
       hotConflicts := hotConflicts + 1
     if s.misaligned then
-      errList := errList ++ [s!"pc=0x{pcHex} {s.opcode}: misaligned shared-memory access"]
+      errArr := errArr.push s!"pc=0x{pcHex} {s.opcode}: misaligned shared-memory access"
     if s.writeRace then
-      errList := errList ++ [s!"pc=0x{pcHex} {s.opcode}: intra-warp shared-memory write race"]
+      errArr := errArr.push s!"pc=0x{pcHex} {s.opcode}: intra-warp shared-memory write race"
   for t in k.tmaSites do
     let pcHex := String.ofList (Nat.toDigits 16 t.pc)
     for e in t.errors do
-      errList := errList ++ [s!"pc=0x{pcHex} {e}"]
+      errArr := errArr.push s!"pc=0x{pcHex} {e}"
   for d in k.descSites do
     let pcHex := String.ofList (Nat.toDigits 16 d.pc)
     for e in d.errors do
-      errList := errList ++ [s!"pc=0x{pcHex} {e}"]
+      errArr := errArr.push s!"pc=0x{pcHex} {e}"
   for tm in k.tmemSites do
     let pcHex := String.ofList (Nat.toDigits 16 tm.pc)
     for e in tm.errors do
-      errList := errList ++ [s!"pc=0x{pcHex} {e}"]
+      errArr := errArr.push s!"pc=0x{pcHex} {e}"
   for ov in k.overflowFindings do
     if ov.proved then
       let pcHex := String.ofList (Nat.toDigits 16 ov.pc)
-      errList := errList ++ [s!"{ov.kind.tag} pc=0x{pcHex}: {ov.detail}"]
+      errArr := errArr.push s!"{ov.kind.tag} pc=0x{pcHex}: {ov.detail}"
+  let errList : List String := errArr.toList
   let tmaJsons := k.tmaSites.toList.map fun t =>
     "{" ++
     s!"\"pc\":{t.pc}," ++

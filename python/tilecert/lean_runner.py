@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -126,20 +127,47 @@ def _run_lean_audit(
             fl += ["--emit-cert", cert_path]
         return fl
 
-    r_json = subprocess.run([lean_cli, subcmd] + build_flags(True) + ["--json"], text=True, capture_output=True)
-    j_obj: Optional[Dict[str, Any]] = None
-    if r_json.stdout.strip().startswith("{"):
-        try:
-            j_obj = json.loads(r_json.stdout)
-        except json.JSONDecodeError:
-            j_obj = None
-
-    s_obj: Optional[Dict[str, Any]] = None
-    if want_sarif and j_obj is not None:
-        r_sarif = subprocess.run([lean_cli, subcmd] + build_flags(False) + ["--format", "sarif"], text=True, capture_output=True)
-        if r_sarif.stdout.strip().startswith("{"):
+    sarif_tmp: Optional[str] = None
+    if want_sarif:
+        fd, sarif_tmp = tempfile.mkstemp(prefix="tilecert_sarif_", suffix=".sarif")
+        os.close(fd)
+    try:
+        cmd = [lean_cli, subcmd] + build_flags(True) + ["--json"]
+        if sarif_tmp is not None:
+            cmd += ["--sarif-out", sarif_tmp]
+        r_json = subprocess.run(cmd, text=True, capture_output=True)
+        # Backward-compat fallback if an external older `tilecert-lean` rejects `--sarif-out`
+        used_single_pass = sarif_tmp is not None
+        if used_single_pass and r_json.returncode == 2 and "unknown flag '--sarif-out'" in r_json.stderr:
+            used_single_pass = False
+            r_json = subprocess.run([lean_cli, subcmd] + build_flags(True) + ["--json"], text=True, capture_output=True)
+        j_obj: Optional[Dict[str, Any]] = None
+        if r_json.stdout.strip().startswith("{"):
             try:
-                s_obj = json.loads(r_sarif.stdout)
+                j_obj = json.loads(r_json.stdout)
             except json.JSONDecodeError:
-                s_obj = None
-    return r_json.returncode, j_obj, s_obj, r_json.stderr.strip()
+                j_obj = None
+
+        s_obj: Optional[Dict[str, Any]] = None
+        if want_sarif and j_obj is not None:
+            if used_single_pass and sarif_tmp and os.path.isfile(sarif_tmp):
+                try:
+                    raw_s = Path(sarif_tmp).read_text(encoding="utf-8")
+                    if raw_s.strip().startswith("{"):
+                        s_obj = json.loads(raw_s)
+                except (OSError, json.JSONDecodeError):
+                    s_obj = None
+            else:
+                r_sarif = subprocess.run([lean_cli, subcmd] + build_flags(False) + ["--format", "sarif"], text=True, capture_output=True)
+                if r_sarif.stdout.strip().startswith("{"):
+                    try:
+                        s_obj = json.loads(r_sarif.stdout)
+                    except json.JSONDecodeError:
+                        s_obj = None
+        return r_json.returncode, j_obj, s_obj, r_json.stderr.strip()
+    finally:
+        if sarif_tmp:
+            try:
+                os.unlink(sarif_tmp)
+            except OSError:
+                pass

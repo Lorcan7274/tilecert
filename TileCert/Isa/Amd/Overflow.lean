@@ -576,7 +576,7 @@ private def isAmdCfOp (op : String) : Bool :=
   op.startsWith "s_branch" || op.startsWith "s_cbranch" || op.startsWith "s_endpgm" ||
   isAmdIndirectCfOp op
 
-private def computeAmdCfKillRegs (insts : Array RawAmdInst) : Array String × Bool := Id.run do
+private def computeAmdCfKillRegs (insts : Array RawAmdInst) : Std.HashSet String × Bool := Id.run do
   let mut firstCfIdx : Nat := insts.size
   let mut hasAnyBranch := false
   let mut hasAnyInternalLabel := false
@@ -592,19 +592,23 @@ private def computeAmdCfKillRegs (insts : Array RawAmdInst) : Array String × Bo
   -- or any indirect transfer (`s_setpc`/`s_swappc`/`s_call`) exists, fail closed on cert IR.
   let hasUnresolvedCf := hasIndirect || (hasAnyBranch && !hasAnyInternalLabel)
   let mut defsSet : Std.HashSet String := {}
-  let mut defsArr : Array String := #[]
   for idx in [firstCfIdx:insts.size] do
     let (written, _) := amdInstrWrittenAndReadRegs insts[idx]!
     for r in written do
-      if !defsSet.contains r then
-        defsSet := defsSet.insert r
-        defsArr := defsArr.push r
-  return (defsArr, hasUnresolvedCf)
+      defsSet := defsSet.insert r
+  return (defsSet, hasUnresolvedCf)
 
 private def killAmdRegs (st : AmdOvState) (regs : Array String) : AmdOvState :=
   let env' := regs.foldl (fun e r => e.erase r) st.env
   let ir' := regs.foldl (fun b r => killAmdIr b r) st.acc.ir
   { st.withIr ir' with env := env' }
+
+private def killAmdRegSet (st : AmdOvState) (killSet : Std.HashSet String) : AmdOvState := Id.run do
+  if killSet.isEmpty || st.env.isEmpty then return st
+  let mut toKill : Array String := #[]
+  for (r, _) in st.env.toList do
+    if killSet.contains r then toKill := toKill.push r
+  return killAmdRegs st toKill
 
 /-- Analyze an AMDGPU kernel's lines for address-sink 32-bit integer offset overflow
     and provable shift-amount UB, returning structured `OvAuditResult`. -/
@@ -613,7 +617,7 @@ def auditAmdAddressOverflowFull (lines : Array String)
     (constArgs : List (String × Nat) := []) : OvAuditResult := Id.run do
   let insts := parseAmdRawInsts lines fileTable
   let sinkPcs := computeAmdAddressSinkPcs insts
-  let (cfKillRegs, hasUnresolvedCf) := computeAmdCfKillRegs insts
+  let (cfKillSet, hasUnresolvedCf) := computeAmdCfKillRegs insts
   let mut initEnv : Std.HashMap String OvMeta := {}
   initEnv := initEnv.insert "v0" { range := IntRange.natRange 1023 }
   initEnv := initEnv.insert "v1" { range := IntRange.natRange 1023 }
@@ -633,7 +637,7 @@ def auditAmdAddressOverflowFull (lines : Array String)
   for idx in [0:insts.size] do
     let ins := insts[idx]!
     if idx > 0 && ins.startsBlock then
-      st := killAmdRegs st cfKillRegs
+      st := killAmdRegSet st cfKillSet
     if sinkPcs[idx]! then
       st := stepAmdOvInst st ins
     else
@@ -641,7 +645,7 @@ def auditAmdAddressOverflowFull (lines : Array String)
       if !written.isEmpty then
         st := killAmdRegs st written
     if isAmdIndirectCfOp ins.op || ins.op.startsWith "s_branch" || ins.op.startsWith "s_endpgm" then
-      st := killAmdRegs st cfKillRegs
+      st := killAmdRegSet st cfKillSet
   let irFinal := if hasUnresolvedCf then { st.acc.ir with truncated := true } else st.acc.ir
   let (finalIr, certStatus) := irFinal.finalizeWithStatus
   let bounds := if finalIr.isEmpty then #[] else st.acc.verifiedBounds

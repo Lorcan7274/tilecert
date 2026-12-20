@@ -262,6 +262,7 @@ private structure CliOpts where
   sfBufBytes : Option Nat := none
   outHpp : Option String := none
   outLean : Option String := none
+  sarifOut : Option String := none
   amdTarget : Option AmdOptTarget := none
   positional : List String := []
 
@@ -366,6 +367,7 @@ private partial def parseFlags (args : List String) (opts : CliOpts := {}) :
       | none => .error s!"invalid --buf-bytes '{v}'"
   | "--out-hpp" :: v :: rest => parseFlags rest { opts with outHpp := some v }
   | "--out-lean" :: v :: rest => parseFlags rest { opts with outLean := some v }
+  | "--sarif-out" :: v :: rest => parseFlags rest { opts with sarifOut := some v }
   | "--format" :: v :: rest => parseFlags rest { opts with format := some v }
   | [flag] =>
       if flag == "--layout" || flag == "--name" || flag == "-o" || flag == "--output" ||
@@ -376,7 +378,7 @@ private partial def parseFlags (args : List String) (opts : CliOpts := {}) :
          flag == "--expr" || flag == "--ptx-expr" || flag == "--read-expr" || flag == "--iv-bound" ||
          flag == "--fmt" || flag == "--mn" || flag == "--k" || flag == "--batches" ||
          flag == "--stride-sfk" || flag == "--buf-bytes" || flag == "--out-hpp" ||
-         flag == "--out-lean" || flag == "--format" then
+         flag == "--out-lean" || flag == "--sarif-out" || flag == "--format" then
         .error s!"missing argument for '{flag}'"
       else if flag.startsWith "-" then .error s!"unknown flag '{flag}'"
       else .ok { opts with positional := opts.positional ++ [flag] }
@@ -448,7 +450,7 @@ private def cmdScan (args : List String) : IO UInt32 := do
       let decls := scanSource content
       let mut passedCount : Nat := 0
       let mut failedCount : Nat := 0
-      let mut sarifFindings : List SarifFinding := []
+      let mut sarifFindings : Array SarifFinding := #[]
       if !sarifMode then
         IO.println s!"SCAN_FILE={filePath}"
         IO.println s!"ARCH={archName opts.arch}"
@@ -463,16 +465,19 @@ private def cmdScan (args : List String) : IO UInt32 := do
             else
               failedCount := failedCount + 1
               let rid := if !res.swizzleValid then "tilecert/invalid-swizzle" else "tilecert/bank-conflict"
-              sarifFindings := sarifFindings ++ [{ ruleId := rid, level := "error", message := s!"({d.sourceKind}) {d.name}: {res.diagnostic}", uri := filePath, line := d.line }]
+              sarifFindings := sarifFindings.push { ruleId := rid, level := "error", message := s!"({d.sourceKind}) {d.name}: {res.diagnostic}", uri := filePath, line := d.line }
               if !sarifMode then
                 IO.println s!"  [FAIL] line {d.line} ({d.sourceKind}) {d.name}: {res.diagnostic}"
         | .error e =>
             failedCount := failedCount + 1
-            sarifFindings := sarifFindings ++ [{ ruleId := "tilecert/invalid-swizzle", level := "error", message := s!"({d.sourceKind}) {d.name}: {e}", uri := filePath, line := d.line }]
+            sarifFindings := sarifFindings.push { ruleId := "tilecert/invalid-swizzle", level := "error", message := s!"({d.sourceKind}) {d.name}: {e}", uri := filePath, line := d.line }
             if !sarifMode then
               IO.println s!"  [FAIL] line {d.line} ({d.sourceKind}) {d.name}: {e}"
+      if let some sp := opts.sarifOut then
+        if let .error e := ← writeFileSafe sp (emitSarifJson tilecertVersion sarifFindings.toList) then
+          IO.eprintln s!"ERROR: {e}"; return 2
       if sarifMode then
-        IO.println (emitSarifJson tilecertVersion sarifFindings)
+        IO.println (emitSarifJson tilecertVersion sarifFindings.toList)
       else
         IO.println s!"SUMMARY: passed={passedCount} failed={failedCount} total={decls.length}"
       return (if failedCount == 0 then 0 else 1)
@@ -998,20 +1003,20 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
     let finalCert := if o.suggestFix then appendAmdSuggestedFixCerts baseCert kernels o.hotOnly else baseCert
     if let .error e := ← writeFileSafe cp finalCert then
       IO.eprintln s!"ERROR: {e}"; return 2
-  if o.sarifMode then
-    let mut findings : List SarifFinding := []
+  if o.sarifMode || o.sarifOut.isSome then
+    let mut findings : Array SarifFinding := #[]
     for k in kernels do
       for s in k.sites do
         let uri := s.sourceFile.getD defaultUri
         let ln := s.sourceLine.getD 1
         if !s.boundsOk then
-          findings := findings ++ [{ ruleId := "tilecert/bounds-violation", level := "error", message := s!"{k.name}: {s.opcode} LDS out-of-bounds access", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/bounds-violation", level := "error", message := s!"{k.name}: {s.opcode} LDS out-of-bounds access", uri := uri, line := ln }
         if s.uninitRead then
-          findings := findings ++ [{ ruleId := "tilecert/uninit-read", level := "error", message := s!"{k.name}: {s.opcode} reads uninitialized LDS", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/uninit-read", level := "error", message := s!"{k.name}: {s.opcode} reads uninitialized LDS", uri := uri, line := ln }
         if !s.aligned then
-          findings := findings ++ [{ ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: {s.opcode} misaligned LDS access", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: {s.opcode} misaligned LDS access", uri := uri, line := ln }
         if s.writeCollision then
-          findings := findings ++ [{ ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: {s.opcode} concurrent LDS write collision", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: {s.opcode} concurrent LDS write collision", uri := uri, line := ln }
         if !s.bankConflictFree && (!o.hotOnly || s.inLoop) then
           let fixSuffix :=
             if o.suggestFix && s.kind != .atomic then
@@ -1019,7 +1024,7 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
-          findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: {s.opcode} LDS bank conflict (maxWay={s.maxWay}, stalls={s.excessWavefronts}){fixSuffix}", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: {s.opcode} LDS bank conflict (maxWay={s.maxWay}, stalls={s.excessWavefronts}){fixSuffix}", uri := uri, line := ln }
       for ps in k.parametricSites do
         if ps.verdict != .alwaysBcf then
           let uri := ps.sourceFile.getD defaultUri
@@ -1034,27 +1039,35 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
               | some r => s!" | parametric fix: pad +{r.padBytes}B when stride%{r.periodBytes} ∈ {r.badResidues}"
               | none => ""
             else ""
-          findings := findings ++ [{ ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }]
-      findings := findings ++ overflowFindingsToSarif (some k.name) defaultUri false false k.overflowFindings
+          findings := findings.push { ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }
+      for f in overflowFindingsToSarif (some k.name) defaultUri false false k.overflowFindings do
+        findings := findings.push f
       for e in k.errors do
         if let some rid := errorSarifRule? e then
-          findings := findings ++ [{ ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
+          findings := findings.push { ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }
       if k.scratchHotOps > 0 then
-        findings := findings ++ [{ ruleId := "tilecert/hot-loop-spills", level := "warning", message := s!"{k.name}: {k.scratchHotOps} hot-loop scratch/spill op(s) ({k.scratchLoadOps} loads, {k.scratchStoreOps} stores, {k.scratchBytes}B private segment)", uri := defaultUri, line := 1 }]
+        findings := findings.push { ruleId := "tilecert/hot-loop-spills", level := "warning", message := s!"{k.name}: {k.scratchHotOps} hot-loop scratch/spill op(s) ({k.scratchLoadOps} loads, {k.scratchStoreOps} stores, {k.scratchBytes}B private segment)", uri := defaultUri, line := 1 }
       for w in k.warnings do
         if let some (rid, lvl) := warningSarifRule? w then
-          findings := findings ++ [{ ruleId := rid, level := lvl, message := s!"{k.name}: {w}", uri := defaultUri, line := 1 }]
-    IO.println (emitSarifJson tilecertVersion findings)
+          findings := findings.push { ruleId := rid, level := lvl, message := s!"{k.name}: {w}", uri := defaultUri, line := 1 }
+    let sarifJson := emitSarifJson tilecertVersion findings.toList
+    if let some sp := o.sarifOut then
+      if let .error e := ← writeFileSafe sp sarifJson then
+        IO.eprintln s!"ERROR: {e}"; return 2
+    if o.sarifMode then
+      IO.println sarifJson
+  if o.sarifMode then
+    pure ()
   else if o.jsonMode then
     let baseJson := auditAmdResultsToJson kernels
     if o.suggestFix then
-      let mut fixes : List (String × Nat × String × String) := []
+      let mut fixes : Array (String × Nat × String × String) := #[]
       for k in kernels do
         for s in k.sites do
           if !s.bankConflictFree && s.kind != .atomic && (!o.hotOnly || s.inLoop) then
             if let some f := suggestAmdFixStr k.arch s.width s.sampleAddrs k.staticLdsBytes then
-              fixes := fixes ++ [(k.name, s.pc, s.opcode, f)]
-      IO.println (injectJsonFixes baseJson fixes)
+              fixes := fixes.push (k.name, s.pc, s.opcode, f)
+      IO.println (injectJsonFixes baseJson fixes.toList)
     else
       IO.println baseJson
   else
@@ -1168,20 +1181,20 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
     let finalCert := if o.suggestFix then appendPtxSuggestedFixCerts baseCert kernels o.hotOnly else baseCert
     if let .error e := ← writeFileSafe cp finalCert then
       IO.eprintln s!"ERROR: {e}"; return 2
-  if o.sarifMode then
-    let mut findings : List SarifFinding := []
+  if o.sarifMode || o.sarifOut.isSome then
+    let mut findings : Array SarifFinding := #[]
     for k in kernels do
       for s in k.sites do
         let uri := s.sourceFile.getD defaultUri
         let ln := s.sourceLine.getD 1
         if !s.boundsOk then
-          findings := findings ++ [{ ruleId := "tilecert/bounds-violation", level := "error", message := s!"{k.name}: {s.opcode} shared-memory out-of-bounds access", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/bounds-violation", level := "error", message := s!"{k.name}: {s.opcode} shared-memory out-of-bounds access", uri := uri, line := ln }
         if s.uninitRead then
-          findings := findings ++ [{ ruleId := "tilecert/uninit-read", level := "error", message := s!"{k.name}: {s.opcode} reads uninitialized shared memory", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/uninit-read", level := "error", message := s!"{k.name}: {s.opcode} reads uninitialized shared memory", uri := uri, line := ln }
         if s.misaligned then
-          findings := findings ++ [{ ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: {s.opcode} misaligned shared-memory access", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: {s.opcode} misaligned shared-memory access", uri := uri, line := ln }
         if s.writeRace then
-          findings := findings ++ [{ ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: {s.opcode} concurrent shared-memory write race", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: {s.opcode} concurrent shared-memory write race", uri := uri, line := ln }
         if !s.bankConflictFree && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
           let fixSuffix :=
             if o.suggestFix then
@@ -1189,7 +1202,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
-          findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: {s.opcode} bank conflict (maxWay={s.maxWay}, excess={s.excessWavefronts}){fixSuffix}", uri := uri, line := ln }]
+          findings := findings.push { ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: {s.opcode} bank conflict (maxWay={s.maxWay}, excess={s.excessWavefronts}){fixSuffix}", uri := uri, line := ln }
       for ps in k.parametricSites do
         if ps.verdict != .alwaysBcf then
           let uri := ps.sourceFile.getD defaultUri
@@ -1202,25 +1215,33 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
               | some r => s!" | parametric fix: pad +{r.padBytes}B when stride%{r.periodBytes} ∈ {r.badResidues}"
               | none => ""
             else ""
-          findings := findings ++ [{ ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }]
-      findings := findings ++ overflowFindingsToSarif (some k.name) defaultUri false false k.overflowFindings
+          findings := findings.push { ruleId := "tilecert/parametric-bank-conflict", level := lvl, message := s!"{k.name}: {ps.opcode} runtime param `{ps.paramName}` ({ps.verdict.toStr}, precondition: {ps.precondition}, worst={ps.worstWay}-way){fixSfx}", uri := uri, line := ln }
+      for f in overflowFindingsToSarif (some k.name) defaultUri false false k.overflowFindings do
+        findings := findings.push f
       for e in k.errors do
         if let some rid := errorSarifRule? e then
-          findings := findings ++ [{ ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }]
+          findings := findings.push { ruleId := rid, level := "error", message := s!"{k.name}: {e}", uri := defaultUri, line := 1 }
       for w in k.warnings do
         if let some (rid, lvl) := warningSarifRule? w then
-          findings := findings ++ [{ ruleId := rid, level := lvl, message := s!"{k.name}: {w}", uri := defaultUri, line := 1 }]
-    IO.println (emitSarifJson tilecertVersion findings)
+          findings := findings.push { ruleId := rid, level := lvl, message := s!"{k.name}: {w}", uri := defaultUri, line := 1 }
+    let sarifJson := emitSarifJson tilecertVersion findings.toList
+    if let some sp := o.sarifOut then
+      if let .error e := ← writeFileSafe sp sarifJson then
+        IO.eprintln s!"ERROR: {e}"; return 2
+    if o.sarifMode then
+      IO.println sarifJson
+  if o.sarifMode then
+    pure ()
   else if o.jsonMode then
     let baseJson := auditPtxResultsToJson kernels
     if o.suggestFix then
-      let mut fixes : List (String × Nat × String × String) := []
+      let mut fixes : Array (String × Nat × String × String) := #[]
       for k in kernels do
         for s in k.sites do
           if !s.bankConflictFree && s.kind != .atomic && s.impactTier != "likely-ptxas-fused" && (!o.hotOnly || s.inLoop) then
             if let some f := suggestPtxFixStr k.arch s.effectiveWidth s.sampleAddrs then
-              fixes := fixes ++ [(k.name, s.pc, s.opcode, f)]
-      IO.println (injectJsonFixes baseJson fixes)
+              fixes := fixes.push (k.name, s.pc, s.opcode, f)
+      IO.println (injectJsonFixes baseJson fixes.toList)
     else
       IO.println baseJson
   else
@@ -1316,17 +1337,17 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
   let hasErrors := kernels.any fun k =>
     k.errorSites > 0 ||
     (o.strictMode && (k.unresolvedSites > 0 || k.parametricSites.any (fun ps => ps.verdict != .alwaysBcf)))
-  if o.sarifMode then
-    let mut findings : List SarifFinding := []
+  if o.sarifMode || o.sarifOut.isSome then
+    let mut findings : Array SarifFinding := #[]
     for k in kernels do
       for s in k.sites do
         if o.hotOnly && !s.inLoop then continue
         let fUri := s.sourceFile.getD srcName
         let fLine := s.sourceLine.getD 1
         if s.misaligned then
-          findings := findings ++ [{ ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} misaligned shared-memory access", uri := fUri, line := fLine }]
+          findings := findings.push { ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} misaligned shared-memory access", uri := fUri, line := fLine }
         if s.writeRace then
-          findings := findings ++ [{ ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} concurrent shared-memory write race", uri := fUri, line := fLine }]
+          findings := findings.push { ruleId := "tilecert/write-race", level := "error", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} concurrent shared-memory write race", uri := fUri, line := fLine }
         if s.resolved && !s.bankConflictFree then
           let fixSuffix :=
             if o.suggestFix then
@@ -1334,39 +1355,47 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
-          findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} bank conflict (maxWay={s.maxWay}, excess={s.excessWavefronts}){fixSuffix}", uri := fUri, line := fLine }]
+          findings := findings.push { ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {s.opcode} pc=0x{Nat.toDigits 16 s.pc |> String.ofList} bank conflict (maxWay={s.maxWay}, excess={s.excessWavefronts}){fixSuffix}", uri := fUri, line := fLine }
       for ps in k.parametricSites do
         if o.hotOnly && !ps.inLoop then continue
         let fUri := ps.sourceFile.getD srcName
         let fLine := ps.sourceLine.getD 1
         if ps.verdict == .alwaysConflict then
-          findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} unconditional parametric conflict over {ps.paramName} (worstWay={ps.worstWay})", uri := fUri, line := fLine }]
+          findings := findings.push { ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} unconditional parametric conflict over {ps.paramName} (worstWay={ps.worstWay})", uri := fUri, line := fLine }
         else if ps.verdict == .conditionalBcf then
-          findings := findings ++ [{ ruleId := "tilecert/parametric-precondition", level := "note", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} conditional BCF: {ps.precondition} (worstWay={ps.worstWay})", uri := fUri, line := fLine }]
+          findings := findings.push { ruleId := "tilecert/parametric-precondition", level := "note", message := s!"{k.name}: SASS {ps.opcode} pc=0x{Nat.toDigits 16 ps.pc |> String.ofList} conditional BCF: {ps.precondition} (worstWay={ps.worstWay})", uri := fUri, line := fLine }
       for t in k.tmaSites do
         if !t.ok then
           let fUri := t.sourceFile.getD srcName
           let fLine := t.sourceLine.getD 1
           let msg := String.intercalate "; " t.errors.toList
-          findings := findings ++ [{ ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: SASS {t.opcode} pc=0x{Nat.toDigits 16 t.pc |> String.ofList} {msg}", uri := fUri, line := fLine }]
+          findings := findings.push { ruleId := "tilecert/alignment-trap", level := "error", message := s!"{k.name}: SASS {t.opcode} pc=0x{Nat.toDigits 16 t.pc |> String.ofList} {msg}", uri := fUri, line := fLine }
       for d in k.descSites do
         if !d.ok then
           let fUri := d.sourceFile.getD srcName
           let fLine := d.sourceLine.getD 1
           let msg := String.intercalate "; " d.errors.toList
-          findings := findings ++ [{ ruleId := "tilecert/descriptor-error", level := "error", message := s!"{k.name}: SASS {d.opcode} ({d.regName}) pc=0x{Nat.toDigits 16 d.pc |> String.ofList} {msg}", uri := fUri, line := fLine }]
+          findings := findings.push { ruleId := "tilecert/descriptor-error", level := "error", message := s!"{k.name}: SASS {d.opcode} ({d.regName}) pc=0x{Nat.toDigits 16 d.pc |> String.ofList} {msg}", uri := fUri, line := fLine }
       for tm in k.tmemSites do
         if !tm.ok then
           let fUri := tm.sourceFile.getD srcName
           let fLine := tm.sourceLine.getD 1
           let msg := String.intercalate "; " tm.errors.toList
-          findings := findings ++ [{ ruleId := "tilecert/tmem-error", level := "error", message := s!"{k.name}: SASS {tm.opcode} pc=0x{Nat.toDigits 16 tm.pc |> String.ofList} {msg}", uri := fUri, line := fLine }]
-      findings := findings ++ overflowFindingsToSarif (some k.name) srcName true false k.overflowFindings
+          findings := findings.push { ruleId := "tilecert/tmem-error", level := "error", message := s!"{k.name}: SASS {tm.opcode} pc=0x{Nat.toDigits 16 tm.pc |> String.ofList} {msg}", uri := fUri, line := fLine }
+      for f in overflowFindingsToSarif (some k.name) srcName true false k.overflowFindings do
+        findings := findings.push f
       for w in k.warnings do
         if !isOverflowDiagMsg w then
           if let some (ruleId, lvl) := warningSarifRule? w true then
-            findings := findings ++ [{ ruleId, level := lvl, message := s!"{k.name}: {w}", uri := srcName, line := 1 }]
-    IO.println (emitSarifJson tilecertVersion findings)
+            findings := findings.push { ruleId, level := lvl, message := s!"{k.name}: {w}", uri := srcName, line := 1 }
+    let sarifJson := emitSarifJson tilecertVersion findings.toList
+    if let some sp := o.sarifOut then
+      if let .error e := ← writeFileSafe sp sarifJson then
+        IO.eprintln s!"ERROR: {e}"; return 2
+    if o.sarifMode then
+      IO.println sarifJson
+  if o.sarifMode then
+    pure ()
   else if o.jsonMode then
     let kJsons := kernels.toList.map sassKernelToJson
     IO.println ("{" ++ s!"\"file\":\"{jsonEscape srcName}\",\"kernels\":[{String.intercalate "," kJsons}]" ++ "}")
@@ -1477,30 +1506,38 @@ private def cmdAuditTtgir (args : List String) : IO UInt32 := do
   let ttgirSuggest (s : TtgirSharedAllocSite) : Option String :=
     if !o.suggestFix || s.bcf then none
     else suggestTtgirGluonFix res.target s
-  if o.sarifMode then
-    let mut findings : List SarifFinding := []
+  if o.sarifMode || o.sarifOut.isSome then
+    let mut findings : Array SarifFinding := #[]
     for s in res.sharedAllocs do
       if !s.valid then
-        findings := findings ++ [{ ruleId := "tilecert/invalid-swizzle", level := "error", message := s!"{s.kernelName}: invalid shared encoding {s.encName} shape={s.shapePerCTA}", uri := srcName, line := s.lineNo }]
+        findings := findings.push { ruleId := "tilecert/invalid-swizzle", level := "error", message := s!"{s.kernelName}: invalid shared encoding {s.encName} shape={s.shapePerCTA}", uri := srcName, line := s.lineNo }
       else if !s.bcf then
         let fixSuffix := match ttgirSuggest s with | some f => s!" | suggested fix: {f}" | none => ""
-        findings := findings ++ [{ ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{s.kernelName}: {s.encName} shape={s.shapePerCTA} stall={s.stallMetric}{fixSuffix}", uri := srcName, line := s.lineNo }]
+        findings := findings.push { ruleId := "tilecert/bank-conflict", level := "warning", message := s!"{s.kernelName}: {s.encName} shape={s.shapePerCTA} stall={s.stallMetric}{fixSuffix}", uri := srcName, line := s.lineNo }
     for t in res.tmemAllocs do
       if !t.valid then
-        findings := findings ++ [{ ruleId := "tilecert/tmem-error", level := "error", message := s!"{t.kernelName}: invalid TMEM alloc {t.encName} shape={t.shape} cols={t.requiredCols}", uri := srcName, line := t.lineNo }]
-    findings := findings ++ overflowFindingsToSarif none srcName false true res.overflowFindings
+        findings := findings.push { ruleId := "tilecert/tmem-error", level := "error", message := s!"{t.kernelName}: invalid TMEM alloc {t.encName} shape={t.shape} cols={t.requiredCols}", uri := srcName, line := t.lineNo }
+    for f in overflowFindingsToSarif none srcName false true res.overflowFindings do
+      findings := findings.push f
     for e in res.errors do
       if let some rid := errorSarifRule? e false then
-        findings := findings ++ [{ ruleId := rid, level := "error", message := e, uri := srcName, line := 1 }]
-    IO.println (emitSarifJson tilecertVersion findings)
+        findings := findings.push { ruleId := rid, level := "error", message := e, uri := srcName, line := 1 }
+    let sarifJson := emitSarifJson tilecertVersion findings.toList
+    if let some sp := o.sarifOut then
+      if let .error e := ← writeFileSafe sp sarifJson then
+        IO.eprintln s!"ERROR: {e}"; return 2
+    if o.sarifMode then
+      IO.println sarifJson
+  if o.sarifMode then
+    pure ()
   else if o.jsonMode then
     let baseJson := ttgirModuleResultToJson res srcName
     if o.suggestFix then
-      let mut fixes : List (String × Nat × String × String) := []
+      let mut fixes : Array (String × Nat × String × String) := #[]
       for s in res.sharedAllocs do
         if let some f := ttgirSuggest s then
-          fixes := fixes ++ [(s.kernelName, s.lineNo, s.encName, f)]
-      IO.println (injectJsonFixes baseJson fixes)
+          fixes := fixes.push (s.kernelName, s.lineNo, s.encName, f)
+      IO.println (injectJsonFixes baseJson fixes.toList)
     else
       IO.println baseJson
   else
