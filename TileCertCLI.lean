@@ -195,7 +195,7 @@ private def verifyExpr (expr : LayoutExpr) (arch : GpuArch) (elemBytesOpt : Opti
         diagnostic := s!"valid {formatSwizzle sw} (arch={archName arch}, tma={tmaStr}, align={byteSw.maxAlignment}B)"
       }
 
-private def tilecertVersion : String := "0.5.4"
+private def tilecertVersion : String := "0.5.5"
 
 private def printUsage : IO Unit := do
   IO.println s!"tilecert-lean {tilecertVersion} — Verified GPU Memory-Layout Auditor & Optimizer"
