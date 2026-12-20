@@ -6,6 +6,7 @@ python/tilecert/bin/
 
 # Python virtual environments & caches
 .venv/
+uv.lock
 __pycache__/
 *.pyc
 .pytest_cache/
