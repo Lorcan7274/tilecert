@@ -206,6 +206,7 @@ structure SpirvModule where
   localSizes     : Std.HashMap Nat (Nat × Nat × Nat)    -- entryId -> (lx, ly, lz)
   types          : Std.HashMap Nat SpirvType
   consts         : Std.HashMap Nat Int
+  constComps     : Std.HashMap Nat (Array Int) := {}
   builtIns       : Std.HashMap Nat Nat                  -- varId/member -> BuiltIn enum
   arrayStrides   : Std.HashMap Nat Nat                  -- typeId -> byte stride
   memberOffsets  : Std.HashMap (Nat × Nat) Nat          -- (structTyId, memberIdx) -> byte offset
@@ -294,6 +295,7 @@ def parseSpirvModule (bin : SpirvBinary) : SpirvModule := Id.run do
   let mut localSizes : Std.HashMap Nat (Nat × Nat × Nat) := {}
   let mut types : Std.HashMap Nat SpirvType := {}
   let mut consts : Std.HashMap Nat Int := {}
+  let mut constComps : Std.HashMap Nat (Array Int) := {}
   let mut builtIns : Std.HashMap Nat Nat := {}
   let mut arrayStrides : Std.HashMap Nat Nat := {}
   let mut memberOffsets : Std.HashMap (Nat × Nat) Nat := {}
@@ -347,8 +349,8 @@ def parseSpirvModule (bin : SpirvBinary) : SpirvModule := Id.run do
     | 4456 => -- OpTypeCooperativeMatrixKHR id elemTy scope rows cols use
         if ops.size ≥ 5 then
           types := types.insert ops[0]!.toNat (.coopMat ops[1]!.toNat ops[3]!.toNat ops[4]!.toNat)
-    | 41 => if ops.size ≥ 2 then consts := consts.insert ops[1]!.toNat 1
-    | 42 => if ops.size ≥ 2 then consts := consts.insert ops[1]!.toNat 0
+    | 41 | 48 => if ops.size ≥ 2 then consts := consts.insert ops[1]!.toNat 1
+    | 42 | 49 => if ops.size ≥ 2 then consts := consts.insert ops[1]!.toNat 0
     | 43 | 50 => -- OpConstant / OpSpecConstant resTy resId val...
         if ops.size ≥ 3 then
           let tyId := ops[0]!.toNat
@@ -361,11 +363,36 @@ def parseSpirvModule (bin : SpirvBinary) : SpirvModule := Id.run do
             if isSigned && w0 ≥ 0x80000000 then Int.ofNat w0 - (1 <<< 32)
             else Int.ofNat w0
           consts := consts.insert resId v
-    | 52 => -- OpSpecConstantOp resTy resId subOpcode op0 [op1]
+    | 44 | 51 => -- OpConstantComposite / OpSpecConstantComposite resTy resId constituents...
+        if ops.size ≥ 3 then
+          let resId := ops[1]!.toNat
+          let isWgSize := builtIns[resId]? == some 25
+          let mut vals : Array Int := Array.mkEmpty (ops.size - 2)
+          let mut allOk := true
+          for k in [2:ops.size] do
+            match consts[ops[k]!.toNat]? with
+            | some v =>
+                -- GLSL `layout(local_size_x_id = ...)` emits placeholder default 1;
+                -- materialize a realistic 4-warp (128-lane) workgroup for static analysis.
+                let v' := if isWgSize && k == 2 && ins.opcode == 51 && v ≤ 1 then 128 else v
+                vals := vals.push v'
+            | none => allOk := false
+          if allOk then
+            constComps := constComps.insert resId vals
+    | 52 => -- OpSpecConstantOp resTy resId subOpcode op0 [op1 [op2]]
         if ops.size ≥ 4 then
           let resId := ops[1]!.toNat
           let subOp := ops[2]!.toNat
-          if ops.size == 4 then
+          if subOp == 81 && ops.size ≥ 5 then -- OpCompositeExtract
+            if let some arr := constComps[ops[3]!.toNat]? then
+              let idx := ops[4]!.toNat
+              if idx < arr.size then
+                consts := consts.insert resId arr[idx]!
+          else if subOp == 169 && ops.size ≥ 6 then -- OpSelect
+            if let (some c, some a, some b) :=
+                (consts[ops[3]!.toNat]?, consts[ops[4]!.toNat]?, consts[ops[5]!.toNat]?) then
+              consts := consts.insert resId (if c != 0 then a else b)
+          else if ops.size == 4 then
             if let some a := consts[ops[3]!.toNat]? then
               if subOp == 113 || subOp == 114 || subOp == 124 then
                 consts := consts.insert resId a
@@ -383,9 +410,24 @@ def parseSpirvModule (bin : SpirvBinary) : SpirvModule := Id.run do
                 | 137 | 138 | 139 => if b == 0 then none else some (a % b)
                 | 196 => some (Int.ofNat ((UInt32.ofNat a.toNat <<< UInt32.ofNat (b.toNat % 32)).toNat))
                 | 194 => some (Int.ofNat ((UInt32.ofNat a.toNat >>> UInt32.ofNat (b.toNat % 32)).toNat))
+                | 195 => some (a / (1 <<< (b.toNat % 32)))
                 | 197 => some (Int.ofNat ((UInt32.ofNat a.toNat ||| UInt32.ofNat b.toNat).toNat))
                 | 198 => some (Int.ofNat ((UInt32.ofNat a.toNat ^^^ UInt32.ofNat b.toNat).toNat))
                 | 199 => some (Int.ofNat ((UInt32.ofNat a.toNat &&& UInt32.ofNat b.toNat).toNat))
+                | 164 => some (if (a != 0) == (b != 0) then 1 else 0)
+                | 165 => some (if (a != 0) != (b != 0) then 1 else 0)
+                | 166 => some (if a != 0 || b != 0 then 1 else 0)
+                | 167 => some (if a != 0 && b != 0 then 1 else 0)
+                | 170 => some (if a == b then 1 else 0)
+                | 171 => some (if a != b then 1 else 0)
+                | 172 => some (if UInt32.ofNat a.toNat > UInt32.ofNat b.toNat then 1 else 0)
+                | 173 => some (if a > b then 1 else 0)
+                | 174 => some (if UInt32.ofNat a.toNat ≥ UInt32.ofNat b.toNat then 1 else 0)
+                | 175 => some (if a ≥ b then 1 else 0)
+                | 176 => some (if UInt32.ofNat a.toNat < UInt32.ofNat b.toNat then 1 else 0)
+                | 177 => some (if a < b then 1 else 0)
+                | 178 => some (if UInt32.ofNat a.toNat ≤ UInt32.ofNat b.toNat then 1 else 0)
+                | 179 => some (if a ≤ b then 1 else 0)
                 | _ => none
               if let some v := v? then consts := consts.insert resId v
     | 71 => -- OpDecorate target decor [lit]
@@ -418,11 +460,32 @@ def parseSpirvModule (bin : SpirvBinary) : SpirvModule := Id.run do
     | _ => pure ()
 
   return {
-    bin, names, entryPoints, localSizes, types, consts,
+    bin, names, entryPoints, localSizes, types, consts, constComps,
     builtIns, arrayStrides, memberOffsets, workgroupVars, allVars
   }
 
-/-- Compute static byte size of a SPIR-V type (bounded recursion). -/
+private def spirvAlignUp (off align : Nat) : Nat :=
+  if align ≤ 1 then off else ((off + align - 1) / align) * align
+
+/-- Natural scalar/vector/struct byte alignment for Workgroup memory layout (when no explicit
+    `Offset`/`ArrayStride` decoration is present on a Workgroup struct). -/
+partial def spirvTypeAlign (m : SpirvModule) (tyId : Nat) (fuel : Nat := 16) : Nat :=
+  if fuel == 0 then 4
+  else match m.types[tyId]? with
+  | some (.int bits _) => max 1 (bits / 8)
+  | some (.float bits) => max 1 (bits / 8)
+  | some .bool => 4
+  | some (.vec elemTy cnt) =>
+      let e := spirvTypeAlign m elemTy (fuel - 1)
+      let c := if cnt == 3 then 4 else cnt
+      max e (e * c)
+  | some (.mat colTy _) => spirvTypeAlign m colTy (fuel - 1)
+  | some (.arr elemTy _) | some (.rtArr elemTy) => spirvTypeAlign m elemTy (fuel - 1)
+  | some (.structT members) =>
+      members.foldl (fun acc mt => max acc (spirvTypeAlign m mt (fuel - 1))) 1
+  | _ => 4
+
+/-- Compute static byte size of a SPIR-V type (bounded recursion, with natural struct padding). -/
 partial def spirvTypeBytes (m : SpirvModule) (tyId : Nat) (fuel : Nat := 16) : Nat :=
   if fuel == 0 then 4
   else match m.types[tyId]? with
@@ -439,12 +502,30 @@ partial def spirvTypeBytes (m : SpirvModule) (tyId : Nat) (fuel : Nat := 16) : N
       elemSz * len
   | some (.structT members) => Id.run do
       let mut off := 0
+      let mut maxAlign := 1
       for idx in [0:members.size] do
+        let mAl := spirvTypeAlign m members[idx]! (fuel - 1)
         let mSz := spirvTypeBytes m members[idx]! (fuel - 1)
-        let mOff := m.memberOffsets[(tyId, idx)]?.getD off
+        maxAlign := max maxAlign mAl
+        let mOff := m.memberOffsets[(tyId, idx)]?.getD (spirvAlignUp off mAl)
         off := max off (mOff + mSz)
-      return off
+      return spirvAlignUp off maxAlign
   | _ => 4
+
+private def spirvStructMemberOffset (m : SpirvModule) (structTyId : Nat)
+    (members : Array Nat) (memberIdx : Nat) : Nat :=
+  match m.memberOffsets[(structTyId, memberIdx)]? with
+  | some o => o
+  | none => Id.run do
+      let mut off := 0
+      for k in [0:min memberIdx members.size] do
+        let mAl := spirvTypeAlign m members[k]!
+        let mSz := spirvTypeBytes m members[k]!
+        let mOff := m.memberOffsets[(structTyId, k)]?.getD (spirvAlignUp off mAl)
+        off := max off (mOff + mSz)
+      if memberIdx < members.size then
+        spirvAlignUp off (spirvTypeAlign m members[memberIdx]!)
+      else off
 
 private def bytesToNvidiaWidth (b : Nat) : AccessWidth :=
   if b ≤ 1 then .b8
@@ -519,10 +600,14 @@ private def evalSpirvInsts (m : SpirvModule) (insts : Array SpirvInst)
   let mut env : Std.HashMap Nat SpirvVal := {}
   for (cid, cv) in m.consts.toList do
     env := env.insert cid (.scalar (mkUniformVec sgSize cv))
+  for (cid, arr) in m.constComps.toList do
+    if arr.size ≥ 3 then
+      env := env.insert cid (.vec3 (mkUniformVec sgSize arr[0]!) (mkUniformVec sgSize arr[1]!) (mkUniformVec sgSize arr[2]!))
   for (vid, (ptTy, nm)) in m.workgroupVars.toList do
     env := env.insert vid (.wgPtr vid nm ptTy (mkUniformVec sgSize 0))
   for (vid, bi) in m.builtIns.toList do
-    env := env.insert vid (.builtInPtr bi none)
+    if !env.contains vid then
+      env := env.insert vid (.builtInPtr bi none)
 
   let lanesX : Array Int := Array.ofFn fun (i : Fin sgSize) => Int.ofNat (warpBaseX + i.val)
   let lanesLocal : Array Int := Array.ofFn fun (i : Fin sgSize) => Int.ofNat i.val
@@ -540,12 +625,25 @@ private def evalSpirvInsts (m : SpirvModule) (insts : Array SpirvInst)
           let ptrId := ops[2]!.toNat
           match env[ptrId]? with
           | some (.builtInPtr bi comp?) =>
-              if bi == SPV_BUILTIN_LOCAL_INV_ID then
+              if bi == SPV_BUILTIN_LOCAL_INV_ID || bi == 28 then -- LocalInvocationId / GlobalInvocationId (CTA 0)
                 match comp? with
                 | none => env := env.insert resId (.vec3 lanesX lanesY lanesZ)
                 | some 0 => env := env.insert resId (.scalar lanesX)
                 | some 1 => env := env.insert resId (.scalar lanesY)
                 | some _ => env := env.insert resId (.scalar lanesZ)
+              else if bi == 26 then -- WorkgroupId (CTA 0)
+                match comp? with
+                | none => env := env.insert resId (.vec3 (mkUniformVec sgSize 0) (mkUniformVec sgSize 0) (mkUniformVec sgSize 0))
+                | some _ => env := env.insert resId (.scalar (mkUniformVec sgSize 0))
+              else if bi == 24 then -- NumWorkgroups (1,1,1)
+                match comp? with
+                | none => env := env.insert resId (.vec3 (mkUniformVec sgSize 1) (mkUniformVec sgSize 1) (mkUniformVec sgSize 1))
+                | some _ => env := env.insert resId (.scalar (mkUniformVec sgSize 1))
+              else if bi == 25 then -- WorkgroupSize
+                match comp? with
+                | none => env := env.insert resId (.vec3 (mkUniformVec sgSize (Int.ofNat localSizeX)) (mkUniformVec sgSize 1) (mkUniformVec sgSize 1))
+                | some 0 => env := env.insert resId (.scalar (mkUniformVec sgSize (Int.ofNat localSizeX)))
+                | some _ => env := env.insert resId (.scalar (mkUniformVec sgSize 1))
               else if bi == SPV_BUILTIN_LOCAL_INV_IDX then
                 env := env.insert resId (.scalar lanesFlat)
               else if bi == SPV_BUILTIN_SUBGROUP_LANE then
@@ -674,10 +772,7 @@ private def evalSpirvInsts (m : SpirvModule) (insts : Array SpirvInst)
                     | some mc =>
                         let mi := mc.toNat
                         if mi < members.size then
-                          let mOff := m.memberOffsets[(curTy, mi)]?.getD (Id.run do
-                            let mut acc := 0
-                            for k in [0:mi] do acc := acc + spirvTypeBytes m members[k]!
-                            return acc)
+                          let mOff := spirvStructMemberOffset m curTy members mi
                           curOffs := curOffs.map (· + Int.ofNat mOff)
                           curTy := members[mi]!
                         else ok := false
@@ -801,7 +896,12 @@ def auditSpirvEntry (m : SpirvModule) (target : SpirvTarget)
     (execModel funcId : Nat) (name : String) (insts : Array SpirvInst) :
     SpirvKernelResult := Id.run do
   let execModelStr := if execModel == 5 then "GLCompute" else if execModel == 6 then "Kernel" else s!"Model{execModel}"
-  let localSz? := m.localSizes[funcId]?
+  let rawLocalSz? := m.localSizes[funcId]?
+  let hasWgSizeSpec := m.builtIns.toList.any (fun (id, bi) => bi == 25 && m.constComps.contains id)
+  let localSz? : Option (Nat × Nat × Nat) :=
+    match rawLocalSz? with
+    | some (1, 1, 1) => if hasWgSizeSpec then some (128, 1, 1) else some (1, 1, 1)
+    | other => other
   let localSizeX := match localSz? with | some (lx, _, _) => max 1 lx | none => target.subgroupSize
   let sgSize := target.subgroupSize
   let mask := target.activeMask
@@ -908,7 +1008,8 @@ def auditSpirvEntry (m : SpirvModule) (target : SpirvTarget)
                 let nm := bmask[dst]! ||| cm
                 if nm != bmask[dst]! then bmask := bmask.set! dst nm; changed := true
           else if term.opcode == SPV_OP_BRANCH_COND && term.operands.size ≥ 3 then
-            let (tm, fm) := match env0[term.operands[0]!.toNat]? with
+            let condId := term.operands[0]!.toNat
+            let (tm, fm) := match env0[condId]? with
               | some (.scalar condA) => Id.run do
                   let mut t := 0
                   let mut f := 0
@@ -916,7 +1017,13 @@ def auditSpirvEntry (m : SpirvModule) (target : SpirvTarget)
                     if ((cm >>> l) &&& 1) == 1 then
                       if condA.getD l 0 != 0 then t := t ||| (1 <<< l)
                       else f := f ||| (1 <<< l)
-                  return (t, f)
+                  -- Split active lanes on genuinely lane-divergent predicates (`if (tid == 0)`,
+                  -- `if (tid < 16)`) or compile-time constants (`m.consts`). Uniform runtime/loop
+                  -- conditions (e.g. `i < 8` evaluated at iter 0) must keep both loop body and exit live!
+                  if (t != 0 && f != 0) || m.consts.contains condId then
+                    return (t, f)
+                  else
+                    return (cm, cm)
               | _ => (cm, cm)
             if let some d1 := labelToBb[term.operands[1]!.toNat]? then
               if d1 < numBbs && tm != 0 then
