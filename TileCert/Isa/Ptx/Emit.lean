@@ -441,7 +441,8 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
       match gArch with
       | .sm80 => "GpuArch.sm80" | .sm86 => "GpuArch.sm86" | .sm89 => "GpuArch.sm89"
       | .sm90 => "GpuArch.sm90" | .sm100 => "GpuArch.sm100"
-      | .sm103 => "GpuArch.sm103" | .sm120 => "GpuArch.sm120"
+      | .sm103 => "GpuArch.sm103" | .sm107 => "GpuArch.sm107"
+      | .sm110 => "GpuArch.sm110" | .sm120 => "GpuArch.sm120"
     let mut descEmitted := 0
     let emitDescThm (ls : Array String) (thmName docDetail goalStr soundFn : String)
         (kbMask kbVal : UInt64) (needsHiRes : Bool) : Array String :=

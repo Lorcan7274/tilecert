@@ -35,9 +35,12 @@ private def parseArchOpt (s : String) : Option GpuArch :=
   | "sm86" | "sm_86" | "sm87" | "sm_87" => some .sm86
   | "sm89" | "sm_89" | "l40s" | "ada" => some .sm89
   | "sm90" | "sm90a" | "sm_90" | "sm_90a" | "h100" | "h200" | "hopper" => some .sm90
-  | "sm100" | "sm100a" | "sm_100" | "sm_100a" | "b200" | "blackwell" => some .sm100
-  | "sm103" | "sm103a" | "sm_103" | "sm_103a" | "b300" | "blackwell-ultra" => some .sm103
-  | "sm120" | "sm120a" | "sm_120" | "sm_120a" | "sm121" | "sm121a" | "sm_121" | "sm_121a" | "rtx5090" | "gb10" | "geforce-blackwell" => some .sm120
+  | "sm100" | "sm100a" | "sm100f" | "sm_100" | "sm_100a" | "sm_100f" | "b200" | "blackwell" => some .sm100
+  | "sm103" | "sm103a" | "sm103f" | "sm_103" | "sm_103a" | "sm_103f" | "b300" | "blackwell-ultra" => some .sm103
+  | "sm107" | "sm107a" | "sm_107" | "sm_107a" => some .sm107
+  | "sm101" | "sm101a" | "sm101f" | "sm_101" | "sm_101a" | "sm_101f"
+  | "sm110" | "sm110a" | "sm110f" | "sm_110" | "sm_110a" | "sm_110f" | "thor" => some .sm110
+  | "sm120" | "sm120a" | "sm120f" | "sm_120" | "sm_120a" | "sm_120f" | "sm121" | "sm121a" | "sm_121" | "sm_121a" | "rtx5090" | "gb10" | "geforce-blackwell" => some .sm120
   | _ => none
 
 private def archName : GpuArch → String
@@ -47,6 +50,8 @@ private def archName : GpuArch → String
   | .sm90  => "SM90"
   | .sm100 => "SM100"
   | .sm103 => "SM103"
+  | .sm107 => "SM107"
+  | .sm110 => "SM110"
   | .sm120 => "SM120"
 
 private def parseWidthOpt (s : String) : Option AccessWidth :=
@@ -1154,9 +1159,10 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
 
 private def ptxArchToParamArch (arch : String) : ParamArch :=
   let low := arch.toLower
-  if fastHasSub low "100" || fastHasSub low "103" || fastHasSub low "120" || fastHasSub low "121" ||
+  if fastHasSub low "100" || fastHasSub low "101" || fastHasSub low "103" || fastHasSub low "107" ||
+     fastHasSub low "110" || fastHasSub low "120" || fastHasSub low "121" ||
      fastHasSub low "blackwell" || fastHasSub low "b200" || fastHasSub low "b300" ||
-     fastHasSub low "rtx5090" || fastHasSub low "gb10" then .sm100
+     fastHasSub low "thor" || fastHasSub low "rtx5090" || fastHasSub low "gb10" then .sm100
   else .sm90
 
 private def cmdAuditPtx (args : List String) : IO UInt32 := do
@@ -1577,7 +1583,9 @@ private def parseParamArchOpt (s : String) : Option ParamArch :=
   match s.toLower with
   | "sm80" | "sm_80" | "sm86" | "sm_86" | "sm89" | "sm_89"
   | "sm90" | "sm90a" | "sm_90" | "sm_90a" | "h100" | "h200" | "hopper" => some .sm90
-  | "sm100" | "sm100a" | "sm_100" | "sm_100a" | "sm103" | "sm_103a" | "sm120" | "b200" | "blackwell" => some .sm100
+  | "sm100" | "sm100a" | "sm_100" | "sm_100a" | "sm101" | "sm101a" | "sm_101" | "sm_101a"
+  | "sm103" | "sm103a" | "sm_103" | "sm_103a" | "sm107" | "sm107a" | "sm_107" | "sm_107a"
+  | "sm110" | "sm110a" | "sm_110" | "sm_110a" | "thor" | "sm120" | "b200" | "blackwell" => some .sm100
   | "cdna3" | "gfx942" | "mi300" | "mi300x" => some .cdna3
   | "cdna4" | "gfx950" | "mi350" | "mi355" => some .cdna4
   | "cdna34" | "cdna3and4" | "cdna3+4" | "cdna" => some .cdna3And4

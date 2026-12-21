@@ -28,6 +28,8 @@ inductive GpuArch where
   | sm90   -- Hopper H100/H200 (228 KiB SMEM, `wgmma` + SM90 TMA 16B-base swizzles)
   | sm100  -- Datacenter Blackwell B200/GB200 (228 KiB SMEM, `tcgen05`/TMEM + Blackwell TMA + 256-bit global load/store)
   | sm103  -- Blackwell Ultra B300 SXM6 AC (`cc 10.3`, 228 KiB SMEM, `tcgen05`/TMEM + Blackwell TMA + 256-bit global load/store)
+  | sm107  -- Early Rubin (`cc 10.7`, 228 KiB SMEM, `tcgen05`/TMEM + Blackwell TMA + 256-bit global load/store)
+  | sm110  -- Jetson AGX Thor / Blackwell enterprise (`cc 11.0`, formerly `sm_101`, 228 KiB SMEM, `tcgen05`/TMEM + Blackwell TMA + 256-bit global load/store)
   | sm120  -- GeForce Blackwell RTX 5090 (100 KiB SMEM, Blackwell TMA + 256-bit global load/store, no `tcgen05` / TMEM / `wgmma`)
   deriving Repr, BEq, DecidableEq
 
@@ -39,27 +41,29 @@ def GpuArch.maxSmemBytes : GpuArch → Nat
   | .sm90  => 228 * 1024
   | .sm100 => 228 * 1024
   | .sm103 => 228 * 1024
+  | .sm107 => 228 * 1024
+  | .sm110 => 228 * 1024
   | .sm120 => 100 * 1024
 
 /-- Whether the target architecture supports hardware TMA (`cp.async.bulk.tensor`). -/
 def GpuArch.supportsTma : GpuArch → Bool
   | .sm80 | .sm86 | .sm89 => false
-  | .sm90 | .sm100 | .sm103 | .sm120 => true
+  | .sm90 | .sm100 | .sm103 | .sm107 | .sm110 | .sm120 => true
 
 /-- Whether the target architecture supports Hopper `wgmma.mma_async`. -/
 def GpuArch.supportsWgmma : GpuArch → Bool
   | .sm90 => true
   | _ => false
 
-/-- Whether the target architecture supports Datacenter Blackwell `tcgen05` / TMEM. -/
+/-- Whether the target architecture supports Blackwell-family `tcgen05` / TMEM. -/
 def GpuArch.supportsTcgen05 : GpuArch → Bool
-  | .sm100 | .sm103 => true
+  | .sm100 | .sm103 | .sm107 | .sm110 => true
   | _ => false
 
 /-- Whether the target architecture supports PTX 8.8 256-bit **global** vector loads/stores
     (`ld/st.global.v8.u32`, `ld/st.global.v4.b64`; silicon-verified on B200, B300, RTX 5090). -/
 def GpuArch.supportsB256Global : GpuArch → Bool
-  | .sm100 | .sm103 | .sm120 => true
+  | .sm100 | .sm103 | .sm107 | .sm110 | .sm120 => true
   | _ => false
 
 /-- Whether the target architecture supports 256-bit **shared-memory** vector loads/stores
@@ -320,6 +324,24 @@ theorem sm120_arch_invariants :
     ValidTmaModeForArch .sm120 .b128_64B ∧
     ¬ ValidTmaDirection .b128_64B .load ∧
     ValidTmaDirection .b128_64B .store := by
+  decide
+
+/-- SM110 (Jetson AGX Thor / Blackwell enterprise, renamed from `sm_101` in CUDA 13.0)
+    and SM107 (early Rubin) architectural invariants per CUTLASS `cute/arch/config.hpp`. -/
+theorem sm110_sm107_arch_invariants :
+    GpuArch.sm110.maxSmemBytes = 228 * 1024 ∧
+    GpuArch.sm110.supportsTma = true ∧
+    GpuArch.sm110.supportsWgmma = false ∧
+    GpuArch.sm110.supportsTcgen05 = true ∧
+    GpuArch.sm110.supportsB256Global = true ∧
+    GpuArch.sm110.supportsB256Smem = false ∧
+    ValidTmaModeForArch .sm110 .b128_32B ∧
+    ValidTmaModeForArch .sm110 .b128_64B ∧
+    GpuArch.sm107.maxSmemBytes = 228 * 1024 ∧
+    GpuArch.sm107.supportsTma = true ∧
+    GpuArch.sm107.supportsTcgen05 = true ∧
+    GpuArch.sm107.supportsB256Global = true ∧
+    ValidTmaModeForArch .sm107 .b128_32B := by
   decide
 
 end TileCert.Hardware
