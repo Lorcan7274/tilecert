@@ -47,7 +47,7 @@ private def isSassAddressSinkOp (b : String) : Bool :=
   b == "ATOM" || b == "ATOMG" || b == "ATOMS" ||
   b == "RED" || b == "REDG" || b == "REDS" ||
   b == "UTMALDG" || b == "UTMASTG" || b == "UBLKCP" ||
-  b == "LDTM" || b == "STTM" || b == "UTCCP"
+  b == "LDTM" || b == "STTM" || b == "LDT" || b == "STT" || b == "UTCCP" || b == "UTCSHIFT"
 
 private def extractSassBracketRegs (tok : String) : Array String := Id.run do
   let n := tok.utf8ByteSize
@@ -111,7 +111,9 @@ private def extractSassSinkSeedRegs (ins : SassInstr) : Array String := Id.run d
   for tok in ins.operands do
     if fastHasSub tok "[" && !tok.startsWith "c[" && !tok.startsWith "C[" then
       regs := regs ++ extractSassBracketRegs tok
-    else if b == "UTMALDG" || b == "UTMASTG" || b == "UBLKCP" || b == "LDTM" || b == "STTM" || b == "UTCCP" then
+    else if b == "UTMALDG" || b == "UTMASTG" || b == "UBLKCP" ||
+            b == "LDTM" || b == "STTM" || b == "LDT" || b == "STT" ||
+            b == "UTCCP" || b == "UTCSHIFT" then
       regs := regs ++ extractSassOperandRegKeys tok
   return regs
 
@@ -605,7 +607,7 @@ private def stepSassOvInst (st : SassOvState) (ins : SassInstr) : SassOvState :=
             match mRes? with
             | some (mRes, irIns) => { st.withIr (ir1.push irIns) with env := st.env.insert dst mRes }
             | none => { st.withIr (killSassIr st.acc.ir dst) with env := st.env.erase dst }
-          else if (b == "MOV" || b == "UMOV" || b == "LDC" || b == "ULDC" || b == "MOV32I" || b == "UMOV32I") &&
+          else if (b == "MOV" || b == "UMOV" || b == "LDC" || b == "LDCU" || b == "ULDC" || b == "MOV32I" || b == "UMOV32I") &&
               offP + 1 < ins.operands.size then
             if fastHasSub op ".64" then
               let env1 := st.env.erase dst

@@ -22,7 +22,7 @@
     - warp-private SMEM slices (`s[warpId * stride + lane]`) where distinct warps never overlap.
 -/
 import TileCert.Isa.Ptx.Slicer
-import TileCert.Isa.BarrierSoundness
+import TileCert.Isa.LoopWarCommon
 
 namespace TileCert.Isa
 
@@ -45,22 +45,8 @@ def wmmaTileMinBytes (op : String) : Nat :=
 
 /-- Exact natural-loop basic-block set for header `hdrBb` with back-edge sources `backBbs`. -/
 private def computeLoopBodyBbs (cfg : PtxCfg) (hdrBb : Nat) (backBbs : Array Nat) :
-    Std.HashSet Nat := Id.run do
-  let mut inLoop : Std.HashSet Nat := ({} : Std.HashSet Nat).insert hdrBb
-  let mut work : Array Nat := #[]
-  for u in backBbs do
-    if !inLoop.contains u then
-      inLoop := inLoop.insert u
-      work := work.push u
-  while !work.isEmpty do
-    let cur := work[work.size - 1]!
-    work := work.pop
-    if cur < cfg.blocks.size then
-      for p in cfg.blocks[cur]!.preds do
-        if !inLoop.contains p then
-          inLoop := inLoop.insert p
-          work := work.push p
-  return inLoop
+    Std.HashSet Nat :=
+  computeLoopBodyBbsCommon (cfg.blocks.map (·.preds)) hdrBb backBbs
 
 private def ptxIsFullBar (ins : RawPtxInst) : Bool :=
   let op := ins.opcode
@@ -329,112 +315,39 @@ def auditPtxLoopWarRaces (k : ParsedPtxKernel) (cfg : PtxCfg)
       if bbHasBar then barBbs := barBbs.push bbId
     if barBbs.isEmpty || hasAsyncPipe then continue
 
-    -- Guarded-barrier filter (e.g. `if (iter > 0) __syncthreads();` before writes, or
-    -- `if (iter + 1 < N) __syncthreads();` after reads).
-    let mut afterBarBbs : Std.HashSet Nat := {}
-    let mut qAb : Array Nat := #[]
-    for b in barBbs do
-      if b < cfg.blocks.size then
-        for su in cfg.blocks[b]!.succs do
-          if loopBbs.contains su && su != hdrBb && !afterBarBbs.contains su then
-            afterBarBbs := afterBarBbs.insert su
-            qAb := qAb.push su
-    while !qAb.isEmpty do
-      let u := qAb[qAb.size - 1]!
-      qAb := qAb.pop
-      if u < cfg.blocks.size then
-        for su in cfg.blocks[u]!.succs do
-          if loopBbs.contains su && su != hdrBb && !afterBarBbs.contains su then
-            afterBarBbs := afterBarBbs.insert su
-            qAb := qAb.push su
-
-    let mut beforeBarBbs : Std.HashSet Nat := {}
-    let mut qBb : Array Nat := #[]
-    for b in barBbs do
-      if b != hdrBb && b < cfg.blocks.size then
-        for pr in cfg.blocks[b]!.preds do
-          if loopBbs.contains pr && !beforeBarBbs.contains pr then
-            beforeBarBbs := beforeBarBbs.insert pr
-            qBb := qBb.push pr
-    while !qBb.isEmpty do
-      let u := qBb[qBb.size - 1]!
-      qBb := qBb.pop
-      if u != hdrBb && u < cfg.blocks.size then
-        for pr in cfg.blocks[u]!.preds do
-          if loopBbs.contains pr && !beforeBarBbs.contains pr then
-            beforeBarBbs := beforeBarBbs.insert pr
-            qBb := qBb.push pr
-
-    -- 1. Forward CFG BFS from `hdrBb` inside `loopBbs`, stopping at any full CTA barrier.
-    let mut preWrites : Array Nat := #[]
-    let mut visFwd : Std.HashSet Nat := ({} : Std.HashSet Nat).insert hdrBb
-    let mut qFwd : Array Nat := #[hdrBb]
-    while !qFwd.isEmpty do
-      let bbId := qFwd[qFwd.size - 1]!
-      qFwd := qFwd.pop
-      if bbId ≥ cfg.blocks.size then continue
-      let bb := cfg.blocks[bbId]!
-      let mut hitBar := false
-      for pc in [bb.startPc : bb.endPc] do
-        if hitBar then break
+    -- Guarded-barrier filter + barrier-free loop-entry writes & loop-tail reads (via shared `LoopWarCommon`)
+    let predsArr := cfg.blocks.map (·.preds)
+    let succsArr := cfg.blocks.map (·.succs)
+    let (afterBarBbs, beforeBarBbs) :=
+      computeGuardedBarrierBbs predsArr succsArr loopBbs hdrBb barBbs
+    let blkRange (bbId : Nat) : Nat × Nat :=
+      if bbId < cfg.blocks.size then (cfg.blocks[bbId]!.startPc, cfg.blocks[bbId]!.endPc) else (0, 0)
+    let isBarFn (pc : Nat) : Bool :=
+      pc < k.insts.size && !k.insts[pc]!.isLabel && ptxIsFullBar k.insts[pc]!
+    let isWriteFn (pc : Nat) : Bool :=
+      if pc ≥ k.insts.size then false
+      else
         let ins := k.insts[pc]!
-        if ins.isLabel then continue
-        if ptxIsFullBar ins then
-          hitBar := true
-          break
-        if !afterBarBbs.contains bbId then
+        if ins.isLabel then false
+        else
           let op := ins.opcode
-          let isW :=
-            isExplicitSmemStore op || isWmmaSmemStore op || isCpAsyncSmem op ||
-            (isGenericMemOp op && op.startsWith "st." &&
-              classifyGenericAddrSpace k cfg allDefs pc == .shared)
-          if isW then
-            preWrites := preWrites.push pc
-      if !hitBar then
-        for s in bb.succs do
-          if loopBbs.contains s && s != hdrBb && !visFwd.contains s then
-            visFwd := visFwd.insert s
-            qFwd := qFwd.push s
-
-    if preWrites.isEmpty then continue
-
-    -- 2. Backward CFG BFS from back-edge blocks `backBbs` inside `loopBbs`, stopping at `bar.sync 0`.
-    let mut postReads : Array Nat := #[]
-    let mut visBwd : Std.HashSet Nat := {}
-    let mut qBwd : Array Nat := #[]
-    for u in backBbs do
-      if !visBwd.contains u then
-        visBwd := visBwd.insert u
-        qBwd := qBwd.push u
-    while !qBwd.isEmpty do
-      let bbId := qBwd[qBwd.size - 1]!
-      qBwd := qBwd.pop
-      if bbId ≥ cfg.blocks.size then continue
-      let bb := cfg.blocks[bbId]!
-      let mut hitBar := false
-      let mut pc := bb.endPc
-      while pc > bb.startPc && !hitBar do
-        pc := pc - 1
+          isExplicitSmemStore op || isWmmaSmemStore op || isCpAsyncSmem op ||
+          (isGenericMemOp op && op.startsWith "st." &&
+            classifyGenericAddrSpace k cfg allDefs pc == .shared)
+    let isReadFn (pc : Nat) : Bool :=
+      if pc ≥ k.insts.size then false
+      else
         let ins := k.insts[pc]!
-        if ins.isLabel then continue
-        if ptxIsFullBar ins then
-          hitBar := true
-          break
-        if !beforeBarBbs.contains bbId then
+        if ins.isLabel then false
+        else
           let op := ins.opcode
-          let isR :=
-            isExplicitSmemLoad op || isWmmaSmemLoad op ||
-            (isGenericMemOp op && op.startsWith "ld." &&
-              classifyGenericAddrSpace k cfg allDefs pc == .shared)
-          if isR then
-            postReads := postReads.push pc
-      if !hitBar && bbId != hdrBb then
-        for p in bb.preds do
-          if loopBbs.contains p && !visBwd.contains p then
-            visBwd := visBwd.insert p
-            qBwd := qBwd.push p
-
-    if postReads.isEmpty then continue
+          isExplicitSmemLoad op || isWmmaSmemLoad op ||
+          (isGenericMemOp op && op.startsWith "ld." &&
+            classifyGenericAddrSpace k cfg allDefs pc == .shared)
+    let (preWrites, postReads) :=
+      collectLoopBoundaryMemOps cfg.blocks.size predsArr succsArr blkRange loopBbs hdrBb backBbs
+        afterBarBbs beforeBarBbs isBarFn isWriteFn isReadFn
+    if preWrites.isEmpty || postReads.isEmpty then continue
 
     -- 3. Compute loop-carried registers (for double-buffer/staging exclusion).
     let loopCarried := computeLoopCarriedRegs k cfg loopBbs
@@ -479,35 +392,12 @@ def auditPtxLoopWarRaces (k : ParsedPtxKernel) (cfg : PtxCfg)
       let (some rr0, some rr1) := (r0?, r1?) | continue
       for (wPc, wSym, wr0, wr1) in wInfos do
         if wSym != symName then continue
-        let witness : List BarrierOp := [
-          .writeRange 0 wr0.1 wr0.2,
-          .writeRange 1 wr1.1 wr1.2,
-          .barrier,
-          .readRange 0 rr0.1 rr0.2,
-          .readRange 1 rr1.1 rr1.2
-        ]
-        -- Formally check 2-iteration unrolling via `BarrierSoundness.checkLoopWarRaceFree`:
-        -- returns `false` iff a cross-warp (w0 vs w1) overlapping byte exists across the back-edge!
-        if !checkLoopWarRaceFree 2 witness then
-          let (ovLo, ovHi) :=
-            if rangesOverlap rr0.1 rr0.2 wr1.1 wr1.2 then
-              (max rr0.1 wr1.1, min rr0.2 wr1.2)
-            else
-              (max rr1.1 wr0.1, min rr1.2 wr0.2)
+        if let some finding :=
+            checkLoopWarTwoWarp? hdrPc wPc rPc symName
+              (fmtLoc k rPc) (fmtLoc k wPc) k.insts[rPc]!.opcode k.insts[wPc]!.opcode
+              wr0 wr1 rr0 rr1 then
           reportedKeys := reportedKeys.insert (hdrBb, symName)
-          findings := findings.push {
-            hdrPc := hdrPc,
-            readPc := rPc,
-            writePc := wPc,
-            baseSym := symName,
-            readLoc := fmtLoc k rPc,
-            writeLoc := fmtLoc k wPc,
-            readOp := k.insts[rPc]!.opcode,
-            writeOp := k.insts[wPc]!.opcode,
-            overlapLo := ovLo,
-            overlapHi := ovHi,
-            witnessOps := witness
-          }
+          findings := findings.push finding
           break
 
   return findings

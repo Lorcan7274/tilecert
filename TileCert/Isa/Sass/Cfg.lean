@@ -295,13 +295,14 @@ def buildSassBlocks (instrs : Array SassInstr) (labelToPc : Std.HashMap String N
     blocks := blocks.push cur
   return (blocks, pcToBlk)
 
-/-- Compute exact per-basic-block CFG natural-loop membership for SASS using dominator back-edges
-    (`h` dominates `u`), avoiding false positives from cold upward jumps to shared merge blocks. -/
-def computeSassLoopBlocks (blocks : Array (Array SassInstr)) (pcToBlk : Std.HashMap Nat Nat)
-    (labelToPc : Std.HashMap String Nat := {}) : Array Bool := Id.run do
+/-- Compute CFG `(preds, succs, loopHdrs, bbDepth)` for SASS basic blocks using dominator back-edges. -/
+def computeSassLoopInfo (blocks : Array (Array SassInstr)) (pcToBlk : Std.HashMap Nat Nat)
+    (labelToPc : Std.HashMap String Nat := {}) :
+    Array (Array Nat) × Array (Array Nat) × Std.HashMap Nat (Array Nat) × Array Nat := Id.run do
   let numBlks := blocks.size
-  if numBlks == 0 then return #[]
+  if numBlks == 0 then return (#[], #[], {}, #[])
   let mut succs : Array (Array Nat) := Array.replicate numBlks #[]
+  let mut preds : Array (Array Nat) := Array.replicate numBlks #[]
   for bi in [0:numBlks] do
     let blk := blocks[bi]!
     let mut s : Array Nat := #[]
@@ -316,8 +317,18 @@ def computeSassLoopBlocks (blocks : Array (Array SassInstr)) (pcToBlk : Std.Hash
         if falls && bi + 1 < numBlks then
           if !s.contains (bi + 1) then s := s.push (bi + 1)
     succs := succs.set! bi s
-  let (_, _, bbDepth) := computeNaturalLoops succs
-  return bbDepth.map (· > 0)
+    for dst in s do
+      if dst < numBlks && !(preds[dst]!.contains bi) then
+        preds := preds.set! dst (preds[dst]!.push bi)
+  let (_, loopHdrs, bbDepth) := computeNaturalLoops succs
+  return (preds, succs, loopHdrs, bbDepth)
+
+/-- Compute exact per-basic-block CFG natural-loop membership for SASS using dominator back-edges
+    (`h` dominates `u`), avoiding false positives from cold upward jumps to shared merge blocks. -/
+def computeSassLoopBlocks (blocks : Array (Array SassInstr)) (pcToBlk : Std.HashMap Nat Nat)
+    (labelToPc : Std.HashMap String Nat := {}) : Array Bool :=
+  let (_, _, _, bbDepth) := computeSassLoopInfo blocks pcToBlk labelToPc
+  bbDepth.map (· > 0)
 
 /-- Resolve a `SassVal` to concrete 32-lane addresses `(addrsU32, isUniformAddr)` when either
     concrete or uniform-coefficient affine (uniform constant-bank base offset). -/
@@ -606,8 +617,9 @@ def isSassWgmmaOp (baseOp : String) : Bool :=
 
 /-- Whether `baseOp` is a Blackwell `tcgen05` UMMA / `UTCCP` op consuming 64-bit `UMMA::SmemDescriptor`. -/
 def isSassUmmaDescOp (baseOp : String) : Bool :=
-  baseOp == "UTCHMMA" || baseOp == "UTCQMMA" || baseOp == "UTCOMMA" ||
-  baseOp == "UTCIMMA" || baseOp == "UTCDMMA" || baseOp == "UTCMMA" || baseOp == "UTCCP"
+  baseOp == "UTCHMMA" || baseOp == "UTCQMMA" || baseOp == "UTCMXQMMA" ||
+  baseOp == "UTCOMMA" || baseOp == "UTCIMMA" || baseOp == "UTCDMMA" ||
+  baseOp == "UTCMMA" || baseOp == "UTCCP"
 
 /-- Audit all `gdesc[UR<n>]` 64-bit matrix descriptors referenced by a Hopper WGMMA or Blackwell UMMA/UTCCP SASS op. -/
 def auditSassDescSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassInstr) :
@@ -739,9 +751,9 @@ def parseSassTmemSpec (opcode : String) : TmemShape × Nat × TmemPacking :=
 def auditSassTmemSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassInstr) :
     Array SassTmemSiteResult := Id.run do
   let b := ins.baseOp
-  let isLdtm := b == "LDTM"
-  let isSttm := b == "STTM"
-  let isUtccp := b == "UTCCP"
+  let isLdtm := b == "LDTM" || b == "LDT"
+  let isSttm := b == "STTM" || b == "STT"
+  let isUtccp := b == "UTCCP" || b == "UTCSHIFT"
   let isUtcMma := isSassUmmaDescOp b && !isUtccp
   if !isLdtm && !isSttm && !isUtccp && !isUtcMma then return #[]
   let kind :=

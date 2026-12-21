@@ -15,6 +15,7 @@ import TileCert.Isa.AmdIsa
 import TileCert.Isa.PtxIsa
 import TileCert.Isa.SassIsa
 import TileCert.Isa.Ttgir
+import TileCert.Isa.Spirv
 import TileCert.Cli.Sarif
 import TileCert.Cli.SuggestFix
 import TileCert.Cli.AuditCommon
@@ -27,7 +28,7 @@ import TileCert.Cli.AuditCommon
   and proof-carrying Lean 4 certificate emission.
 -/
 
-open TileCert TileCert.HTuple TileCert.Hardware TileCert.Bridge TileCert.Isa TileCert.Isa.Ttgir TileCert.Cli
+open TileCert TileCert.HTuple TileCert.Hardware TileCert.Bridge TileCert.Isa TileCert.Isa.Ttgir TileCert.Isa.Spirv TileCert.Cli
 
 private def parseArchOpt (s : String) : Option GpuArch :=
   match s.toLower with
@@ -222,6 +223,7 @@ private def printUsage : IO Unit := do
   IO.println "  tilecert-lean audit-ptx <file.ptx> [--arch sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--max-sites N] [--assume spec] [--align-arg name:bytes] [--json|--format json|sarif] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--lint] [--strict] [--suggest-fix] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-sass <file.sass> [--arch auto|sm_80|sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120|sm_120a|sm_121a] [--baseline F.json] [--hot-only] [--first-party-only] [--check-global] [--no-check-overflow] [--lint] [--strict] [--suggest-fix] [--json|--format json|sarif] [--emit-cert Out.lean] [--max-cert-sites N]"
   IO.println "  tilecert-lean audit-ttgir <file.ttgir> [--arch auto|sm_80|sm_90a|sm_100a|sm_120|gfx942|gfx950] [--json|--format json|sarif] [--strict] [--baseline B.json] [--no-check-overflow] [--suggest-fix] [--emit-cert Out.lean]"
+  IO.println "  tilecert-lean audit-spirv <file.spv> [--arch auto|sm_80|sm_90a|gfx1100|gfx1200|gfx942|gfx950|xe|xe32] [--json|--format json|sarif] [--strict] [--baseline B.json] [--emit-cert Out.lean]"
 
 private def fastFindCollision2D (f : Nat → Nat → Nat) (rows cols : Nat) :
     Option (Nat × Nat × Nat × Nat × Nat) := Id.run do
@@ -1483,11 +1485,97 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
           let pcHex := toHexStr ov.pc
           let loc := fmtLoc ov.sourceFile ov.sourceLine
           IO.println s!"  [ERR] pc=0x{pcHex} {ov.kind.tag}: {ov.detail}{loc}"
+      for lw in k.loopWarFindings do
+        IO.println s!"  [ERR] LOOP-WAR-RACE pc=0x{toHexStr lw.readPc} ({lw.readLoc}): `{lw.readOp}` at end of loop (hdr pc=0x{toHexStr lw.hdrPc}) races across back-edge with `{lw.writeOp}` at pc=0x{toHexStr lw.writePc} ({lw.writeLoc}) on `{lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi}) without trailing `BAR.SYNC 0x0`"
       for w in k.warnings do
         IO.println s!"  [WARN] {w}"
     if let some cp := o.certOut then
       IO.println s!"EMITTED_CERT={cp}"
   finishAuditExit o baseKeys? (sassCurrentFindingKeys kernels o.hotOnly) hasErrors
+
+private def cmdAuditSpirv (args : List String) : IO UInt32 := do
+  let o ← match parseAuditOpts args false with
+    | .ok o => pure o
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  let target ← match o.archRaw with
+    | none => pure SpirvTarget.nvidiaSm90
+    | some v =>
+        match SpirvTarget.parse? v with
+        | some t => pure t
+        | none => IO.eprintln s!"ERROR: unknown SPIR-V --arch '{v}' (expected auto|sm_80|sm_90a|gfx1100|gfx1200|gfx942|gfx950|xe|xe32)"; return 2
+  let baseKeys? ← match ← preloadBaselineSafe o with
+    | .ok bk => pure bk
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  let some fp := o.filePath | do
+    IO.eprintln "ERROR: missing input SPIR-V (.spv) file"
+    return 2
+  let bytes ←
+    try
+      IO.FS.readBinFile fp
+    catch e =>
+      IO.eprintln s!"ERROR: failed to read SPIR-V file '{fp}': {e}"
+      return 2
+  let kernels ← match auditSpirvBytes bytes target with
+    | .ok ks => pure ks
+    | .error e => IO.eprintln s!"ERROR: {e}"; return 2
+  if let some cp := o.certOut then
+    let cert := emitSpirvLeanCert kernels o.maxCertSites
+    if let .error e := ← writeFileSafe cp cert then
+      IO.eprintln s!"ERROR: {e}"; return 2
+  if o.sarifMode || o.sarifOut.isSome then
+    let mut findings : Array SarifFinding := #[]
+    for k in kernels do
+      for s in k.sites do
+        if s.resolved && !s.bankConflictFree then
+          findings := findings.push {
+            ruleId := "TILECERT-SPIRV-BANK-CONFLICT",
+            level := "warning",
+            message := s!"{k.name}: {s.opcode} ({s.varName}) pc={s.pc} has {s.maxWay}-way Workgroup bank conflict on {k.arch}",
+            uri := fp, line := 1
+          }
+      for e in k.errors do
+        findings := findings.push {
+          ruleId := "TILECERT-SPIRV-ERROR",
+          level := "error",
+          message := s!"{k.name}: {e}",
+          uri := fp, line := 1
+        }
+    let sarifJson := emitSarifJson tilecertVersion findings.toList
+    if let some sp := o.sarifOut then
+      if let .error e := ← writeFileSafe sp sarifJson then
+        IO.eprintln s!"ERROR: {e}"; return 2
+    if o.sarifMode then
+      IO.println sarifJson
+  if o.sarifMode then
+    pure ()
+  else if o.jsonMode then
+    let kJsons := kernels.toList.map spirvKernelToJson
+    IO.println ("{" ++ s!"\"file\":\"{jsonEscape fp}\",\"kernels\":[{String.intercalate "," kJsons}]" ++ "}")
+  else
+    for k in kernels do
+      let tag := if k.errorSites > 0 then "FAIL" else if k.conflictSites > 0 then "WARN" else "PASS"
+      let resolvedCnt := k.sites.size - k.unresolvedSites
+      IO.println s!"[{tag}] {fp} :: {k.name} ({k.arch}, {k.execModel}) wg_bytes={k.workgroupBytes} sites={resolvedCnt}/{k.sites.size} conflicts={k.conflictSites} errors={k.errorSites}"
+      for s in k.sites do
+        if !s.resolved then
+          IO.println s!"  [UNRESOLVED] pc={s.pc} {s.opcode} ({s.varName})"
+        else if !s.bankConflictFree then
+          IO.println s!"  [CONFLICT] pc={s.pc} {s.opcode} ({s.varName}) maxWay={s.maxWay} excess={s.excessWavefronts}"
+        else
+          IO.println s!"  [BCF] pc={s.pc} {s.opcode} ({s.varName}, {s.accessBytes}B)"
+      for e in k.errors do
+        IO.println s!"  [ERR] {e}"
+    if let some cp := o.certOut then
+      IO.println s!"EMITTED_CERT={cp}"
+  let mut keys : List String := []
+  for k in kernels do
+    for s in k.sites do
+      if s.resolved && !s.bankConflictFree then
+        keys := keys ++ [s!"{k.name}|bank_conflict|{s.opcode}|{s.varName}"]
+    for e in k.errors do
+      keys := keys ++ [s!"{k.name}|error|{e}"]
+  let hasErrors := kernels.any (fun k => !k.errors.isEmpty)
+  finishAuditExit o baseKeys? keys hasErrors
 
 private def cmdAuditTtgir (args : List String) : IO UInt32 := do
   let o ← match parseAuditOpts args false with
@@ -2091,6 +2179,7 @@ def main (args : List String) : IO UInt32 := do
       | "audit-ptx"      => cmdAuditPtx rest
       | "audit-sass"     => cmdAuditSass rest
       | "audit-ttgir"    => cmdAuditTtgir rest
+      | "audit-spirv"    => cmdAuditSpirv rest
       | _ =>
           IO.eprintln s!"ERROR: unknown subcommand '{cmd}'"
           printUsage

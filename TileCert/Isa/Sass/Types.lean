@@ -10,6 +10,7 @@ import TileCert.Hardware.OptimizerModel
 import TileCert.Hardware.Parametric
 import TileCert.Isa.Common
 import TileCert.Isa.OverflowSoundness
+import TileCert.Isa.BarrierSoundness
 import TileCert.Isa.Sass.Semantics
 
 namespace TileCert.Isa
@@ -194,6 +195,8 @@ structure SassKernelResult where
   verifiedAddressBounds : Array VerifiedAddressBound := #[]
   verifiedAddrIr   : List AddrIrInstr := []
   addrIrCertStatus : String := "none"
+  loopWarFindings  : Array LoopWarFinding := #[]
+  barrierCertStatus : String := "none"
   deriving Repr
 
 /-! ### 3. Low-Level SASS Line & Operand Parsing -/
