@@ -361,6 +361,33 @@ def parseSpirvModule (bin : SpirvBinary) : SpirvModule := Id.run do
             if isSigned && w0 ≥ 0x80000000 then Int.ofNat w0 - (1 <<< 32)
             else Int.ofNat w0
           consts := consts.insert resId v
+    | 52 => -- OpSpecConstantOp resTy resId subOpcode op0 [op1]
+        if ops.size ≥ 4 then
+          let resId := ops[1]!.toNat
+          let subOp := ops[2]!.toNat
+          if ops.size == 4 then
+            if let some a := consts[ops[3]!.toNat]? then
+              if subOp == 113 || subOp == 114 || subOp == 124 then
+                consts := consts.insert resId a
+              else if subOp == 200 then
+                consts := consts.insert resId (Int.ofNat ((~~~(UInt32.ofNat a.toNat)).toNat))
+              else if subOp == 168 then
+                consts := consts.insert resId (if a == 0 then 1 else 0)
+          else if ops.size ≥ 5 then
+            if let (some a, some b) := (consts[ops[3]!.toNat]?, consts[ops[4]!.toNat]?) then
+              let v? : Option Int := match subOp with
+                | 128 => some (a + b)
+                | 130 => some (a - b)
+                | 132 => some (a * b)
+                | 134 | 135 => if b == 0 then none else some (a / b)
+                | 137 | 138 | 139 => if b == 0 then none else some (a % b)
+                | 196 => some (Int.ofNat ((UInt32.ofNat a.toNat <<< UInt32.ofNat (b.toNat % 32)).toNat))
+                | 194 => some (Int.ofNat ((UInt32.ofNat a.toNat >>> UInt32.ofNat (b.toNat % 32)).toNat))
+                | 197 => some (Int.ofNat ((UInt32.ofNat a.toNat ||| UInt32.ofNat b.toNat).toNat))
+                | 198 => some (Int.ofNat ((UInt32.ofNat a.toNat ^^^ UInt32.ofNat b.toNat).toNat))
+                | 199 => some (Int.ofNat ((UInt32.ofNat a.toNat &&& UInt32.ofNat b.toNat).toNat))
+                | _ => none
+              if let some v := v? then consts := consts.insert resId v
     | 71 => -- OpDecorate target decor [lit]
         if ops.size ≥ 3 then
           let tgt := ops[0]!.toNat
@@ -470,6 +497,20 @@ private def evalSpirvIntBinOp (opcode : Nat) (a b : Array Int) : Option (Array I
   | 197 => some (zipBinOp a b fun x y => Int.ofNat ((UInt32.ofNat x.toNat ||| UInt32.ofNat y.toNat).toNat))
   | 198 => some (zipBinOp a b fun x y => Int.ofNat ((UInt32.ofNat x.toNat ^^^ UInt32.ofNat y.toNat).toNat))
   | 199 => some (zipBinOp a b fun x y => Int.ofNat ((UInt32.ofNat x.toNat &&& UInt32.ofNat y.toNat).toNat))
+  | 164 => some (zipBinOp a b fun x y => if (x != 0) == (y != 0) then 1 else 0) -- OpLogicalEqual
+  | 165 => some (zipBinOp a b fun x y => if (x != 0) != (y != 0) then 1 else 0) -- OpLogicalNotEqual
+  | 166 => some (zipBinOp a b fun x y => if x != 0 || y != 0 then 1 else 0)     -- OpLogicalOr
+  | 167 => some (zipBinOp a b fun x y => if x != 0 && y != 0 then 1 else 0)     -- OpLogicalAnd
+  | 170 => some (zipBinOp a b fun x y => if x == y then 1 else 0)               -- OpIEqual
+  | 171 => some (zipBinOp a b fun x y => if x != y then 1 else 0)               -- OpINotEqual
+  | 172 => some (zipBinOp a b fun x y => if UInt32.ofNat x.toNat > UInt32.ofNat y.toNat then 1 else 0)  -- OpUGreaterThan
+  | 173 => some (zipBinOp a b fun x y => if x > y then 1 else 0)                -- OpSGreaterThan
+  | 174 => some (zipBinOp a b fun x y => if UInt32.ofNat x.toNat ≥ UInt32.ofNat y.toNat then 1 else 0)  -- OpUGreaterThanEqual
+  | 175 => some (zipBinOp a b fun x y => if x ≥ y then 1 else 0)                -- OpSGreaterThanEqual
+  | 176 => some (zipBinOp a b fun x y => if UInt32.ofNat x.toNat < UInt32.ofNat y.toNat then 1 else 0)  -- OpULessThan
+  | 177 => some (zipBinOp a b fun x y => if x < y then 1 else 0)                -- OpSLessThan
+  | 178 => some (zipBinOp a b fun x y => if UInt32.ofNat x.toNat ≤ UInt32.ofNat y.toNat then 1 else 0)  -- OpULessThanEqual
+  | 179 => some (zipBinOp a b fun x y => if x ≤ y then 1 else 0)                -- OpSLessThanEqual
   | _ => none
 
 /-- Step a SPIR-V SSA environment for a subgroup probe `(sgSize, warpBaseX, tidY, sgId, localSizeX)`. -/
@@ -559,6 +600,14 @@ private def evalSpirvInsts (m : SpirvModule) (insts : Array SpirvInst)
               let arr := Array.ofFn fun (i : Fin sgSize) =>
                 if condA[i.val]! != 0 then a[i.val]! else b[i.val]!
               env := env.insert resId (.scalar arr)
+    | 168 => -- OpLogicalNot
+        if ops.size ≥ 3 then
+          if let some (.scalar a) := env[ops[2]!.toNat]? then
+            env := env.insert ops[1]!.toNat (.scalar (a.map fun x => if x == 0 then 1 else 0))
+    | 333 => -- OpGroupNonUniformElect resTy resId executionScope (lane 0 elected)
+        if ops.size ≥ 2 then
+          let arr := Array.ofFn fun (i : Fin sgSize) => if i.val == 0 then (1 : Int) else 0
+          env := env.insert ops[1]!.toNat (.scalar arr)
     | 200 => -- OpNot
         if ops.size ≥ 3 then
           if let some (.scalar a) := env[ops[2]!.toNat]? then
@@ -673,6 +722,7 @@ structure SpirvSiteResult where
   excessWavefronts : Nat
   misaligned       : Bool
   writeRace        : Bool
+  activeMask       : Nat := 0
   sampleAddrs      : Array Nat
   deriving Repr
 
@@ -837,8 +887,60 @@ def auditSpirvEntry (m : SpirvModule) (target : SpirvTarget)
     for i in [blkStart[bi]! : blkEnd[bi]!] do
       idxToBb := idxToBb.set! i bi
 
-  -- Evaluate Subgroup 0 SSA values
+  -- Evaluate Subgroup 0 SSA values and propagate per-BB active-lane masks across OpBranchConditional
   let env0 := evalSpirvInsts m insts sgSize 0 0 0 localSizeX
+  let bbActiveMask : Array Nat := Id.run do
+    if numBbs == 0 then return #[]
+    let mut bmask : Array Nat := Array.replicate numBbs 0
+    bmask := bmask.set! 0 mask
+    let maxPasses := min (numBbs * 2 + 2) 64
+    for _ in [0:maxPasses] do
+      let mut changed := false
+      for bi in [0:numBbs] do
+        let cm := bmask[bi]!
+        if cm == 0 then continue
+        let en := blkEnd[bi]!
+        if en > blkStart[bi]! then
+          let term := insts[en - 1]!
+          if term.opcode == SPV_OP_BRANCH && term.operands.size ≥ 1 then
+            if let some dst := labelToBb[term.operands[0]!.toNat]? then
+              if dst < numBbs then
+                let nm := bmask[dst]! ||| cm
+                if nm != bmask[dst]! then bmask := bmask.set! dst nm; changed := true
+          else if term.opcode == SPV_OP_BRANCH_COND && term.operands.size ≥ 3 then
+            let (tm, fm) := match env0[term.operands[0]!.toNat]? with
+              | some (.scalar condA) => Id.run do
+                  let mut t := 0
+                  let mut f := 0
+                  for l in [0:sgSize] do
+                    if ((cm >>> l) &&& 1) == 1 then
+                      if condA.getD l 0 != 0 then t := t ||| (1 <<< l)
+                      else f := f ||| (1 <<< l)
+                  return (t, f)
+              | _ => (cm, cm)
+            if let some d1 := labelToBb[term.operands[1]!.toNat]? then
+              if d1 < numBbs && tm != 0 then
+                let nm := bmask[d1]! ||| tm
+                if nm != bmask[d1]! then bmask := bmask.set! d1 nm; changed := true
+            if let some d2 := labelToBb[term.operands[2]!.toNat]? then
+              if d2 < numBbs && fm != 0 then
+                let nm := bmask[d2]! ||| fm
+                if nm != bmask[d2]! then bmask := bmask.set! d2 nm; changed := true
+          else if term.opcode == SPV_OP_SWITCH && term.operands.size ≥ 2 then
+            if let some defBb := labelToBb[term.operands[1]!.toNat]? then
+              if defBb < numBbs then
+                let nm := bmask[defBb]! ||| cm
+                if nm != bmask[defBb]! then bmask := bmask.set! defBb nm; changed := true
+            let mut k := 3
+            while k < term.operands.size do
+              if let some dst := labelToBb[term.operands[k]!.toNat]? then
+                if dst < numBbs then
+                  let nm := bmask[dst]! ||| cm
+                  if nm != bmask[dst]! then bmask := bmask.set! dst nm; changed := true
+              k := k + 2
+      if !changed then break
+    return bmask
+
   let mut sites : Array SpirvSiteResult := #[]
   let mut conflictSites : Nat := 0
   let mut unresolvedSites : Nat := 0
@@ -846,24 +948,27 @@ def auditSpirvEntry (m : SpirvModule) (target : SpirvTarget)
 
   for i in [0:insts.size] do
     let ins := insts[i]!
-    let memInfo? : Option (String × AccessKind × Nat × Option Nat) :=
+    let memInfo? : Option (String × AccessKind × Nat × Option Nat × Bool) :=
       if ins.opcode == SPV_OP_LOAD && ins.operands.size ≥ 3 then
-        some ("OpLoad", .load, ins.operands[2]!.toNat, some ins.operands[0]!.toNat)
+        some ("OpLoad", .load, ins.operands[2]!.toNat, some ins.operands[0]!.toNat, false)
       else if ins.opcode == SPV_OP_STORE && ins.operands.size ≥ 2 then
-        some ("OpStore", .store, ins.operands[0]!.toNat, none)
+        some ("OpStore", .store, ins.operands[0]!.toNat, none, false)
       else if ins.opcode == SPV_OP_COOP_MAT_LOAD_KHR && ins.operands.size ≥ 3 then
-        some ("OpCooperativeMatrixLoadKHR", .load, ins.operands[2]!.toNat, some ins.operands[0]!.toNat)
+        some ("OpCooperativeMatrixLoadKHR", .load, ins.operands[2]!.toNat, some ins.operands[0]!.toNat, true)
       else if ins.opcode == SPV_OP_COOP_MAT_STORE_KHR && ins.operands.size ≥ 2 then
-        some ("OpCooperativeMatrixStoreKHR", .store, ins.operands[0]!.toNat, none)
+        some ("OpCooperativeMatrixStoreKHR", .store, ins.operands[0]!.toNat, none, true)
       else none
-    let some (opName, kind, ptrId, valTyOpt) := memInfo? | continue
-    let inLoop := bbDepth.getD (idxToBb.getD i 0) 0 > 0
+    let some (opName, kind, ptrId, valTyOpt, isCoopMat) := memInfo? | continue
+    let bb := idxToBb.getD i 0
+    let siteMask := bbActiveMask.getD bb mask
+    if siteMask == 0 then continue
+    let inLoop := bbDepth.getD bb 0 > 0
     match env0[ptrId]? with
     | some (.wgPtr _ varNm ptTy offs) =>
         let accBytes := match valTyOpt with
           | some vt =>
               match m.types[vt]? with
-              | some (.coopMat elemTy _ _) => max 4 (spirvTypeBytes m elemTy * 4)
+              | some (.coopMat elemTy _ _) => max 4 (spirvTypeBytes m elemTy)
               | _ => spirvTypeBytes m vt
           | none => spirvTypeBytes m ptTy
         let validNonNeg := offs.all (· ≥ 0)
@@ -873,24 +978,33 @@ def auditSpirvEntry (m : SpirvModule) (target : SpirvTarget)
             pc := ins.pc, opcode := opName, varName := varNm, kind,
             accessBytes := accBytes, inLoop, resolved := false,
             bankConflictFree := true, maxWay := 1, excessWavefronts := 0,
-            misaligned := false, writeRace := false, sampleAddrs := #[]
+            misaligned := false, writeRace := false, activeMask := siteMask, sampleAddrs := #[]
           }
         else
           let addrsNat := offs.map Int.toNat
-          let misaligned := accBytes > 1 && addrsNat.any (fun a => a % accBytes != 0)
+          let misaligned := accBytes > 1 && Id.run do
+            let mut bad := false
+            for l in [0:sgSize] do
+              if ((siteMask >>> l) &&& 1) == 1 then
+                if addrsNat.getD l 0 % accBytes != 0 then bad := true
+            return bad
           let (bcf, mw, ex, wrace) : Bool × Nat × Nat × Bool :=
-            if target.isWave64 then
+            if isCoopMat then
+              -- CooperativeMatrix load/store is a subgroup-collective tile op where all lanes
+              -- pass the shared tile base pointer; do not flag scalar write-write races.
+              (true, 1, 0, false)
+            else if target.isWave64 then
               let aArch : AmdGpuArch := if target == .amdCdna4 then .cdna4 else .cdna3
               let aw := bytesToAmdWidth accBytes
               let f64 : Fin 64 → Nat := fun l => addrsNat.getD l.val 0
-              let (b, m, e) := fastMaskedAmdLdsStats aArch kind aw mask f64
-              let wr := kind == .store && !checkMaskedAmdLdsWriteCollisionFree aw mask f64
+              let (b, m, e) := fastMaskedAmdLdsStats aArch kind aw siteMask f64
+              let wr := kind == .store && !checkMaskedAmdLdsWriteCollisionFree aw siteMask f64
               (b, m, e, wr)
             else
               let nw := bytesToNvidiaWidth accBytes
               let f32 : Fin 32 → Nat := fun l => addrsNat.getD l.val 0
-              let (b, m, e) := fastMaskedBankStats kind nw mask f32
-              let wr := kind == .store && !checkMaskedWarpByteWriteRaceFree nw mask f32
+              let (b, m, e) := fastMaskedBankStats kind nw siteMask f32
+              let wr := kind == .store && !checkMaskedWarpByteWriteRaceFree nw siteMask f32
               (b, m, e, wr)
           if !bcf then conflictSites := conflictSites + 1
           if misaligned then
@@ -903,7 +1017,7 @@ def auditSpirvEntry (m : SpirvModule) (target : SpirvTarget)
             pc := ins.pc, opcode := opName, varName := varNm, kind,
             accessBytes := accBytes, inLoop, resolved := true,
             bankConflictFree := bcf, maxWay := mw, excessWavefronts := ex,
-            misaligned, writeRace := wrace, sampleAddrs := addrsNat
+            misaligned, writeRace := wrace, activeMask := siteMask, sampleAddrs := addrsNat
           }
     | _ => pure ()
 
@@ -1121,6 +1235,8 @@ def emitSpirvLeanCert (ks : Array SpirvKernelResult) (maxCertSites : Nat := 32) 
     for s in k.sites do
       if emitted ≥ maxCertSites then break
       if !s.resolved || !s.bankConflictFree then continue
+      if s.opcode.startsWith "OpCooperativeMatrix" then continue
+      let sMask := if s.activeMask == 0 then mask else s.activeMask
       let kindCtor := match s.kind with | .load => ".load" | .store => ".store" | .atomic => ".atomic"
       if k.target.isWave64 && s.sampleAddrs.size == 64 then
         let archCtor := if k.target == .amdCdna4 then "AmdGpuArch.cdna4" else "AmdGpuArch.cdna3"
@@ -1130,8 +1246,8 @@ def emitSpirvLeanCert (ks : Array SpirvKernelResult) (maxCertSites : Nat := 32) 
         let arrStr := String.intercalate ", " (s.sampleAddrs.toList.map toString)
         lines := lines.push s!"/-- Verified SPIR-V `{s.opcode}` (`{sanitizeCommentStr s.varName}`) at pc={s.pc} ({k.arch}). -/"
         lines := lines.push s!"theorem k{kIdx}_{kTag}_pc{s.pc}_bcf :"
-        lines := lines.push s!"    MaskedAmdLdsConflictFree {archCtor} {kindCtor} {wCtor} {mask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
-        lines := lines.push s!"  (fastMaskedAmdLdsStats_bcf_iff {archCtor} {kindCtor} {wCtor} {mask} _).mp (by decide)"
+        lines := lines.push s!"    MaskedAmdLdsConflictFree {archCtor} {kindCtor} {wCtor} {sMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+        lines := lines.push s!"  (fastMaskedAmdLdsStats_bcf_iff {archCtor} {kindCtor} {wCtor} {sMask} _).mp (by decide)"
         lines := lines.push ""
         emitted := emitted + 1
       else if !k.target.isWave64 && s.sampleAddrs.size ≥ 16 then
@@ -1141,8 +1257,8 @@ def emitSpirvLeanCert (ks : Array SpirvKernelResult) (maxCertSites : Nat := 32) 
         let arrStr := String.intercalate ", " (padded.toList.map toString)
         lines := lines.push s!"/-- Verified SPIR-V `{s.opcode}` (`{sanitizeCommentStr s.varName}`) at pc={s.pc} ({k.arch}). -/"
         lines := lines.push s!"theorem k{kIdx}_{kTag}_pc{s.pc}_bcf :"
-        lines := lines.push s!"    MaskedBankConflictFree {kindCtor} {wCtor} {mask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
-        lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kindCtor} {wCtor} {mask} _).mp (by decide)"
+        lines := lines.push s!"    MaskedBankConflictFree {kindCtor} {wCtor} {sMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+        lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kindCtor} {wCtor} {sMask} _).mp (by decide)"
         lines := lines.push ""
         emitted := emitted + 1
     if !k.loopWarFindings.isEmpty then
