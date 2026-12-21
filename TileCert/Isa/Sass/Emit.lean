@@ -53,8 +53,9 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
     (d.status == "certified" || d.status == "verified_hi32") && d.ok
   let hasOverflowBounds := ks.any fun k => !k.verifiedAddressBounds.isEmpty
   let hasAddrIr := ks.any fun k => !k.verifiedAddrIr.isEmpty
+  let hasLoopWar := ks.any fun k => !k.loopWarFindings.isEmpty
   let needsSoundness := hasIdemSts || hasTmaCert || hasTmemCert
-  let needsIsa := needsSoundness || hasDescCert || hasAddrIr
+  let needsIsa := needsSoundness || hasDescCert || hasAddrIr || hasLoopWar
   let mut lines : Array String := #[
     "import TileCert.Hardware.BankModel"
   ]
@@ -62,6 +63,8 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
     lines := lines.push "import TileCert.Hardware.IntRangeModel"
   if hasAddrIr then
     lines := lines.push "import TileCert.Isa.OverflowSoundness"
+  if hasLoopWar then
+    lines := lines.push "import TileCert.Isa.BarrierSoundness"
   if needsSoundness then
     lines := lines.push "import TileCert.Isa.Soundness"
   else if hasDescCert then
@@ -218,6 +221,8 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
       lines := lines ++ emitVerifiedBoundsCertLines kIdx kTag "SASS" k.verifiedAddressBounds maxCertSites
     if !k.verifiedAddrIr.isEmpty then
       lines := lines ++ emitAddrIrCertLines kIdx kTag "SASS" k.verifiedAddrIr
+    if !k.loopWarFindings.isEmpty then
+      lines := lines ++ emitLoopWarCertLines kIdx kTag "SASS SMEM" k.loopWarFindings
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.Sass"
   return String.intercalate "\n" lines.toList ++ "\n"
@@ -352,10 +357,10 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     sitesUnresolved := k.unresolvedSites,
     unmodeledOps := 0,
     addrIrCertStatus := k.addrIrCertStatus,
-    barrierCertStatus := "none"
+    barrierCertStatus := k.barrierCertStatus
   } : CertCoverage).toJson
   let boundaryJson := jsonVerificationBoundary
-    ["layout_bank_conflicts", "alignment", "write_race_idempotence", "known_bits_predicates", "tma_alignment", "wgmma_umma_descriptors", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub"]
+    ["layout_bank_conflicts", "alignment", "write_race_idempotence", "known_bits_predicates", "tma_alignment", "wgmma_umma_descriptors", "tmem_bounds", "parametric_periodicity", "int_range_address_overflow_shift_ub", "loop_war_races"]
     ["hot_loop_ldl_stl_spills", "lds64_split_detection", "global_devectorization", "numeric_slowpath", "accidental_fp64", "hot_int_div", "fp16_devectorization", "opcode_histograms", "parametric_int32_offset_overflow"]
   let statsJson :=
     "{" ++
@@ -373,10 +378,14 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
   let sitesArr := "[" ++ String.intercalate "," siteJsons ++ "]"
   let paramArr := "[" ++ String.intercalate "," paramJsons ++ "]"
   let overflowArr := "[" ++ String.intercalate "," (k.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
+  let loopWarArr := "[" ++ String.intercalate "," (k.loopWarFindings.toList.map jsonLoopWarFinding) ++ "]"
+  let loopWarErrs := k.loopWarFindings.toList.map fun lw =>
+    s!"LOOP-WAR-RACE pc=0x{toHexStr lw.readPc} ({lw.readLoc}): `{lw.readOp}` at end of loop (hdr pc=0x{toHexStr lw.hdrPc}) races across back-edge with `{lw.writeOp}` at pc=0x{toHexStr lw.writePc} ({lw.writeLoc}) on `{lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi}) without trailing `BAR.SYNC 0x0` (proved by `BarrierSoundness.checkLoopWarRaceFree_false_implies_race`)"
+  let allErrs := errList ++ loopWarErrs
   return "{" ++
     s!"\"name\":{jsonStr k.name}," ++
     s!"\"arch\":{jsonStr k.arch}," ++
-    s!"\"ok\":{errList.isEmpty}," ++
+    s!"\"ok\":{allErrs.isEmpty}," ++
     s!"\"total_instrs\":{k.totalInstrs}," ++
     s!"\"conflicts\":{k.conflictSites}," ++
     s!"\"hot_conflicts\":{hotConflicts}," ++
@@ -400,7 +409,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"smem_ops_b64\":{opsB64}," ++
     s!"\"smem_ops_b128\":{opsB128}," ++
     s!"\"local_spill_ops\":{spillOps}," ++
-    s!"\"errors\":{jsonStrList errList}," ++
+    s!"\"errors\":{jsonStrList allErrs}," ++
     s!"\"stats\":{statsJson}," ++
     s!"\"sites\":{sitesArr}," ++
     s!"\"parametric_sites\":{paramArr}," ++
@@ -409,6 +418,7 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"descriptor_sites\":[{String.intercalate "," descJsons}]," ++
     s!"\"tmem_sites\":[{String.intercalate "," tmemJsons}]," ++
     s!"\"overflow_findings\":{overflowArr}," ++
+    s!"\"loop_war_findings\":{loopWarArr}," ++
     s!"\"warnings\":{jsonStrList k.warnings.toList}" ++
     "}"
 

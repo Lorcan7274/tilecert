@@ -69,27 +69,12 @@ private def amdParamSiteToJson (p : AmdParamSiteResult) : String :=
     p.modulus p.alignStep p.periodicityProved p.proofMethod p.verdict.toStr p.precondition
     p.goodResidues p.badResidues p.worstWay p.worstWitness p.sourceFile p.sourceLine
 
-private def amdLoopWarToJson (lw : LoopWarFinding) : String :=
-  "{" ++ String.intercalate "," [
-    s!"\"hdr_pc\":{lw.hdrPc}",
-    s!"\"read_pc\":{lw.readPc}",
-    s!"\"write_pc\":{lw.writePc}",
-    s!"\"base_sym\":{jsonStr lw.baseSym}",
-    s!"\"read_loc\":{jsonStr lw.readLoc}",
-    s!"\"write_loc\":{jsonStr lw.writeLoc}",
-    s!"\"read_op\":{jsonStr lw.readOp}",
-    s!"\"write_op\":{jsonStr lw.writeOp}",
-    s!"\"overlap_lo\":{lw.overlapLo}",
-    s!"\"overlap_hi\":{lw.overlapHi}",
-    "\"lean_verified\":true"
-  ] ++ "}"
-
 def amdKernelResultToJson (k : AmdKernelResult) : String :=
   let sitesJson := "[" ++ String.intercalate "," (k.sites.toList.map amdSiteToJson) ++ "]"
   let gsitesJson := "[" ++ String.intercalate "," (k.globalSites.toList.map amdGlobalSiteToJson) ++ "]"
   let psitesJson := "[" ++ String.intercalate "," (k.parametricSites.toList.map amdParamSiteToJson) ++ "]"
   let overflowJson := "[" ++ String.intercalate "," (k.overflowFindings.toList.map jsonOverflowFinding) ++ "]"
-  let loopWarJson := "[" ++ String.intercalate "," (k.loopWarFindings.toList.map amdLoopWarToJson) ++ "]"
+  let loopWarJson := "[" ++ String.intercalate "," (k.loopWarFindings.toList.map jsonLoopWarFinding) ++ "]"
   let errsJson := jsonStrList k.errors.toList
   let warnsJson := jsonStrList k.warnings.toList
   let assumesJson := jsonStrList k.assumptions.toList
@@ -438,20 +423,8 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
       lines := lines ++ emitVerifiedBoundsCertLines kIdx kTag "AMDGPU" k.verifiedAddressBounds maxCertSites
     if !k.verifiedAddrIr.isEmpty then
       lines := lines ++ emitAddrIrCertLines kIdx kTag "AMDGPU" k.verifiedAddrIr
-    let mut lwIdx := 0
-    for lw in k.loopWarFindings do
-      if !checkLoopWarRaceFree 2 lw.witnessOps then
-        let defNm := s!"k{kIdx}_{kTag}_loop_war_body_{lwIdx}"
-        let thmNm := s!"k{kIdx}_{kTag}_loop_war_race_{lwIdx}"
-        let body := String.intercalate ", " (lw.witnessOps.map fmtBarrierOp)
-        lines := lines.push s!"/-- Extracted AMDGPU loop-carried LDS WAR race witness at loop hdr pc={lw.hdrPc} (`{sanitizeCommentStr lw.readOp}` vs `{sanitizeCommentStr lw.writeOp}`, `{sanitizeCommentStr lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi})). -/"
-        lines := lines.push s!"def {defNm} : List BarrierOp := [ {body} ]"
-        lines := lines.push ""
-        lines := lines.push s!"theorem {thmNm} :"
-        lines := lines.push s!"    ¬ TraceWarRaceFree 2 (unrollLoop {defNm} 2) :="
-        lines := lines.push s!"  checkLoopWarRaceFree_false_implies_race 2 {defNm} (by decide)"
-        lines := lines.push ""
-        lwIdx := lwIdx + 1
+    if !k.loopWarFindings.isEmpty then
+      lines := lines ++ emitLoopWarCertLines kIdx kTag "AMDGPU LDS" k.loopWarFindings
     kIdx := kIdx + 1
   lines := lines.push "end TileCert.Cert.AmdGpu"
   return String.intercalate "\n" lines.toList ++ "\n"

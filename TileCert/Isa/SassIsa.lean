@@ -7,5 +7,6 @@ import TileCert.Isa.Sass.Types
 import TileCert.Isa.Sass.Eval
 import TileCert.Isa.Sass.Cfg
 import TileCert.Isa.Sass.Overflow
+import TileCert.Isa.Sass.LoopWar
 import TileCert.Isa.Sass.Audit
 import TileCert.Isa.Sass.Emit

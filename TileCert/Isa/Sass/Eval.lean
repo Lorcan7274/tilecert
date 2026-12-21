@@ -647,7 +647,9 @@ def skipPredPrefix (ops : Array String) (start : Nat) : Nat := Id.run do
 /-- Return whether `baseOp` is a non-register-writing instruction (stores, branches, barriers). -/
 def isNonRegWriteOp (base : String) : Bool :=
   base == "STS" || base == "STSM" || base == "STG" || base == "STL" ||
-  base == "STTM" || base == "STAS" || base == "REDG" ||
+  base == "STTM" || base == "STT" || base == "STAS" || base == "REDG" ||
+  base == "REDS" || base == "REDAS" || base == "UREDGR" || base == "USTGR" ||
+  base == "UMEMSETS" ||
   base == "BRA" || base == "BRX" || base == "BRXU" ||
   base == "BAR" || base == "EXIT" || base == "RET" || base == "PREEXIT" ||
   base == "NOP" || base == "CALL" || base == "LDGSTS" || base == "MEMBAR" ||
@@ -658,6 +660,8 @@ def isNonRegWriteOp (base : String) : Bool :=
   base == "BREAK" || base == "CCTL" || base == "ARRIVES" || base == "USETMAXREG" ||
   base == "UTCBAR" || base == "UTCCP" || base == "UTCHMMA" || base == "UTCQMMA" ||
   base == "UTCOMMA" || base == "UTCIMMA" || base == "UTCDMMA" || base == "UTCMMA" ||
+  base == "UTCMXQMMA" || base == "UTCSHIFT" || base == "UTCLDSWS" ||
+  base == "UTCSTSWS" || base == "UTCATOMSWS" ||
   base == "UTMAPF" || base == "UTMACMDFLUSH" || base == "WARPGROUP" || base == "SYNCS" ||
   base == "UCGABAR_ARV" || base == "UCGABAR_WAIT" || base == "UVIRTCOUNT"
 
@@ -812,7 +816,7 @@ def eraseLeadingPredDsts (st : SassState) (ops : Array String) : SassState := Id
 
 /-- Step abstract SASS state over one instruction (pure register/predicate update). -/
 def stepSassStateCore (st : SassState) (ins : SassInstr)
-    (tidY : UInt32 := 0) (warpId : UInt32 := 0) : SassState := Id.run do
+    (tidY : UInt32 := 0) (warpId : UInt32 := 0) (tidXBase : UInt32 := 0) : SassState := Id.run do
   let op := ins.opcode
   let base := ins.baseOp
   let ops := ins.operands
@@ -864,7 +868,9 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
       if let some dst := parseSassReg ops[0]! then
         let sr := trimStr ops[1]!
         let val : SassVal :=
-          if sr == "SR_TID.X" || sr == "SR_LANEID" then
+          if sr == "SR_TID.X" then
+            .vec (Array.ofFn fun (i : Fin 32) => tidXBase + UInt32.ofNat i.val) false
+          else if sr == "SR_LANEID" then
             .vec (Array.ofFn fun (i : Fin 32) => UInt32.ofNat i.val) false
           else if sr == "SR_TID.Y" then
             .unif tidY false
@@ -877,8 +883,8 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
             .unknown
         return setDst st dst val
     return st
-  -- Track Blackwell `STTM` -> `FENCE.VIEW.ASYNC.T` / sync ordering for TMEM wait-hazard auditing
-  if base == "STTM" then
+  -- Track Blackwell `STTM`/`STT` -> `FENCE.VIEW.ASYNC.T` / sync ordering for TMEM wait-hazard auditing
+  if base == "STTM" || base == "STT" then
     return { st with sttmPending := true }
   if base == "FENCE" || base == "MEMBAR" || base == "SYNCS" || base == "DEPBAR" ||
      base == "BAR" || base == "UTCBAR" || base == "WARPSYNC" then
@@ -1444,8 +1450,8 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
   return st
 
 def stepSassState (st : SassState) (ins : SassInstr)
-    (tidY : UInt32 := 0) (warpId : UInt32 := 0) : SassState :=
-  let post := stepSassStateCore st ins tidY warpId
+    (tidY : UInt32 := 0) (warpId : UInt32 := 0) (tidXBase : UInt32 := 0) : SassState :=
+  let post := stepSassStateCore st ins tidY warpId tidXBase
   stepBflySym st post ins
 
 

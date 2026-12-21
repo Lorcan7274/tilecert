@@ -1477,6 +1477,8 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
           let pcHex := toHexStr ov.pc
           let loc := fmtLoc ov.sourceFile ov.sourceLine
           IO.println s!"  [ERR] pc=0x{pcHex} {ov.kind.tag}: {ov.detail}{loc}"
+      for lw in k.loopWarFindings do
+        IO.println s!"  [ERR] LOOP-WAR-RACE pc=0x{toHexStr lw.readPc} ({lw.readLoc}): `{lw.readOp}` at end of loop (hdr pc=0x{toHexStr lw.hdrPc}) races across back-edge with `{lw.writeOp}` at pc=0x{toHexStr lw.writePc} ({lw.writeLoc}) on `{lw.baseSym}` bytes [{lw.overlapLo}, {lw.overlapHi}) without trailing `BAR.SYNC 0x0`"
       for w in k.warnings do
         IO.println s!"  [WARN] {w}"
     if let some cp := o.certOut then

@@ -33,4 +33,5 @@ import TileCert.Isa.Ttgir
 import TileCert.Isa.OverflowSoundness
 import TileCert.Isa.OverflowCommon
 import TileCert.Isa.BarrierSoundness
+import TileCert.Isa.LoopWarCommon
 import TileCert.Isa.Soundness
