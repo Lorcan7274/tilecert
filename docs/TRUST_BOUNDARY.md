@@ -1,7 +1,7 @@
 # Trust Boundary
 
 ```text
-compiled PTX / SASS / AMDGPU / TTGIR
+compiled PTX / SASS / AMDGPU / TTGIR / SPIR-V
   --(unproved parser / slicer / extractor)-->  extracted model / trace
   --(Lean 4 kernel, standard axioms only)--->  .lean certificate
 ```
@@ -19,8 +19,9 @@ Core theorems use standard Lean axioms (`{propext, Classical.choice, Quot.sound}
 | Parametric preconditions | Modular stride periodicity and `BitVec 32` parameter-sweep certificates | [Parametric.lean](../TileCert/Hardware/Parametric.lean) |
 | Descriptors & TMEM | TMA, 64-bit `wgmma`/`tcgen05` descriptors, Blackwell TMEM bounds, block-scaled layouts | [DescriptorModel.lean](../TileCert/Hardware/DescriptorModel.lean), [TmemModel.lean](../TileCert/Hardware/TmemModel.lean) |
 | Extracted address slices (`--emit-cert`) | `IntRange` 32-bit widening, shift-range, and non-zero divisor safety on the extracted `AddrIr` program | [OverflowSoundness.lean](../TileCert/Isa/OverflowSoundness.lean) |
-| Extracted barrier traces (`--emit-cert`) | Multi-warp SMEM initialization and loop-carried SMEM/LDS WAR races across full-CTA barriers on extracted `BarrierOp` traces | [BarrierSoundness.lean](../TileCert/Isa/BarrierSoundness.lean) |
+| Extracted barrier traces (`--emit-cert`) | Multi-warp SMEM initialization and loop-carried SMEM/LDS/Workgroup WAR races across full-CTA/Workgroup barriers on extracted `BarrierOp` traces | [BarrierSoundness.lean](../TileCert/Isa/BarrierSoundness.lean) |
 | Triton `.ttgir` layouts | Shared/TMEM encoding validity and canonical col-0 `b128` bank-conflict freedom | [Ttgir.lean](../TileCert/Isa/Ttgir.lean) |
+| Binary SPIR-V (`.spv`) | Workgroup bank conflicts, alignment, write-race freedom, and `OpControlBarrier` loop-WAR across NVIDIA, AMD, and Intel Xe targets | [Spirv.lean](../TileCert/Isa/Spirv.lean) |
 
 ## Static ISA lints (not Lean proofs)
 

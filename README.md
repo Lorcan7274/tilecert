@@ -2,7 +2,7 @@
 
 Static analyzer and Lean 4 verifier for GPU memory layouts, swizzles, bank conflicts, and hardware descriptors.
 
-`tilecert-lean` is a standalone native binary built on Lean 4 (`v4.36.0`, `Init` + `Std` only, with no Mathlib, `sorry`, or `native_decide`). It audits compiled NVIDIA PTX, NVIDIA SASS, AMDGPU assembly/ROCm fatbins, and Triton `.ttgir`, synthesizes conflict-free layout rewrites, and emits independently checkable `.lean` proof certificates.
+`tilecert-lean` is a standalone native binary built on Lean 4 (`v4.36.0`, `Init` + `Std` only, with no Mathlib, `sorry`, or `native_decide`). It audits compiled NVIDIA PTX, NVIDIA SASS, AMDGPU assembly/ROCm fatbins, Triton `.ttgir`, and binary SPIR-V (`.spv`), synthesizes conflict-free layout rewrites, and emits independently checkable `.lean` proof certificates.
 
 Read the write-up: [Hunting GPU Memory Layout Bugs with Lean 4](https://djsaunde.github.io/tilecert.html).
 
@@ -13,7 +13,7 @@ Install the self-contained wheel from PyPI (Linux `x86_64`/`aarch64` and macOS A
 ```bash
 pip install tilecert
 
-# Audit a kernel directory (.cu, .hip, .ptx, .sass, .s, .ttgir, .cubin, .so, .hsaco)
+# Audit a kernel directory (.cu, .hip, .ptx, .sass, .s, .ttgir, .spv, .cubin, .so, .hsaco)
 tilecert audit kernels/ --suggest-fix --emit-cert certs/
 
 # Force compiled SASS, target AMD CDNA4 (gfx950), or audit Triton kernels directly
@@ -35,9 +35,10 @@ Example output:
 | Frontend | Inputs | Best for |
 |---|---|---|
 | `audit-ptx` | `.ptx`, `.cu`, `.cubin`/`.so` with PTX | Day-to-day NVIDIA kernel dev: source locations, parametric stride preconditions, TMA/WGMMA/TMEM checks. |
-| `audit-sass` | `.sass`, `.cu` (`--sass`), stripped `.cubin`/`.so` | Post-`ptxas` verification on `sm_80`–`sm_121a`: final bank conflicts, `LDS.64` splits, hot-loop spills, global de-vectorization. |
+| `audit-sass` | `.sass`, `.cu` (`--sass`), stripped `.cubin`/`.so` | Post-`ptxas` verification on `sm_80`–`sm_121a` (including Thor `sm_101`/`sm_110`): final bank conflicts, loop-carried WAR races, `LDS.64` splits, hot-loop spills, global de-vectorization. |
 | `audit-amdgpu` | `.s`, `.hip`, `.hsaco`/`.co`, ROCm `.so` fatbins (`CCOB`) | AMD CDNA3/CDNA4 (`gfx942`/`gfx950`) machine ISA auditing on CPU with zero GPU. |
 | `audit-ttgir` | `.ttgir` | Triton/Gluon shared-memory and TMEM encodings before LLVM lowering. |
+| `audit-spirv` | `.spv` (Vulkan `GLCompute`, OpenCL/SYCL `Kernel`) | Portable binary SPIR-V Workgroup bank conflicts, alignment, write races, and `OpControlBarrier` loop-WAR across NVIDIA, AMD, and Intel Xe. |
 
 ### GitHub Action
 
@@ -97,7 +98,7 @@ Runtime-parameterized sites (`ld.param` in PTX, `c[0x0]` in SASS, `s_load_dword*
 | Layout algebra | CuTe shapes/strides, swizzle bijectivity (`\|S\| >= B`), partial composition, OOB/overflow (`IntRangeModel`), GF(2) `LinearLayout` | [TileCert.lean](TileCert.lean), [IntRangeModel.lean](TileCert/Hardware/IntRangeModel.lean), [LinearLayout.lean](TileCert/Hardware/LinearLayout.lean) |
 | Bank conflicts | NVIDIA `sm_80`–`sm_121a` (`b8`–`b256`, `ldmatrix`/`stmatrix`) and AMD CDNA3/CDNA4 (`gfx942`/`gfx950`, 32/64-bank crossbar, dual-offset & transpose loads) | [BankModel.lean](TileCert/Hardware/BankModel.lean), [AmdLdsModel.lean](TileCert/Hardware/AmdLdsModel.lean) |
 | Descriptors & TMEM | TMA, 64-bit `wgmma`/`tcgen05` descriptors, SMEM/LDS limits, Blackwell TMEM (`128x512`), MXFP8/MXFP4/NVFP4 scales | [DescriptorModel.lean](TileCert/Hardware/DescriptorModel.lean), [TmemModel.lean](TileCert/Hardware/TmemModel.lean), [BlockScaledModel.lean](TileCert/Hardware/BlockScaledModel.lean) |
-| ISA frontends | NVPTX, compiled NVIDIA SASS, AMDGPU assembly, and Triton/Gluon `.ttgir` | [PtxIsa.lean](TileCert/Isa/PtxIsa.lean), [SassIsa.lean](TileCert/Isa/SassIsa.lean), [AmdIsa.lean](TileCert/Isa/AmdIsa.lean), [Ttgir.lean](TileCert/Isa/Ttgir.lean) |
+| ISA frontends | NVPTX, compiled NVIDIA SASS, AMDGPU assembly, Triton/Gluon `.ttgir`, and binary SPIR-V | [PtxIsa.lean](TileCert/Isa/PtxIsa.lean), [SassIsa.lean](TileCert/Isa/SassIsa.lean), [AmdIsa.lean](TileCert/Isa/AmdIsa.lean), [Ttgir.lean](TileCert/Isa/Ttgir.lean), [Spirv.lean](TileCert/Isa/Spirv.lean) |
 | Synthesis & parametric | Conflict-free swizzles, padding, dual-arch GF(2) XOR rules, C++20 export, modular periodicity, `BitVec 32` certificates | [OptimizerModel.lean](TileCert/Hardware/OptimizerModel.lean), [Parametric.lean](TileCert/Hardware/Parametric.lean), [CppExporter.lean](TileCert/Bridge/CppExporter.lean) |
 
 ## Trust Boundary
