@@ -1,6 +1,6 @@
 # Upstream Contributions
 
-Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-18.
+Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-21.
 
 Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GPU hardware-model validation and upstream kernel benchmarks with compute credits!
 
@@ -13,10 +13,10 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `vllm-project/vllm` | [#72290](https://github.com/vllm-project/vllm/pull/72290) | Merged | Vectorize BF16/FP16 `load_state4` and `store_state4` to 64-bit `uint2` in GDN decode (1.02x to 1.03x faster on H100 `S=4` MTP decode) |
 | `tile-ai/tilelang` | [#5290](https://github.com/tile-ai/tilelang/pull/5290) | Merged | Fix out-of-bounds AMD CDNA MFMA swizzle layout for non-power-of-two inner dimensions |
 | `triton-lang/triton` | [#13292](https://github.com/triton-lang/triton/pull/13292) | Merged | Use 32 effective LDS banks for `<=32-bit` ops on AMD CDNA4 (`gfx950`, `-80.0%` `SQ_LDS_BANK_CONFLICT` on `solve_tril`, 1.02x to 1.03x faster on MI350X) |
+| `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Merged | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
 | `ggml-org/llama.cpp` | [#34262](https://github.com/ggml-org/llama.cpp/pull/34262) | Approved | Avoid power-of-2 `KV_tmp` stride for `DKQ=112` in tiled flash attention (1.38x faster on H100, 1.33x on MI350X, uses less SMEM) |
 | `NVIDIA/TransformerEngine` | [#4069](https://github.com/NVIDIA/TransformerEngine/pull/4069) | Approved | Eliminate 8-way SMEM bank conflicts in row-scaling swizzle and unswizzle kernels (1.19x to 1.20x faster on H100) |
 | `ROCm/aiter` | [#9317](https://github.com/ROCm/aiter/pull/9317) | Approved | Eliminate `gfx950` KV LDS bank conflicts in `mla/fp8` (92% to 94% fewer conflicts, +6.8% on in-contract streaming path on MI350X) |
-| `triton-lang/triton` | [#13128](https://github.com/triton-lang/triton/pull/13128) | Approved | Use `shapePerCTA` in `AMDRotatingSharedEncodingAttr::toLinearLayout` |
 | `NVIDIA/TensorRT-LLM` | [#24178](https://github.com/NVIDIA/TensorRT-LLM/pull/24178) | Approved | Clamp SMEM swizzle width for `tileK=32`/`tileN=32` in Mamba2 `selectiveScan` (`bmmchunk.h`/`chunkscan.h`) to eliminate `ldmatrix` bank conflicts (1.02x to 1.19x faster on H100, bit-exact) |
 | `ggml-org/llama.cpp` | [#34263](https://github.com/ggml-org/llama.cpp/pull/34263) | Approved | Pad `ssm_conv_long_token_f32` SMEM row stride to odd with conflict-free store order (eliminates load & store bank conflicts, 1.18x faster on H100 at `d_conv=9`) |
 | `ROCm/rocm-libraries` | [#17951](https://github.com/ROCm/rocm-libraries/pull/17951) | Approved | Pad `BSRDIM == 32` row-major LDS stride (`ROW_STRIDE = 34`) in `rocsparse` `bsrxmvn_17_32` (`31-way -> 0` conflicts on `gfx950` FP64, `16-way -> 0` on `gfx942`/`gfx950` FP32, 0 extra VGPRs/instructions) |
