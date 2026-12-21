@@ -24,12 +24,16 @@ def isSassCustomSync (ins : SassInstr) : Bool :=
   let b := ins.baseOp
   let op := ins.opcode
   (b == "BAR" && (fastHasSub op ".ARV" || fastHasSub op ".RED" || fastHasSub op ".DEFER")) ||
-  b == "UTCBAR" || b == "WARPGROUP" || b == "SYNCS" || b == "ARRIVES" ||
-  b == "UCGABAR_ARV" || b == "UCGABAR_WAIT" || b == "UTMALDG" || b == "UTMASTG" || b == "UBLKCP"
+  b == "UTCBAR" || b == "WARPGROUP" || b == "WARPGROUPSET" || b == "SYNCS" || b == "ARRIVES" ||
+  b == "UCGABAR_ARV" || b == "UCGABAR_WAIT" || b == "UTMALDG" || b == "UTMASTG" ||
+  b == "UTMAREDG" || b == "UBLKCP" || b == "UBLKRED"
 
 /-- Extract the register key written by a SASS instruction (`0..255` for `R<n>`, `1000..1063` for `UR<n>`). -/
 private def sassWrittenRegKey? (ins : SassInstr) : Option Nat :=
-  if isNonRegWriteOp ins.baseOp then none
+  let b := ins.baseOp
+  if isNonRegWriteOp b || isPredOnlyWriteOp b ||
+     b == "ISETP" || b == "UISETP" || b == "PLOP3" || b == "UPLOP3" ||
+     b == "UR2UP" || b == "R2P" then none
   else
     let offP := skipPredPrefix ins.operands 0
     if ins.operands.size > offP then
@@ -42,8 +46,11 @@ private def sassWrittenRegKey? (ins : SassInstr) : Option Nat :=
 /-- Extract register keys read by a SASS instruction (including `[R<n>+off]` / `[UR<n>+off]`). -/
 private def sassReadRegKeys (ins : SassInstr) : Array Nat := Id.run do
   let mut out : Array Nat := #[]
+  let b := ins.baseOp
   let startIdx :=
-    if isNonRegWriteOp ins.baseOp then 0
+    if isNonRegWriteOp b || b == "UR2UP" || b == "R2P" then 0
+    else if isPredOnlyWriteOp b || b == "ISETP" || b == "UISETP" || b == "PLOP3" || b == "UPLOP3" then
+      skipPredPrefix ins.operands 0
     else skipPredPrefix ins.operands 0 + 1
   for oi in [startIdx : ins.operands.size] do
     let tok := ins.operands[oi]!

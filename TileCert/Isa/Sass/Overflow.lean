@@ -41,12 +41,12 @@ private def sassOvRegKeyNext : SassReg → Option String
   | .urz  => none
 
 private def isSassAddressSinkOp (b : String) : Bool :=
-  b == "LDG" || b == "STG" || b == "LDGSTS" ||
+  b == "LDG" || b == "LDGMC" || b == "STG" || b == "LDGSTS" ||
   b == "LDS" || b == "STS" || b == "LDSM" || b == "STSM" ||
   b == "LDL" || b == "STL" ||
   b == "ATOM" || b == "ATOMG" || b == "ATOMS" ||
   b == "RED" || b == "REDG" || b == "REDS" ||
-  b == "UTMALDG" || b == "UTMASTG" || b == "UBLKCP" ||
+  b == "UTMALDG" || b == "UTMASTG" || b == "UTMAREDG" || b == "UBLKCP" || b == "UBLKRED" ||
   b == "LDTM" || b == "STTM" || b == "LDT" || b == "STT" || b == "UTCCP" || b == "UTCSHIFT"
 
 private def extractSassBracketRegs (tok : String) : Array String := Id.run do
@@ -111,7 +111,8 @@ private def extractSassSinkSeedRegs (ins : SassInstr) : Array String := Id.run d
   for tok in ins.operands do
     if fastHasSub tok "[" && !tok.startsWith "c[" && !tok.startsWith "C[" then
       regs := regs ++ extractSassBracketRegs tok
-    else if b == "UTMALDG" || b == "UTMASTG" || b == "UBLKCP" ||
+    else if b == "UTMALDG" || b == "UTMASTG" || b == "UTMAREDG" ||
+            b == "UBLKCP" || b == "UBLKRED" ||
             b == "LDTM" || b == "STTM" || b == "LDT" || b == "STT" ||
             b == "UTCCP" || b == "UTCSHIFT" then
       regs := regs ++ extractSassOperandRegKeys tok
@@ -119,7 +120,9 @@ private def extractSassSinkSeedRegs (ins : SassInstr) : Array String := Id.run d
 
 private def sassInstrWrittenRegs (ins : SassInstr) : Array String × Nat := Id.run do
   let b := ins.baseOp
-  if isNonRegWriteOp b || b == "ISETP" || b == "UISETP" || b == "FSETP" || b == "DSETP" || b == "PLOP3" then
+  if isNonRegWriteOp b || isPredOnlyWriteOp b ||
+     b == "ISETP" || b == "UISETP" || b == "PLOP3" || b == "UPLOP3" ||
+     b == "UR2UP" || b == "R2P" then
     return (#[], 0)
   let offP := skipPredPrefix ins.operands 0
   if offP ≥ ins.operands.size then return (#[], offP)
@@ -129,7 +132,8 @@ private def sassInstrWrittenRegs (ins : SassInstr) : Array String × Nat := Id.r
   | some rg =>
       let mut w : Array String := #[]
       if let some k := sassOvRegKey rg then w := w.push k
-      let isWide := fastHasSub ins.opcode ".WIDE" || fastHasSub ins.opcode ".64" || b == "CS2R"
+      let isWide := fastHasSub ins.opcode ".WIDE" || fastHasSub ins.opcode ".64" ||
+                    b == "CS2R" || b == "MOV64IUR" || b == "UCLEA"
       if isWide then
         if let some k2 := sassOvRegKeyNext rg then w := w.push k2
       let mut nextSrc := offP + 1

@@ -583,6 +583,23 @@ theorem evalSassShflLane_lt (opcode : String) (l : Nat) (hl : l < 32) (b c : UIn
 /-- Exact 32-bit population count (for NVIDIA SASS `POPC`). -/
 @[inline] def popcU32 (x : UInt32) : UInt32 := UInt32.ofNat (popcount32 x.toNat)
 
+/-- Exact 32-bit bit reversal (`BREV` / `UBREV`). -/
+def brevU32 (x : UInt32) : UInt32 := Id.run do
+  let mut r : UInt32 := 0
+  for i in [0:32] do
+    if ((x >>> UInt32.ofNat i) &&& 1) != 0 then
+      r := r ||| ((1 : UInt32) <<< UInt32.ofNat (31 - i))
+  return r
+
+/-- Sound 32-bit bitmask (`BMSK` / `UBMSK`) for non-wrapping in-range `(pos, width)`. -/
+def evalBmskU32? (pos width : UInt32) : Option UInt32 :=
+  let p := pos.toNat
+  let w := width.toNat
+  if w == 0 then some 0
+  else if p < 32 && w < 32 && p + w ≤ 32 then
+    some (UInt32.ofNat (((1 <<< w) - 1) <<< p))
+  else none
+
 /-- Exact NVIDIA SASS `FLO[.U32][.SH]` / `UFLO` find-leading-one bit position. -/
 def evalFloU32 (x : UInt32) (isUnsigned isShift : Bool) : UInt32 := Id.run do
   let n := x.toNat
@@ -646,24 +663,33 @@ def skipPredPrefix (ops : Array String) (start : Nat) : Nat := Id.run do
 
 /-- Return whether `baseOp` is a non-register-writing instruction (stores, branches, barriers). -/
 def isNonRegWriteOp (base : String) : Bool :=
-  base == "STS" || base == "STSM" || base == "STG" || base == "STL" ||
+  base == "ST" || base == "STS" || base == "STSM" || base == "STG" || base == "STL" ||
   base == "STTM" || base == "STT" || base == "STAS" || base == "REDG" ||
   base == "REDS" || base == "REDAS" || base == "UREDGR" || base == "USTGR" ||
   base == "UMEMSETS" ||
-  base == "BRA" || base == "BRX" || base == "BRXU" ||
+  base == "BRA" || base == "BRX" || base == "BRXU" || base == "JMP" ||
+  base == "JMX" || base == "JMXU" ||
   base == "BAR" || base == "EXIT" || base == "RET" || base == "PREEXIT" ||
   base == "NOP" || base == "CALL" || base == "LDGSTS" || base == "MEMBAR" ||
   base == "FENCE" || base == "BSYNC" || base == "BSSY" || base == "WARPSYNC" ||
   base == "DEPBAR" || base == "LDGDEPBAR" || base == "UTMALDG" || base == "UTMASTG" ||
-  base == "UTMACCTL" || base == "UBLKCP" || base == "ENDCOLLECTIVE" ||
-  base == "ACQBULK" || base == "BPT" || base == "NANOSLEEP" || base == "YIELD" ||
-  base == "BREAK" || base == "CCTL" || base == "ARRIVES" || base == "USETMAXREG" ||
+  base == "UTMAREDG" || base == "UTMACCTL" || base == "UBLKCP" || base == "UBLKRED" ||
+  base == "UBLKPF" || base == "ENDCOLLECTIVE" ||
+  base == "ACQBULK" || base == "ACQSHMINIT" || base == "BPT" || base == "NANOSLEEP" ||
+  base == "YIELD" || base == "BREAK" || base == "CCTL" || base == "ARRIVES" ||
+  base == "USETMAXREG" || base == "USETSHMSZ" || base == "PMTRIG" ||
   base == "UTCBAR" || base == "UTCCP" || base == "UTCHMMA" || base == "UTCQMMA" ||
   base == "UTCOMMA" || base == "UTCIMMA" || base == "UTCDMMA" || base == "UTCMMA" ||
-  base == "UTCMXQMMA" || base == "UTCSHIFT" || base == "UTCLDSWS" ||
-  base == "UTCSTSWS" || base == "UTCATOMSWS" ||
-  base == "UTMAPF" || base == "UTMACMDFLUSH" || base == "WARPGROUP" || base == "SYNCS" ||
+  base == "UTCMXQMMA" || base == "UTCSHIFT" || base == "UTCSTSWS" ||
+  base == "UTMAPF" || base == "UTMACMDFLUSH" || base == "WARPGROUP" ||
+  base == "WARPGROUPSET" || base == "SYNCS" || base == "CGAERRBAR" || base == "ERRBAR" ||
   base == "UCGABAR_ARV" || base == "UCGABAR_WAIT" || base == "UVIRTCOUNT"
+
+/-- Return whether `baseOp` writes ONLY predicate destination(s) (`P0..P6`/`UP0..UP6`),
+    never a vector (`R`) or uniform (`UR`) register. -/
+def isPredOnlyWriteOp (base : String) : Bool :=
+  base == "FSETP" || base == "DSETP" || base == "HSETP2" || base == "UFSETP" ||
+  base == "FCHK" || base == "CSMTEST"
 
 /-- 5-bit lane-XOR symmetry mask of a vector register (`0x1f` = warp-uniform, `0x7` = 8-lane butterfly-reduced). -/
 def getRegBflySym (st : SassState) (idx : Nat) : Nat :=
@@ -830,7 +856,36 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
           return { st with localMem := {} }
         if base == "SYNCS" || base == "USETMAXREG" then
           let s0 := if base == "SYNCS" then { st with sttmPending := false } else st
-          return eraseLeadingPredDsts s0 ops
+          let mut s1 := eraseLeadingPredDsts s0 ops
+          if base == "SYNCS" then
+            let off := skipPredPrefix ops 0
+            if ops.size > off then
+              if let some dst := parseSassReg ops[off]! then
+                let is64 := fastHasSub op ".64" || fastHasSub op ".TRANS64"
+                s1 := invalidateDst s1 dst is64
+          return s1
+        if base == "UR2UP" then
+          return { st with upVals := {} }
+        if base == "R2P" then
+          return { st with pMasks := {} }
+        if base == "UCLEA" then
+          let mut s1 := st
+          if ops.size ≥ 1 then
+            if let some dst := parseSassReg ops[0]! then s1 := invalidateDst s1 dst true
+          if ops.size ≥ 2 then
+            if let some (_, true, pIdx) := parsePredToken ops[1]! then
+              if pIdx < 7 then s1 := { s1 with upVals := s1.upVals.erase pIdx }
+          return s1
+        if base == "UTCATOMSWS" then
+          let mut s1 := eraseLeadingPredDsts st ops
+          let off := skipPredPrefix ops 0
+          if ops.size > off then
+            if let some dst := parseSassReg ops[off]! then
+              let is64 := fastHasSub op ".CAS" || fastHasSub op ".64"
+              s1 := invalidateDst s1 dst is64
+          return s1
+        if isPredOnlyWriteOp base then
+          return eraseLeadingPredDsts st ops
         if base == "SHFL" then
           let mut s1 := st
           if ops.size ≥ 1 then
@@ -844,7 +899,8 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
           let off := skipPredPrefix ops 0
           if ops.size > off then
             if let some dst := parseSassReg ops[off]! then
-              let is64 := fastHasSub op ".64" || fastHasSub op ".WIDE" || base == "CS2R"
+              let is64 := fastHasSub op ".64" || fastHasSub op ".WIDE" ||
+                          base == "CS2R" || base == "MOV64IUR"
               s1 := invalidateDst s1 dst is64
           return s1
         return st
@@ -889,11 +945,65 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
   if base == "FENCE" || base == "MEMBAR" || base == "SYNCS" || base == "DEPBAR" ||
      base == "BAR" || base == "UTCBAR" || base == "WARPSYNC" then
     let s0 := { st with sttmPending := false }
-    -- `SYNCS.PHASECHK Pdst, [addr], phase` writes a predicate destination; soundly erase it.
-    return if base == "SYNCS" then eraseLeadingPredDsts s0 ops else s0
+    -- `SYNCS.PHASECHK Pdst, ...` writes a predicate; `SYNCS.ARRIVE.TRANS64`/`SYNCS.LD.64`/`SYNCS.CAS.64`/`SYNCS.EXCH.64`
+    -- write a 32/64-bit register destination (no-op when `RZ` or `[...]`).
+    if base == "SYNCS" then
+      let mut s1 := eraseLeadingPredDsts s0 ops
+      let off := skipPredPrefix ops 0
+      if ops.size > off then
+        if let some dst := parseSassReg ops[off]! then
+          let is64 := fastHasSub op ".64" || fastHasSub op ".TRANS64"
+          s1 := invalidateDst s1 dst is64
+      return s1
+    return s0
   -- `USETMAXREG.TRY_ALLOC.CTAPOOL UP1, 0x90` writes a uniform predicate; soundly erase it.
   if base == "USETMAXREG" then
     return eraseLeadingPredDsts st ops
+  -- `UR2UP UPR, URsrc[.B1], mask`: updates masked uniform predicates `UP0..UP6` from bits of `URsrc`.
+  if base == "UR2UP" then
+    if ops.size ≥ 3 then
+      if let .unif maskU false := st.evalOperand ops[2]! then
+        let srcVal := if fastHasSub ops[1]! ".B" then .unknown else st.evalOperand ops[1]!
+        let mut ups := st.upVals
+        for k in [0:7] do
+          if ((maskU.toNat >>> k) &&& 1) == 1 then
+            match srcVal with
+            | .unif v false =>
+                if gMask == fullWarpMask32 then
+                  ups := ups.insert k (((v.toNat >>> k) &&& 1) == 1)
+                else
+                  ups := ups.erase k
+            | _ => ups := ups.erase k
+        return { st with upVals := ups }
+    return { st with upVals := {} }
+  -- `R2P PR, Rsrc[.B1], mask`: updates masked vector predicates `P0..P6`; soundly erase masked predicates.
+  if base == "R2P" then
+    if ops.size ≥ 3 then
+      if let .unif maskU false := st.evalOperand ops[2]! then
+        let mut pms := st.pMasks
+        for k in [0:7] do
+          if ((maskU.toNat >>> k) &&& 1) == 1 then
+            pms := pms.erase k
+        return { st with pMasks := pms }
+    return { st with pMasks := {} }
+  -- `UCLEA URd, UPd, URa, src, imm`: writes 64-bit `URd..UR(d+1)` and carry predicate `UPd` at `ops[1]`.
+  if base == "UCLEA" then
+    let mut s1 := st
+    if ops.size ≥ 1 then
+      if let some dst := parseSassReg ops[0]! then s1 := invalidateDst s1 dst true
+    if ops.size ≥ 2 then
+      if let some (_, true, pIdx) := parsePredToken ops[1]! then
+        if pIdx < 7 then s1 := { s1 with upVals := s1.upVals.erase pIdx }
+    return s1
+  -- `UTCATOMSWS.{FIND_AND_SET,CAS,AND} [UPd,] URd, ...`: Blackwell TMEM/SWS atomic; writes pred + UR.
+  if base == "UTCATOMSWS" then
+    let mut s1 := eraseLeadingPredDsts st ops
+    let off := skipPredPrefix ops 0
+    if ops.size > off then
+      if let some dst := parseSassReg ops[off]! then
+        let is64 := fastHasSub op ".CAS" || fastHasSub op ".64"
+        s1 := invalidateDst s1 dst is64
+    return s1
   -- `ELECT Pdst, URdst, Psrc`: Hopper/Blackwell warp-leader election (elects lowest active lane where Psrc holds).
   if base == "ELECT" then
     if ops.size ≥ 3 then
@@ -1361,11 +1471,39 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
               return setDst st dst res
           | _ => return setDst st dst .unknown
     return st
-  -- POPC: 32-bit population count `POPC Rd, Ra`
-  if base == "POPC" then
+  -- POPC / UPOPC: 32-bit population count `POPC Rd, Ra` / `UPOPC URd, URa`
+  if base == "POPC" || base == "UPOPC" then
     if ops.size ≥ 2 then
       if let some dst := parseSassReg ops[0]! then
         return setDst st dst ((st.evalOperand ops[1]!).mapUnary popcU32)
+    return st
+  -- BREV / UBREV: 32-bit bit reversal `BREV Rd, Ra` / `UBREV URd, URa`
+  if base == "BREV" || base == "UBREV" then
+    if ops.size ≥ 2 then
+      if let some dst := parseSassReg ops[0]! then
+        return setDst st dst ((st.evalOperand ops[1]!).mapUnary brevU32)
+    return st
+  -- BMSK / UBMSK: 32-bit bitmask `BMSK Rd, pos, width` / `UBMSK URd, pos, width`
+  if base == "BMSK" || base == "UBMSK" then
+    if ops.size ≥ 3 then
+      if let some dst := parseSassReg ops[0]! then
+        let posV := st.evalOperand ops[1]!
+        let widV := st.evalOperand ops[2]!
+        let res : SassVal :=
+          match posV, widV with
+          | .unif p false, .unif w false =>
+              match evalBmskU32? p w with
+              | some m => .unif m false
+              | none   => .unknown
+          | _, _ => .unknown
+        return setDst st dst res
+    return st
+  -- IABS / UIABS: signed 32-bit integer magnitude `UIABS URd, URa`
+  if base == "IABS" || base == "UIABS" then
+    if ops.size ≥ 2 then
+      if let some dst := parseSassReg ops[0]! then
+        return setDst st dst ((st.evalOperand ops[1]!).mapUnary (fun x =>
+          if x.toInt32 < 0 then 0 - x else x))
     return st
   -- FLO / UFLO: find leading one `FLO[.U32][.SH] Rd, Ra`
   if base == "FLO" || base == "UFLO" then
@@ -1438,13 +1576,17 @@ def stepSassStateCore (st : SassState) (ins : SassInstr)
       let s1 := st.setPredKbMasked ops[0]! gMask p0Kb
       return s1.setPredKbMasked ops[1]! gMask p1Kb
     return eraseLeadingPredDsts st ops
+  -- Pred-only comparison / test ops write ONLY leading predicate(s), never `ops[off]` (which is a source reg)
+  if isPredOnlyWriteOp base then
+    return eraseLeadingPredDsts st ops
   -- Any other instruction writing leading predicate(s) or a vector/uniform destination register invalidates them
   if !isNonRegWriteOp base then
     let mut s1 := eraseLeadingPredDsts st ops
     let off := skipPredPrefix ops 0
     if ops.size > off then
       if let some dst := parseSassReg ops[off]! then
-        let is64 := fastHasSub op ".64" || fastHasSub op ".128" || fastHasSub op ".WIDE"
+        let is64 := fastHasSub op ".64" || fastHasSub op ".128" || fastHasSub op ".WIDE" ||
+                    base == "MOV64IUR"
         s1 := invalidateDst s1 dst is64
     return s1
   return st

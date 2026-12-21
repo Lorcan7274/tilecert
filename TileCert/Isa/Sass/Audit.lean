@@ -135,7 +135,7 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
       else if b == "MUFU" then stats := { stats with mufuOps := stats.mufuOps + 1 }
       else if b == "CALL" then stats := { stats with localCalls := stats.localCalls + 1 }
       else if b == "HMMA" || b == "QMMA" || b == "OMMA" || b == "IMMA" || b == "DMMA" ||
-              isSassWgmmaOp b || (isSassUmmaDescOp b && b != "UTCCP") then
+              b == "BMMA" || isSassWgmmaOp b || (isSassUmmaDescOp b && b != "UTCCP") then
         stats := { stats with mmaOps := stats.mmaOps + 1 }
       if (classifySassTmaOp op b).isSome then
         stats := { stats with tmaOps := stats.tmaOps + 1 }
@@ -480,13 +480,14 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
               let prev := gBursts.getD key #[]
               gBursts := gBursts.insert key (prev.push (off, bHot))
       -- Flush any burst whose base register (or 64-bit pair high register) is overwritten
-      if !isNonRegWriteOp b then
+      if !isNonRegWriteOp b && !isPredOnlyWriteOp b &&
+         b != "ISETP" && b != "UISETP" && b != "PLOP3" && b != "UPLOP3" then
         let offP := skipPredPrefix ins.operands 0
         if ins.operands.size > offP then
           if let some (.r dstIdx) := parseSassReg ins.operands[offP]! then
             let widthRegs : Nat :=
               if fastHasSub op ".128" then 4
-              else if fastHasSub op ".64" || fastHasSub op ".WIDE" || b == "CS2R" then 2
+              else if fastHasSub op ".64" || fastHasSub op ".WIDE" || b == "CS2R" || b == "MOV64IUR" then 2
               else 1
             let mut toFlush : Array (Bool × Nat × Nat × Array (Int × Bool)) := #[]
             let mut nextMap : Std.HashMap (Bool × Nat × Nat) (Array (Int × Bool)) := {}

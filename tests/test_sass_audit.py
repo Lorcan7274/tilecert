@@ -1606,3 +1606,108 @@ def test_sass_three_valued_isetp_or_prunes_write_race_marlin_and_splitkv(tmp_pat
     assert k_race["error_sites"] == 1
     assert k_race["sites"][0]["active_lanes"] == 32
     assert k_race["sites"][0]["write_race"] is True
+
+
+def test_sass_cudaexplorer_sm90_sm100_sm120_isa_coverage(tmp_path: Path):
+    """Verify SM90/SM100/SM103/SM120 SASS gaps audited against cudaexplorer/sass-isa schemas:
+    - UTMAREDG / UBLKRED.G.S 16B SMEM alignment & TMA stats
+    - UBMSK / UBREV / UPOPC / UIABS concrete uniform address tracking
+    - UR2UP uniform predicate updates without clobbering UR regs
+    - UTCATOMSWS / SYNCS / UCLEA / MOV64IUR sound destination invalidation
+    - FSETP / DSETP / HSETP2 / UFSETP pred-only ops do NOT clobber source regs
+    - JMXU indirect jump & BMMA MMA counter
+    """
+    sass = """
+	code for sm_100a
+		Function : tma_reduce_and_uniform_bits_ok
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  UMOV UR4, 0x400 ;
+        /*0020*/  UMOV UR6, 0x800 ;
+        /*0030*/  UTMAREDG.1D.ADD [UR4], [UR10] ;
+        /*0040*/  UBLKRED.G.S.ADD [UR12], [UR6], UR16 ;
+        /*0050*/  UBMSK UR2, 0x4, 0x4 ;
+        /*0060*/  UPOPC UR3, UR2 ;
+        /*0070*/  UBREV UR5, 0x80000000 ;
+        /*0080*/  UIABS UR7, 0xfffffffc ;
+        /*0090*/  UIADD3 UR8, UPT, UPT, UR2, UR3, UR7 ;
+        /*00a0*/  FSETP.LT.AND P1, PT, R0, R9, PT ;
+        /*00b0*/  DSETP.GT.AND P2, PT, R0, R10, PT ;
+        /*00c0*/  HSETP2.EQ.AND P3, PT, R0.H0_H0, R11.H0_H0, PT ;
+        /*00d0*/  UFSETP.LT.AND UP2, UPT, UR8, UR9, UPT ;
+        /*00e0*/  UMOV UR32, 0x2 ;
+        /*00f0*/  UR2UP UPR, UR32, 0x6 ;
+        /*0100*/  @UP2 UMOV UR8, 0x1 ;
+        /*0110*/  LEA R1, R0, UR8, 0x2 ;
+        /*0120*/  LDS R2, [R1] ;
+        /*0130*/  EXIT ;
+
+		Function : tma_reduce_misaligned_fail
+        /*0000*/  UMOV UR4, 0x408 ;
+        /*0010*/  UMOV UR6, 0x804 ;
+        /*0020*/  UTMAREDG.1D.ADD [UR4], [UR10] ;
+        /*0030*/  UBLKRED.G.S.ADD [UR12], [UR6], UR16 ;
+        /*0040*/  EXIT ;
+
+		Function : syncs_utcatomsws_uclea_mov64iur_invalidation
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  UMOV UR20, 0x400 ;
+        /*0020*/  UTCATOMSWS.FIND_AND_SET.ALIGN UP1, UR20, UR22 ;
+        /*0030*/  LDS R4, [UR20] ;
+        /*0040*/  MOV R10, 0x10 ;
+        /*0050*/  MOV R11, 0x20 ;
+        /*0060*/  SYNCS.ARRIVE.TRANS64 R10, [UR53], R22 ;
+        /*0070*/  LDS R5, [R11] ;
+        /*0080*/  UMOV UR30, 0x100 ;
+        /*0090*/  UMOV UR31, 0x200 ;
+        /*00a0*/  UCLEA UR30, UP3, UR30, 0x4, 0x2 ;
+        /*00b0*/  LDS R6, [UR31] ;
+        /*00c0*/  MOV R14, 0x40 ;
+        /*00d0*/  MOV R15, 0x80 ;
+        /*00e0*/  MOV64IUR R14, UR40 ;
+        /*00f0*/  LDS R7, [R15] ;
+        /*0100*/  EXIT ;
+
+	code for sm_90a
+		Function : bmma_and_jmxu_kernel
+        /*0000*/  S2R R0, SR_TID.X ;
+        /*0010*/  BMMA.168256.AND.POPC R4, R8, R12, R4 ;
+        /*0020*/  JMXU.INC.U P0, UR0 ;
+        /*0030*/  LEA R1, R0, RZ, 0x2 ;
+        /*0040*/  LDS R2, [R1] ;
+        /*0050*/  EXIT ;
+"""
+    r = run_sass(sass, "--json", tmp_path=tmp_path)
+    # Exit code 1 because `tma_reduce_misaligned_fail` has 2 misaligned TMA sites
+    assert r.returncode == 1, r.stderr
+    ks = {k["name"]: k for k in json.loads(r.stdout)["kernels"]}
+
+    # 1. UTMAREDG + UBLKRED aligned, UBMSK/UPOPC/UBREV/UIABS concrete, FSETP/UFSETP don't clobber R0/UR8,
+    #    UR2UP sets UP1=true, UP2=false so `@UP2 UMOV UR8, 0x1` is dead and UR8 stays 0xf0+4+4 = 0xf8 (4B-aligned!)
+    k1 = ks["tma_reduce_and_uniform_bits_ok"]
+    assert k1["error_sites"] == 0, k1
+    assert k1["stats"]["tma"] == 2
+    assert len(k1["tma_sites"]) == 2
+    assert all(ts["ok"] is True and ts["aligned_16"] is True and ts["direction"] == "store" for ts in k1["tma_sites"])
+    assert k1["resolved_sites"] == 1
+    assert k1["conflict_sites"] == 0
+    assert k1["sites"][0]["misaligned"] is False
+
+    # 2. Misaligned UTMAREDG (0x408) & UBLKRED.G.S (0x804) caught
+    k2 = ks["tma_reduce_misaligned_fail"]
+    assert k2["error_sites"] == 2
+    assert len(k2["tma_sites"]) == 2
+    assert all(ts["ok"] is False and ts["aligned_16"] is False for ts in k2["tma_sites"])
+
+    # 3. Sound invalidation: UTCATOMSWS invalidates UR20, SYNCS.ARRIVE.TRANS64 invalidates R10..R11,
+    #    UCLEA invalidates UR30..UR31, MOV64IUR invalidates R14..R15 -> all 4 LDS sites must be unresolved!
+    k3 = ks["syncs_utcatomsws_uclea_mov64iur_invalidation"]
+    assert k3["smem_sites_total"] == 4
+    assert k3["resolved_sites"] == 0
+    assert k3["unresolved_sites"] == 4
+
+    # 4. BMMA counted in mma stats & JMXU indirect jump propagates state into post-jump block
+    k4 = ks["bmma_and_jmxu_kernel"]
+    assert k4["stats"]["mma"] == 1
+    assert k4["resolved_sites"] == 1
+    assert k4["conflict_sites"] == 0
+    assert k4["error_sites"] == 0

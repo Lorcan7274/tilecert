@@ -212,8 +212,8 @@ def analyzeTerminator (labelToPc : Std.HashMap String Nat) (ins : SassInstr) :
   if b == "EXIT" || b == "RET" then
     let cond? := ins.guard
     some (none, cond?.isSome, cond?, false)
-  else if b == "BRX" || b == "BRXU" then
-    -- Indirect switch jump table (`BRX R10 -0x6570` / `BRXU UR4 -0x1f0`).
+  else if b == "BRX" || b == "BRXU" || b == "JMX" || b == "JMXU" then
+    -- Indirect switch / uniform jump table (`BRX R10 ...` / `BRXU UR4 ...` / `JMX` / `JMXU`).
     let cond? := ins.guard
     some (none, cond?.isSome, cond?, true)
   else if b == "BRA" then
@@ -553,17 +553,22 @@ def parseGdescUrIdx? (raw : String) : Option Nat := Id.run do
   | _ => none
 
 /-- Classify TMA / bulk-copy SASS ops into `(direction, smemOperandIdx)`.
-    Verified against CUTLASS SM90/SM100 & FlashMLA SASS:
+    Verified against CUTLASS SM90/SM100, FlashMLA, and `cudaexplorer/sass-isa` `rw_annotations.json`:
     - `UTMALDG.* [UR_smem], [UR_tmap], ...` -> `("load", 0)`
     - `UTMASTG.* [UR_smem], [UR_tmap]`      -> `("store", 0)`
+    - `UTMAREDG.* [UR_smem], [UR_tmap]`     -> `("store", 0)`
     - `UBLKCP.S.G [UR_smem], [UR_gmem], sz` -> `("load", 0)`
-    - `UBLKCP.G.S [UR_gmem], [UR_smem], sz` -> `("store", 1)` -/
+    - `UBLKCP.G.S [UR_gmem], [UR_smem], sz` -> `("store", 1)`
+    - `UBLKRED.G.S.* [UR_gmem], [UR_smem], sz` -> `("store", 1)` -/
 def classifySassTmaOp (opcode baseOp : String) : Option (String × Nat) :=
   if baseOp == "UTMALDG" then some ("load", 0)
-  else if baseOp == "UTMASTG" then some ("store", 0)
+  else if baseOp == "UTMASTG" || baseOp == "UTMAREDG" then some ("store", 0)
   else if baseOp == "UBLKCP" then
     if fastHasSub opcode ".S.G" then some ("load", 0)
     else if fastHasSub opcode ".G.S" then some ("store", 1)
+    else none
+  else if baseOp == "UBLKRED" then
+    if fastHasSub opcode ".G.S" then some ("store", 1)
     else none
   else none
 
