@@ -81,7 +81,7 @@ def suggestPtxFix? (archStr : String) (w : AccessWidth) (sampleAddrs : Array Nat
   if sampleAddrs.size < 32 then return none
   let addrs : Fin 32 → Nat := fun l => sampleAddrs[l.val]?.getD 0
   let arch : GpuArch :=
-    if archStr.startsWith "sm_10" || archStr.startsWith "sm_12" then .sm100
+    if archStr.startsWith "sm_10" || archStr.startsWith "sm_11" || archStr.startsWith "sm_12" then .sm100
     else if archStr.startsWith "sm_9" then .sm90
     else .sm80
   let rep := optimizeWarpSwizzle arch w addrs none

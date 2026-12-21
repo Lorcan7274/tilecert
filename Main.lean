@@ -126,6 +126,8 @@ private def parseGpuArch : String → Option GpuArch
   | "sm90"  => some .sm90
   | "sm100" => some .sm100
   | "sm103" => some .sm103
+  | "sm107" => some .sm107
+  | "sm101" | "sm110" => some .sm110
   | "sm120" => some .sm120
   | _       => none
 

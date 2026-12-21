@@ -899,8 +899,12 @@ inductive ParamArch where
 def ParamArch.ofString? (s : String) : Option ParamArch :=
   match s.toLower with
   | "sm80" | "sm_80" | "sm89" | "sm_89" | "sm90" | "sm_90" | "sm90a" | "sm_90a" => some .sm90
-  | "sm100" | "sm_100" | "sm100a" | "sm_100a" | "sm103a" | "sm_103a"
-  | "sm120" | "sm_120" | "sm120a" | "sm_120a" | "sm121a" | "sm_121a" => some .sm100
+  | "sm100" | "sm_100" | "sm100a" | "sm_100a" | "sm100f" | "sm_100f"
+  | "sm101" | "sm_101" | "sm101a" | "sm_101a" | "sm101f" | "sm_101f"
+  | "sm103" | "sm_103" | "sm103a" | "sm_103a" | "sm103f" | "sm_103f"
+  | "sm107" | "sm_107" | "sm107a" | "sm_107a"
+  | "sm110" | "sm_110" | "sm110a" | "sm_110a" | "sm110f" | "sm_110f" | "thor"
+  | "sm120" | "sm_120" | "sm120a" | "sm_120a" | "sm120f" | "sm_120f" | "sm121a" | "sm_121a" => some .sm100
   | "cdna3" | "gfx942" => some .cdna3
   | "cdna4" | "gfx950" => some .cdna4
   | "cdna3and4" | "cdna34" | "gfx942+gfx950" => some .cdna3And4

@@ -496,8 +496,11 @@ def parseTtgirTarget? (s : String) : Option TtgirTarget :=
           hasSubStr low "sm_121" || hasSubStr low "sm121" || hasSubStr low "cuda:121" ||
           hasSubStr low "rtx5090" || hasSubStr low "gb10" then some .nvidiaSm120
   else if hasSubStr low "sm_100" || hasSubStr low "sm100" || hasSubStr low "cuda:100" ||
+          hasSubStr low "sm_101" || hasSubStr low "sm101" || hasSubStr low "cuda:101" ||
           hasSubStr low "sm_103" || hasSubStr low "sm103" || hasSubStr low "cuda:103" ||
-          hasSubStr low "b200" || hasSubStr low "b300" || hasSubStr low "blackwell" then some .nvidiaSm100
+          hasSubStr low "sm_107" || hasSubStr low "sm107" || hasSubStr low "cuda:107" ||
+          hasSubStr low "sm_110" || hasSubStr low "sm110" || hasSubStr low "cuda:110" ||
+          hasSubStr low "thor" || hasSubStr low "b200" || hasSubStr low "b300" || hasSubStr low "blackwell" then some .nvidiaSm100
   else if hasSubStr low "sm_90" || hasSubStr low "sm90" || hasSubStr low "cuda:90" ||
           hasSubStr low "h100" || hasSubStr low "h200" || hasSubStr low "hopper" then some .nvidiaSm90
   else if hasSubStr low "sm_80" || hasSubStr low "sm80" || hasSubStr low "cuda:80" ||

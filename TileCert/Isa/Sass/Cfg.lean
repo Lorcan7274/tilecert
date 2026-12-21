@@ -504,6 +504,8 @@ def parseSassGpuArch (s : String) : Option GpuArch :=
   else if fastHasSub lo "sm_89" || lo == "sm89" then some .sm89
   else if fastHasSub lo "sm_90" || lo == "sm90" then some .sm90
   else if fastHasSub lo "sm_103" || lo == "sm103" then some .sm103
+  else if fastHasSub lo "sm_107" || lo == "sm107" then some .sm107
+  else if fastHasSub lo "sm_101" || fastHasSub lo "sm_110" || lo == "sm101" || lo == "sm110" then some .sm110
   else if fastHasSub lo "sm_100" || lo == "sm100" then some .sm100
   else if fastHasSub lo "sm_120" || fastHasSub lo "sm_121" || lo == "sm120" then some .sm120
   else none
@@ -637,7 +639,7 @@ def auditSassDescSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassI
       if isWgmma && !g.supportsWgmma then
         errs := errs.push s!"{ins.opcode} wgmma descriptor unsupported on {repr g} (requires Hopper sm_90a)"
       if isUmma && !g.supportsTcgen05 then
-        errs := errs.push s!"{ins.opcode} tcgen05 UMMA descriptor unsupported on {repr g} (requires Blackwell sm_100a/sm_103a)"
+        errs := errs.push s!"{ins.opcode} tcgen05 UMMA descriptor unsupported on {repr g} (requires Blackwell sm_100a/sm_103a/sm_110a)"
     let resMask := if isWgmma then wgmmaReservedMask64 else ummaReservedMask64
     let certMask := if isWgmma then wgmmaCertMask64 else ummaCertMask64
     let hiFull := hiKb.mask == 0xffffffff
@@ -770,7 +772,7 @@ def auditSassTmemSites (gpuArch? : Option GpuArch) (st : SassState) (ins : SassI
     let mut errs : Array String := #[]
     if let some g := gpuArch? then
       if !g.supportsTcgen05 then
-        errs := errs.push s!"{ins.opcode} TMEM op unsupported on {repr g} (requires Blackwell sm_100a/sm_103a)"
+        errs := errs.push s!"{ins.opcode} TMEM op unsupported on {repr g} (requires Blackwell sm_100a/sm_103a/sm_110a)"
     let hazHere := waitHaz && !reportedHazard
     if hazHere then
       reportedHazard := true

@@ -72,7 +72,7 @@ def _resolve_triton_target_spec(arch: str, warp_size: Optional[int] = None) -> T
     a = (arch or "sm_90a").strip().lower()
     if a in ("auto", "sm_90a", "sm_90", "sm90", "hopper", "h100"):
         return ("cuda", 90, warp_size or 32)
-    if a in ("sm_100a", "sm_100", "sm100", "blackwell", "b200"):
+    if a in ("sm_100a", "sm_100", "sm100", "sm_101", "sm_101a", "sm_103a", "sm_103", "sm_107a", "sm_107", "sm_110a", "sm_110", "sm110", "thor", "blackwell", "b200", "b300"):
         return ("cuda", 100, warp_size or 32)
     if a in ("sm_120", "sm120", "sm_120a"):
         return ("cuda", 120, warp_size or 32)

@@ -502,7 +502,7 @@ def ValidUmmaDesc (arch : GpuArch) (d : DecodedUmmaDesc) (mode : TmaSwizzleMode)
 def checkUmmaDesc64 (arch : GpuArch) (raw : UInt64) : Except String (DecodedUmmaDesc × TmaSwizzleMode) :=
   let d := decodeUmmaDesc64 raw
   if !arch.supportsTcgen05 then
-    .error s!"tcgen05 UMMA descriptor unsupported on {repr arch} (requires Blackwell sm_100a/sm_103a)"
+    .error s!"tcgen05 UMMA descriptor unsupported on {repr arch} (requires Blackwell sm_100a/sm_103a/sm_110a)"
   else if !d.reservedBitsZero then
     .error s!"tcgen05 UMMA descriptor has non-zero reserved bits (raw={raw.toNat})"
   else if d.version != 1 then
@@ -896,10 +896,12 @@ def parseU64Const? (tok0 : String) : Option UInt64 :=
 def gpuArchFromPtxStr (arch : String) : GpuArch :=
   let a := arch.toLower
   if a.startsWith "sm_80" then .sm80
-  else if a.startsWith "sm_86" then .sm86
+  else if a.startsWith "sm_86" || a.startsWith "sm_87" then .sm86
   else if a.startsWith "sm_89" then .sm89
   else if a.startsWith "sm_90" then .sm90
   else if a.startsWith "sm_103" then .sm103
+  else if a.startsWith "sm_107" then .sm107
+  else if a.startsWith "sm_101" || a.startsWith "sm_110" then .sm110
   else if a.startsWith "sm_100" then .sm100
   else if a.startsWith "sm_120" || a.startsWith "sm_121" then .sm120
   else .sm90
@@ -1118,7 +1120,7 @@ def evaluateUmmaDescKb (arch : GpuArch) (pc : Nat) (opcode operand : String)
   else Id.run do
     let mut errs : Array String := #[]
     if !arch.supportsTcgen05 then
-      errs := errs.push s!"tcgen05.mma ({operand} desc) unsupported on {repr arch} (requires Blackwell sm_100a/sm_103a)"
+      errs := errs.push s!"tcgen05.mma ({operand} desc) unsupported on {repr arch} (requires Blackwell sm_100a/sm_103a/sm_110a)"
     if resNonZero then
       errs := errs.push s!"tcgen05 UMMA {operand} descriptor has non-zero reserved bit(s)"
     let verOpt : Option Nat :=

@@ -122,7 +122,8 @@ private def extractContiguousRanges (loBound hiBound : Nat) (touched : Array Boo
 
 def smemLimitForArch (arch : String) : Nat :=
   let a := arch.toLower
-  if hasSub a "90" || hasSub a "100" || hasSub a "103" then 228 * 1024
+  if hasSub a "90" || hasSub a "100" || hasSub a "101" || hasSub a "103" ||
+     hasSub a "107" || hasSub a "110" || hasSub a "thor" then 228 * 1024
   else if hasSub a "86" || hasSub a "87" || hasSub a "89" || hasSub a "120" || hasSub a "121" then 100 * 1024
   else 164 * 1024
 

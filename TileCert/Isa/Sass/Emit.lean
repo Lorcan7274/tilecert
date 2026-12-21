@@ -132,6 +132,8 @@ def emitSassLeanCert (ks : Array SassKernelResult) (maxCertSites : Nat := 32) : 
         match effArch with
         | .sm90 => ".sm90"
         | .sm103 => ".sm103"
+        | .sm107 => ".sm107"
+        | .sm110 => ".sm110"
         | .sm100 => ".sm100"
         | _ => if d.kind == "wgmma" then ".sm90" else ".sm100"
       let kb : KnownBits64 := ⟨d.kbMask, d.kbVal⟩
