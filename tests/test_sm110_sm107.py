@@ -55,16 +55,53 @@ def test_sm110_sm101_sm107_arch_aliases_and_smem_cap() -> None:
 
 
 def test_sm110_tma_and_tcgen05_acceptance() -> None:
-    for arch in ("sm_110a", "sm_107a"):
-        r_tma = _run_lean(
-            [
-                "check-tma",
-                "--arch", arch,
-                "--mode", "b128_32B",
-                "--base", "0",
-                "--lbo", "128",
-                "--sbo", "1024",
-                "--row-bytes", "128",
-            ]
+    for arch in ("sm_110a", "sm_101a", "sm_107a"):
+        r_ok = _run_lean(
+            ["check-tma", "--arch", arch, "--mode", "SW128_32B", "--base", "1024"]
         )
-        assert r_tma.returncode == 0, f"{arch}: {r_tma.stdout}\n{r_tma.stderr}"
+        assert r_ok.returncode == 0, f"{arch}: {r_ok.stdout}\n{r_ok.stderr}"
+        r_bad = _run_lean(
+            ["check-tma", "--arch", arch, "--mode", "SW128_32B", "--base", "128"]
+        )
+        assert r_bad.returncode == 1, f"{arch} misaligned should fail: {r_bad.stdout}\n{r_bad.stderr}"
+        r_64b = _run_lean(
+            ["check-tma", "--arch", arch, "--mode", "SW128_64B", "--base", "1024"]
+        )
+        assert r_64b.returncode == 0, f"{arch} SW128_64B: {r_64b.stdout}\n{r_64b.stderr}"
+
+    # Verify check-parametric accepts sm110/sm101/sm107
+    for arch in ("sm110", "sm101", "sm107"):
+        rp = _run_lean(
+            ["check-parametric", "--preset", "quack-capped", "--arch", arch, "--json"]
+        )
+        assert rp.returncode == 0, f"parametric {arch}: {rp.stdout}\n{rp.stderr}"
+
+
+def test_sm110_ttgir_and_sass_target_detection() -> None:
+    ttgir = """
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.target" = "cuda:110"} {
+  tt.func public @thor_gemm() {
+    %0 = ttg.local_alloc : () -> !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>
+    tt.return
+  }
+}
+"""
+    for arch in ("auto", "sm_110a", "sm_101a", "sm_107a"):
+        rt = _run_lean(["audit-ttgir", "-", "--arch", arch, "--json"], stdin_text=ttgir)
+        assert rt.returncode == 0, f"ttgir {arch}: {rt.stdout}\n{rt.stderr}"
+
+    sass_110 = """
+Fatbin elf code:
+================
+arch = sm_110a
+code version = [1,7]
+\tFunction : thor_clean
+\t.headerflags @"EF_CUDA_TEXMODE_UNIFIED"
+\t/*0000*/ S2R R0, SR_TID.X ;
+\t/*0010*/ SHL R1, R0, 0x2 ;
+\t/*0020*/ STS [R1], R2 ;
+\t/*0030*/ EXIT ;
+"""
+    rs = _run_lean(["audit-sass", "-", "--arch", "auto", "--json"], stdin_text=sass_110)
+    assert rs.returncode == 0, f"sass auto sm_110a: {rs.stdout}\n{rs.stderr}"
