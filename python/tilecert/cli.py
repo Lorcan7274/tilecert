@@ -125,7 +125,7 @@ __all__ = [
     "parse_sass_smem_ops",
 ]
 
-AUDIT_EXTS = (".cu", ".hip", ".ptx", ".sass", ".s", ".amdgcn", ".ttgir")
+AUDIT_EXTS = (".cu", ".hip", ".ptx", ".sass", ".s", ".amdgcn", ".ttgir", ".spv")
 
 GRID_FILENAMES = (".tilecert-grid.json", "tilecert-grid.json")
 _SKIP_GRID_DIRS = {
@@ -391,6 +391,8 @@ def cmd_audit(argv: List[str], prog: str = "tilecert audit") -> int:
                 jobs = [("audit-amdgpu", fpath, args.arch)]
             elif low.endswith(".ttgir"):
                 jobs = [("audit-ttgir", fpath, args.arch)]
+            elif low.endswith(".spv"):
+                jobs = [("audit-spirv", fpath, args.arch)]
             elif low.endswith(NVIDIA_BIN_EXTS + AMD_BIN_EXTS) or ".so." in low:
                 jobs, err = _unpack_binary(fpath, tmpdir, idx, args.arch, prefer_sass=args.sass)
                 if (low.endswith(NVIDIA_BIN_EXTS) or ".so." in low) and not any(sub == "audit-sass" for sub, _, _ in jobs):
