@@ -9,8 +9,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 LEAN_BIN = ROOT / ".lake" / "build" / "bin" / "tilecert-lean"
+LLVM_BIN = Path(
+    "/home/dan/.local/share/tilecert-toolkits/rocm-venv/lib/python3.12/"
+    "site-packages/_rocm_sdk_core/lib/llvm/bin"
+)
+ROCM_CLANG = LLVM_BIN / "clang"
+LLVM_SPIRV = LLVM_BIN / "amd-llvm-spirv"
 
 
 def _run_lean(args: list[str], stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -189,3 +197,111 @@ def test_spirv_loop_war_detection(tmp_path: Path) -> None:
     kf = json.loads(r_fix.stdout)["kernels"][0]
     assert kf["ok"] is True
     assert kf["loop_war_findings"] == []
+
+
+@pytest.mark.skipif(
+    not (ROCM_CLANG.is_file() and LLVM_SPIRV.is_file()),
+    reason="local clang + amd-llvm-spirv not installed",
+)
+def test_real_llvm_opencl_spirv_binary_multi_vendor(tmp_path: Path) -> None:
+    cl_src = tmp_path / "kernels.cl"
+    bc_path = tmp_path / "kernels.bc"
+    spv_path = tmp_path / "kernels.spv"
+    cl_src.write_text(
+        """
+typedef unsigned int uint;
+typedef float float4 __attribute__((ext_vector_type(4)));
+extern size_t __attribute__((overloadable)) get_local_id(uint dim);
+extern void __attribute__((overloadable)) barrier(uint flags);
+#define CLK_LOCAL_MEM_FENCE 1
+
+__kernel void k1_unpadded(__global const float* in, __global float* out) {
+    __local float tile[32][32];
+    uint tid = (uint)get_local_id(0);
+    uint r = tid & 31, c = tid >> 5;
+    tile[c][r] = in[tid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    out[tid] = tile[r][c];
+}
+
+__kernel void k2_padded(__global const float* in, __global float* out) {
+    __local float tile[32][33];
+    uint tid = (uint)get_local_id(0);
+    uint r = tid & 31, c = tid >> 5;
+    tile[c][r] = in[tid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    out[tid] = tile[r][c];
+}
+
+__kernel void k3_xor(__global const float* in, __global float* out) {
+    __local float tile[32][32];
+    uint tid = (uint)get_local_id(0);
+    uint r = tid & 31, c = tid >> 5;
+    tile[c][r ^ c] = in[tid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    out[tid] = tile[r][c ^ r];
+}
+
+__kernel void k4_b128(__global const float4* in, __global float4* out) {
+    __local float4 tile[64];
+    uint tid = (uint)get_local_id(0);
+    tile[tid] = in[tid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    out[tid] = tile[tid ^ 32];
+}
+
+__kernel void k5_war(__global const float* in, __global float* out, int iters) {
+    __local float buf[64];
+    uint tid = (uint)get_local_id(0);
+    float acc = 0.0f;
+    for (int k = 0; k < iters; ++k) {
+        buf[tid] = in[k * 64 + tid];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        acc += buf[tid ^ 32];
+    }
+    out[tid] = acc;
+}
+
+__kernel void k6_dbuf(__global const float* in, __global float* out, int iters) {
+    __local float buf[2][64];
+    uint tid = (uint)get_local_id(0);
+    float acc = 0.0f;
+    for (int k = 0; k < iters; ++k) {
+        int s = k & 1;
+        buf[s][tid] = in[k * 64 + tid];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        acc += buf[s][tid ^ 32];
+    }
+    out[tid] = acc;
+}
+"""
+    )
+    c1 = subprocess.run(
+        [str(ROCM_CLANG), "-x", "cl", "--target=spir64", "-cl-std=CL2.0",
+         "-O2", "-emit-llvm", "-c", str(cl_src), "-o", str(bc_path)],
+        capture_output=True, text=True, check=False,
+    )
+    assert c1.returncode == 0, c1.stderr
+    c2 = subprocess.run(
+        [str(LLVM_SPIRV), str(bc_path), "-o", str(spv_path)],
+        capture_output=True, text=True, check=False,
+    )
+    assert c2.returncode == 0, c2.stderr
+
+    for arch, exp_k1_way, exp_k5_lw in [
+        ("sm_90a", 32, 1),
+        ("gfx1200", 32, 1),
+        ("gfx942", 32, 0),
+        ("xe", 16, 0),
+        ("xe32", 32, 1),
+    ]:
+        r = _run_lean(["audit-spirv", str(spv_path), "--arch", arch, "--json"])
+        assert r.returncode in (0, 1), f"{arch}: {r.stderr}"
+        by_name = {k["name"]: k for k in json.loads(r.stdout)["kernels"]}
+        assert by_name["k1_unpadded"]["workgroup_bytes"] == 4096
+        assert [s["max_way"] for s in by_name["k1_unpadded"]["sites"]] == [1, exp_k1_way]
+        assert [s["max_way"] for s in by_name["k2_padded"]["sites"]] == [1, 1]
+        assert [s["max_way"] for s in by_name["k3_xor"]["sites"]] == [1, 1]
+        assert [s["access_bytes"] for s in by_name["k4_b128"]["sites"]] == [16, 16]
+        assert len(by_name["k5_war"]["loop_war_findings"]) == exp_k5_lw
+        assert len(by_name["k6_dbuf"]["loop_war_findings"]) == 0

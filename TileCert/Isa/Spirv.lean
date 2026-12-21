@@ -532,10 +532,33 @@ private def evalSpirvInsts (m : SpirvModule) (insts : Array SpirvInst)
               let c := idxs[i.val]!
               if c == 0 then vx[i.val]! else if c == 1 then vy[i.val]! else vz[i.val]!
             env := env.insert resId (.scalar arr)
-    | 113 | 114 | 124 => -- UConvert / SConvert / Bitcast
+    | 83 | 113 | 114 => -- OpCopyObject / UConvert / SConvert
         if ops.size ≥ 3 then
           if let some v := env[ops[2]!.toNat]? then
             env := env.insert ops[1]!.toNat v
+    | 124 => -- OpBitcast resTy resId operand (updates pointeeTy for Workgroup pointers)
+        if ops.size ≥ 3 then
+          let resTyId := ops[0]!.toNat
+          let resId := ops[1]!.toNat
+          if let some v := env[ops[2]!.toNat]? then
+            let v' := match v, m.types[resTyId]? with
+              | .wgPtr varId varNm _ offs, some (.ptr _ newPtTy) =>
+                  .wgPtr varId varNm newPtTy offs
+              | _, _ => v
+            env := env.insert resId v'
+    | 169 => -- OpSelect resTy resId condition object1 object2
+        if ops.size ≥ 5 then
+          let resId := ops[1]!.toNat
+          if let some (.scalar condA) := env[ops[2]!.toNat]? then
+            if condA.all (· != 0) then
+              if let some v1 := env[ops[3]!.toNat]? then env := env.insert resId v1
+            else if condA.all (· == 0) then
+              if let some v2 := env[ops[4]!.toNat]? then env := env.insert resId v2
+            else if let (some (.scalar a), some (.scalar b)) :=
+                (env[ops[3]!.toNat]?, env[ops[4]!.toNat]?) then
+              let arr := Array.ofFn fun (i : Fin sgSize) =>
+                if condA[i.val]! != 0 then a[i.val]! else b[i.val]!
+              env := env.insert resId (.scalar arr)
     | 200 => -- OpNot
         if ops.size ≥ 3 then
           if let some (.scalar a) := env[ops[2]!.toNat]? then
@@ -616,9 +639,18 @@ private def evalSpirvInsts (m : SpirvModule) (insts : Array SpirvInst)
                 env := env.insert resId (.wgPtr varId varNm curTy curOffs)
           | _ => pure ()
     | 245 => -- OpPhi resTy resId (val0, blk0) (val1, blk1)...
-        -- If all incoming non-self values agree or an initial pre-loop value is constant 0, keep unknown
-        -- so loop-carried double-buffer staging pointers are cleanly excluded from Loop-WAR!
-        pure ()
+        -- Evaluate iteration-0 using the first pre-defined incoming value (preheader) for
+        -- bank-conflict auditing; Loop-WAR independently traces `OpPhi` in `defById` so
+        -- double-buffered / loop-carried staging pointers remain cleanly excluded.
+        if ops.size ≥ 4 then
+          let resId := ops[1]!.toNat
+          let mut k := 2
+          let mut chosen? : Option SpirvVal := none
+          while k + 1 < ops.size && chosen?.isNone do
+            chosen? := env[ops[k]!.toNat]?
+            k := k + 2
+          if let some v := chosen? then
+            env := env.insert resId v
     | other =>
         if ops.size ≥ 4 then
           if let (some (.scalar a), some (.scalar b)) := (env[ops[2]!.toNat]?, env[ops[3]!.toNat]?) then
@@ -724,10 +756,22 @@ def auditSpirvEntry (m : SpirvModule) (target : SpirvTarget)
   let sgSize := target.subgroupSize
   let mask := target.activeMask
 
-  -- Total static Workgroup (shared memory) allocation across the module
+  -- Static Workgroup (shared memory) allocation referenced by this entry point
+  -- (falls back to module total when the entry point references no Workgroup vars directly)
+  let mut refWgVars : Std.HashSet Nat := {}
+  for ins in insts do
+    for w in ins.operands do
+      let wid := w.toNat
+      if m.workgroupVars.contains wid then
+        refWgVars := refWgVars.insert wid
   let mut wgBytes := 0
-  for (_, (ptTy, _)) in m.workgroupVars.toList do
-    wgBytes := wgBytes + spirvTypeBytes m ptTy
+  if refWgVars.isEmpty then
+    for (_, (ptTy, _)) in m.workgroupVars.toList do
+      wgBytes := wgBytes + spirvTypeBytes m ptTy
+  else
+    for vid in refWgVars.toList do
+      if let some (ptTy, _) := m.workgroupVars[vid]? then
+        wgBytes := wgBytes + spirvTypeBytes m ptTy
   let mut errors : Array String := #[]
   let mut warnings : Array String := #[]
   if wgBytes > target.maxWorkgroupBytes then
