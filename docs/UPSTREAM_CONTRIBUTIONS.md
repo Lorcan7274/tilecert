@@ -1,6 +1,6 @@
 # Upstream Contributions
 
-Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-21.
+Pull requests and issues filed from TileCert audits across CUDA, HIP, CuTe, and Triton codebases. Status is current as of 2026-12-22.
 
 Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GPU hardware-model validation and upstream kernel benchmarks with compute credits!
 
@@ -23,7 +23,6 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `ROCm/rocm-libraries` | [#18040](https://github.com/ROCm/rocm-libraries/pull/18040) | Open | Use padded transpose-load LDS descriptors in `ck_tile` universal GEMM on `gfx950` (-70.7% to -89.8% `SQ_LDS_BANK_CONFLICT`, +6.7% to +43.6% TFLOPS on MI350X, less LDS) |
 | `ROCm/rocm-libraries` | [#18136](https://github.com/ROCm/rocm-libraries/pull/18136) | Open | Pad transposed RowMajor `CShuffleEpilogue` LDS stride by 4 elements on `gfx942` (-78.9% `SQ_LDS_BANK_CONFLICT`, 1.01x to 1.10x faster on MI300X, 0 extra LDS) |
 | `nerfstudio-project/gsplat` | [#1117](https://github.com/nerfstudio-project/gsplat/pull/1117) | Open | Pad SH SMEM stride (`48 -> 52`) with 2D staging in FP32 `assemble_proj_features_kernel` to eliminate 4-way bank conflicts (1.03x to 1.21x faster on H100, bit-exact) |
-| `openxla/xla` | [#55644](https://github.com/openxla/xla/pull/55644) | Open | Bitpack GPU `TopK` KV pairs (`uint32_t`/`uint64_t`), remove `union` shuffle padding, and unroll `MergeTopKs` across CUDA & ROCm (`30,918 -> 0` spills, `2,416 B -> 0 B` stack, `-40%` to `-90%` SASS size, **27x to 55.3x faster** on H100 `bf16` `K=16`, 9.6x on `K=8`, 4.7x on `bf16/u16`, 2.96x on `PartialOrder`, 1.74x on `f32/u32`, 0 spills on ROCm `gfx942`/`gfx950`) |
 | `NVIDIA/TransformerEngine` | [#4108](https://github.com/NVIDIA/TransformerEngine/pull/4108) | Open | Guard `IVec staged[8]` with `sizeof(IType) < 4` in `group_block_scaled_2d_tma_kernel` to eliminate FP32 local-memory spills (`3.42M -> 0` sectors, +4.6% to +7.7% faster on H100, up to 2.90 TB/s) |
 | `NVIDIA/TransformerEngine` | [#4135](https://github.com/NVIDIA/TransformerEngine/pull/4135) | Open | Replace `+1` SMEM pad with GF(2) XOR swizzle in `quantize_transpose_vector_blockwise.cu` (`kSMemCol: 65 -> 64`, -95% to -99% ld/st conflicts, 1.33x to 1.68x faster FP32, 1.03x to 1.10x FP16, 1.01x to 1.12x BF16 on H100, bit-exact) |
 | `NVIDIA/cuvs` | [#3180](https://github.com/NVIDIA/cuvs/pull/3180) | Open | Fix out-of-bounds SMEM read and shift UB in `compress_to_bits_kernel` and drop unused SMEM staging (1.2x to 7.25x faster on H100) |
@@ -79,4 +78,5 @@ Special thanks to [Modal](https://modal.com) for generously supporting NVIDIA GP
 | `HazyResearch/ThunderKittens` | [#230](https://github.com/HazyResearch/ThunderKittens/pull/230) | Open | Swap half-warp atomic order in `based` `accumulate_a0` to eliminate 2-way bank conflicts (1.25x faster on H100) |
 | `HazyResearch/HipKittens` | [#103](https://github.com/HazyResearch/HipKittens/pull/103) | Open | Use 2D indexing for `st_subtile` in CDNA3 shared tile maps to prevent sibling subtile clobbers |
 | `NVlabs/CuTe` | [#8](https://github.com/NVlabs/CuTe/pull/8) | Open | Reject non-integer `F2` gaps before `_coalesce_z` in `left_inverse` |
+| `openxla/xla` | [#55644](https://github.com/openxla/xla/pull/55644) | Closed | Bitpack GPU `TopK` KV pairs (`uint32_t`/`uint64_t`), remove `union` shuffle padding, and unroll `MergeTopKs` across CUDA & ROCm (`30,918 -> 0` spills, `2,416 B -> 0 B` stack, `-40%` to `-90%` SASS size, **27x to 55.3x faster** on H100 `bf16` `K=16`, 9.6x on `K=8`, 4.7x on `bf16/u16`, 2.96x on `PartialOrder`, 1.74x on `f32/u32`, 0 spills on ROCm `gfx942`/`gfx950`) |
 | `NVlabs/CuTe` | [#9](https://github.com/NVlabs/CuTe/issues/9) | Open (issue) | Spec edge case in `F2` layout composition and inverse |
