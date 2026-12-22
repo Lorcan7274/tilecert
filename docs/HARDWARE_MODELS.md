@@ -30,9 +30,9 @@ High-level CDNA4 summaries state that LDS doubled from 32 to 64 banks (`(addr / 
 
 - **Every `ds_*` instruction executes in 2 half-wavefronts** (`lanes 0..31`, then `lanes 32..63`).
 - **`b8` / `b16` / `b32` still map modulo 32 banks (`word % 32`)**, with **1 baseline cycle per half-wavefront**:
-  - `addr = lane * 128` (`stride = 32` dwords) stalls **62 cycles** on MI350X (identical to MI300X, not `0` as a 64-bank model predicts).
+  - `addr = lane * 128` (`stride = 32` dwords) stalls **62 cycles** on MI350X (`(32 - 1) × 2`, identical to MI300X, versus **30 cycles** `(16 - 1) × 2` predicted by a uniform 64-bank half-wavefront model where even lanes hit bank `0` and odd lanes hit bank `32`).
   - `addr = lane * 256` stalls **62 cycles** (`32`-way per half-wavefront, not `64`-way).
-  - `if (lane < 16) lds[lane * 16] = x` (`b32`) stalls **1 cycle** (`lane 0` and `lane 8` collide on bank 0 modulo 32).
+  - `if (lane < 16)` with byte address `addr = lane * 16` (`lds[lane * 4]`, `b32`) stalls **1 cycle** (`lane 0` at word 0 and `lane 8` at word 32 collide on bank 0 modulo 32, versus **0 cycles** predicted by a uniform 64-bank model).
 - **`b64` and CDNA4 transpose loads (`ds_read_b64_tr_b*`) map modulo 64 banks (`word % 64`)**, with **1 baseline cycle per half-wavefront**:
   - `ds_read_b64` at `addr = lane * 128` drops from **60 stall cycles** on MI300X to **30 stall cycles** on MI350X (`2` half-waves × `15` excess).
   - Note on mnemonics: ROCm 7.2.4 spells CDNA4 transpose loads `ds_read_b64_tr_b16` / `ds_read_b64_tr_b8` / `ds_read_b64_tr_b4` / `ds_read_b96_tr_b6` (`ds_read_tr16_b64` is GFX12/RDNA4).
