@@ -123,6 +123,11 @@ def PtxCertAbsState.init (alignBits : Nat := 7) : PtxCertAbsState := {
       | some m => fullWarpMask32 ^^^ (m &&& fullWarpMask32)
       | none   => fullWarpMask32
 
+@[inline] def PtxCertAbsState.evalGuardMaskExact (st : PtxCertAbsState) : PtxCertPredGuard → Option Nat
+  | .none => some fullWarpMask32
+  | .pos p => st.preds p
+  | .neg p => (st.preds p).map fun m => fullWarpMask32 ^^^ (m &&& fullWarpMask32)
+
 def PtxCertAbsState.Concretizes (nm : PtxNameMap) (base : UInt32)
     (abs : PtxCertAbsState) (dyn : PtxWarpState) : Prop :=
   (∀ r : Nat, (abs.regs r).Concretizes base (dyn.regs (nm.regName r))) ∧
@@ -183,15 +188,7 @@ def checkPtxCertAstBcf : PtxCertAbsState → List PtxCertInstr → Bool
       let okHere :=
         match ins with
         | .smemMem w kind guard addrOp off =>
-            let mask := st.evalGuardMask guard
-            if isAtMostOneLane32 mask then true
-            else
-              match st.evalOperand addrOp with
-              | .exact va => (fastMaskedBankStats kind w mask (ptxSiteAddrFn va off)).1
-              | .shifted va =>
-                  (fastMaskedBankStats kind w mask (ptxSiteAddrFn va off)).1 &&
-                  (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
-              | .top => false
+            checkPtxSiteOk kind w off (st.evalGuardMaskExact guard) (st.evalOperand addrOp)
         | _ => true
       okHere && checkPtxCertAstBcf (stepPtxCertAbs st ins) rest
 
@@ -266,6 +263,40 @@ theorem PtxCertAbsState.evalGuardMask_mono (nm : PtxNameMap) (abs : PtxCertAbsSt
           cases hd : dyn.preds (nm.predName p) with
           | none => rw [hd] at hp; exact False.elim hp
           | some m' => rw [hd] at hp hl; subst hp; exact hl
+
+theorem PtxCertAbsState.evalGuardMaskExact_sound (nm : PtxNameMap) (abs : PtxCertAbsState)
+    (dyn : PtxWarpState) (base : UInt32) (guard : PtxCertPredGuard)
+    (h : abs.Concretizes nm base dyn) :
+    ∀ m, abs.evalGuardMaskExact guard = some m →
+      ∀ l : Fin 32, laneActive32 (dyn.evalGuardMask (guard.toPtxPredGuard nm)) l = laneActive32 m l := by
+  intro m hm l
+  cases guard with
+  | none =>
+      simp only [PtxCertAbsState.evalGuardMaskExact, Option.some.injEq] at hm
+      subst hm; rfl
+  | pos p =>
+      have hp := h.2 p
+      dsimp only [PtxCertAbsState.evalGuardMaskExact] at hm
+      rw [hm] at hp
+      cases hd : dyn.preds (nm.predName p) with
+      | none => rw [hd] at hp; exact False.elim hp
+      | some m' =>
+          rw [hd] at hp; subst hp
+          simp [PtxCertPredGuard.toPtxPredGuard, PtxWarpState.evalGuardMask, hd]
+  | neg p =>
+      have hp := h.2 p
+      dsimp only [PtxCertAbsState.evalGuardMaskExact] at hm
+      cases ha : abs.preds p with
+      | none => rw [ha] at hm; cases hm
+      | some ma =>
+          rw [ha] at hm hp
+          simp only [Option.map_some, Option.some.injEq] at hm
+          subst hm
+          cases hd : dyn.preds (nm.predName p) with
+          | none => rw [hd] at hp; exact False.elim hp
+          | some m' =>
+              rw [hd] at hp; subst hp
+              simp [PtxCertPredGuard.toPtxPredGuard, PtxWarpState.evalGuardMask, hd]
 
 theorem stepPtxCertAbs_alignBits (st : PtxCertAbsState) (ins : PtxCertInstr) :
     (stepPtxCertAbs st ins).alignBits = st.alignBits := by
@@ -423,7 +454,7 @@ theorem ptx_ast_cert_theorem (abs : PtxCertAbsState) (prog : List PtxCertInstr)
         | smemMem w kind guard addrOp off =>
             exact checkPtxSiteBcf_sound kind w off _ _ _ _ base
               (by simpa using mod_pow2_of_ge hlo halign) hbase
-              (abs.evalGuardMask_mono nm dyn base guard hrel)
+              (abs.evalGuardMaskExact_sound nm dyn base guard hrel)
               (abs.evalOperand_sound nm dyn base addrOp hrel) hhere
         | _ => trivial
       · have hbits' : (stepPtxCertAbs abs ins).alignBits = abs.alignBits :=

@@ -238,6 +238,105 @@ theorem checkTrivialKernel_eq_true_iff (L : GF2LinearLayout) :
   rw [injectiveOnDomain_iff_trivial_kernel]
   exact checkTrivialKernelAux_eq_true_iff L (2 ^ L.inBits)
 
+/-! ### Polynomial-Time `O(n²)` Left-Inverse Injectivity Certificates -/
+
+private theorem range_succ_eq_zero_cons (n : Nat) :
+    List.range (n + 1) = 0 :: (List.range n).map (· + 1) :=
+  List.range_succ_eq_map
+
+private theorem applyAux_shifted_identity (n k x : Nat) :
+    applyAux ((List.range n).map (fun i => 1 <<< (k + i))) x = (x % 2 ^ n) <<< k := by
+  induction n generalizing k x with
+  | zero =>
+      simp [applyAux, Nat.shiftLeft_eq, Nat.mod_one]
+  | succ m ih =>
+      rw [range_succ_eq_zero_cons, List.map_cons, List.map_map]
+      have hfn : ((fun i => 1 <<< (k + i)) ∘ (· + 1)) = (fun i => 1 <<< ((k + 1) + i)) := by
+        funext i; simp only [Function.comp_apply]; congr 1; omega
+      rw [hfn]
+      unfold applyAux
+      rw [ih (k + 1) (x / 2)]
+      apply Nat.eq_of_testBit_eq
+      intro i
+      rw [Nat.testBit_xor, Nat.testBit_shiftLeft, Nat.testBit_shiftLeft]
+      by_cases hik : i < k
+      · have h1 : ¬ (k ≤ i) := by omega
+        have h2 : ¬ (k + 1 ≤ i) := by omega
+        simp only [h1, h2, decide_false, Bool.false_and, Bool.xor_false]
+        split
+        · rw [Nat.testBit_shiftLeft]; simp [h1]
+        · simp
+      · by_cases heq : i = k
+        · subst heq
+          have h2 : ¬ (i + 1 ≤ i) := by omega
+          have hmod_bit : (x % 2 ^ (m + 1)).testBit 0 = (x % 2 == 1) := by
+            rw [Nat.testBit_mod_two_pow]
+            simp only [Nat.zero_lt_succ, decide_true, Bool.true_and, Nat.testBit_zero]
+            have h2lt : x % 2 < 2 := Nat.mod_lt x (by decide)
+            have hcases : x % 2 = 0 ∨ x % 2 = 1 := by omega
+            rcases hcases with h0 | h1
+            · simp [h0]
+            · simp [h1]
+          simp only [h2, decide_false, Bool.false_and, Bool.xor_false, Nat.le_refl, decide_true,
+                     Nat.sub_self, Bool.true_and, hmod_bit]
+          cases hx : (x % 2 == 1)
+          · simp
+          · simp [Nat.testBit_shiftLeft]
+        · have hgt : k + 1 ≤ i := by omega
+          have hle : k ≤ i := by omega
+          have hleft : (if (x % 2 == 1) = true then 1 <<< (k + 0) else 0).testBit i = false := by
+            split
+            · rw [Nat.testBit_shiftLeft]
+              have h1t : (1 : Nat).testBit (i - k) = false := by
+                rw [Nat.testBit_eq_decide_div_mod_eq]
+                have hp : 2 ≤ 2 ^ (i - k) := by
+                  have := Nat.pow_le_pow_right (by decide : 1 ≤ 2) (by omega : 1 ≤ i - k)
+                  simpa using this
+                rw [Nat.div_eq_of_lt (by omega : 1 < 2 ^ (i - k))]; decide
+              simp [hle, h1t]
+            · simp
+          simp only [hgt, hle, hleft, decide_true, Bool.true_and, Bool.false_xor]
+          rw [Nat.testBit_mod_two_pow, Nat.testBit_mod_two_pow, Nat.testBit_div_two]
+          have hsub : i - (k + 1) + 1 = i - k := by omega
+          have hlt_iff : (i - (k + 1) < m) ↔ (i - k < m + 1) := by omega
+          simp [hsub, hlt_iff]
+
+/-- Applying `identity n` to any `x < 2^n` returns `x`. -/
+theorem identity_apply (n x : Nat) (hx : x < 2 ^ n) :
+    (identity n).apply x = x := by
+  unfold identity apply
+  have h := applyAux_shifted_identity n 0 x
+  have hfn : (fun i => 1 <<< (0 + i)) = (fun i => 1 <<< i) := by funext i; simp
+  rw [hfn] at h
+  rw [h, Nat.mod_eq_of_lt hx]
+  simp
+
+/-- Polynomial-time `O(n²)` certificate checker: verifies `L_inv ∘ L = id_n` on the `n` basis
+    vectors alone (exponentially faster in Lean's kernel than `O(2^n)` `checkTrivialKernel`). -/
+def checkLeftInverse (L_inv L : GF2LinearLayout) : Bool :=
+  (L_inv.compose L).bases == (identity L.inBits).bases
+
+/-- **Certified Left-Inverse Injectivity Theorem (`O(n²)` Kernel Verification):**
+    Any `GF2LinearLayout` admitting a verified left inverse `L_inv` (`L_inv ∘ L = id_n`)
+    is provably injective on `[0, 2^L.inBits)`, independent of `2^inBits` size! -/
+theorem injectiveOnDomain_of_leftInverse (L L_inv : GF2LinearLayout)
+    (h : checkLeftInverse L_inv L = true) :
+    InjectiveOnDomain L := by
+  intro x y hx hy heq
+  have hbases : (L_inv.compose L).bases = (identity L.inBits).bases := by
+    simpa [checkLeftInverse, beq_iff_eq] using h
+  have hfx : L_inv.apply (L.apply x) = x := by
+    have h1 := compose_apply L_inv L x
+    have h2 : (L_inv.compose L).apply x = (identity L.inBits).apply x := by
+      unfold apply; rw [hbases]
+    rw [← h1, h2, identity_apply L.inBits x hx]
+  have hfy : L_inv.apply (L.apply y) = y := by
+    have h1 := compose_apply L_inv L y
+    have h2 : (L_inv.compose L).apply y = (identity L.inBits).apply y := by
+      unfold apply; rw [hbases]
+    rw [← h1, h2, identity_apply L.inBits y hy]
+  rw [← hfx, ← hfy, heq]
+
 end GF2LinearLayout
 
 /-! ### Triton `AMDRotatingSharedEncodingAttr::toLinearLayout` (Issue #9 / `triton#13128`) -/

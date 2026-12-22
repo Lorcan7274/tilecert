@@ -111,25 +111,25 @@ private theorem foldl_max_one_implies_excess_zero {α : Type} (f : α → Nat) (
 
 /-- **Optimal Wavefront Theorem (`fastMaskedBankStats_bcf_excess_zero`):**
     Whenever a site is verified bank-conflict-free (`(fastMaskedBankStats kind w mask addr).1 = true`),
-    its excess conflict wavefronts are zero and total wavefronts equal the hardware minimum `w.numPhases`. -/
+    its excess conflict wavefronts are zero and total wavefronts equal the hardware minimum. -/
 theorem fastMaskedBankStats_bcf_excess_zero (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (addr : Fin 32 → Nat)
     (h : (fastMaskedBankStats kind w mask addr).1 = true) :
     (fastMaskedBankStats kind w mask addr).2.2 = 0 := by
-  unfold fastMaskedBankStats at h ⊢
+  unfold fastMaskedBankStats fastMaskedBankStatsC at h ⊢
   dsimp only at h ⊢
-  have h1 : (List.foldl (fun acc (p : Fin w.numPhases) =>
+  have h1 : (List.foldl (fun acc (p : Fin (w.phaseCount (w.loadCompacts kind mask))) =>
       let pmw := match kind with
-        | .load | .store => phaseLoadMaxWay 32 (warpPhaseEntries w mask addr p)
-        | .atomic        => phaseStoreMaxWay 32 ((warpPhaseEntries w mask addr p).map Prod.fst)
-      (max acc.1 pmw, acc.2 + (pmw - 1))) (1, 0) (List.finRange w.numPhases)).1 = 1 :=
+        | .load | .store => phaseLoadMaxWay 32 (warpPhaseEntriesC w (w.loadCompacts kind mask) mask addr p)
+        | .atomic        => phaseStoreMaxWay 32 ((warpPhaseEntriesC w (w.loadCompacts kind mask) mask addr p).map Prod.fst)
+      (max acc.1 pmw, acc.2 + (pmw - 1))) (1, 0) (List.finRange (w.phaseCount (w.loadCompacts kind mask)))).1 = 1 :=
     beq_iff_eq.mp h
   exact foldl_max_one_implies_excess_zero
-    (fun (p : Fin w.numPhases) =>
+    (fun (p : Fin (w.phaseCount (w.loadCompacts kind mask))) =>
       match kind with
-      | .load | .store => phaseLoadMaxWay 32 (warpPhaseEntries w mask addr p)
-      | .atomic        => phaseStoreMaxWay 32 ((warpPhaseEntries w mask addr p).map Prod.fst))
-    (List.finRange w.numPhases) 1 0 (Nat.le_refl 1) h1 rfl
+      | .load | .store => phaseLoadMaxWay 32 (warpPhaseEntriesC w (w.loadCompacts kind mask) mask addr p)
+      | .atomic        => phaseStoreMaxWay 32 ((warpPhaseEntriesC w (w.loadCompacts kind mask) mask addr p).map Prod.fst))
+    (List.finRange (w.phaseCount (w.loadCompacts kind mask))) 1 0 (Nat.le_refl 1) h1 rfl
 
 structure PtxGlobalSiteResult where
   pc                 : Nat

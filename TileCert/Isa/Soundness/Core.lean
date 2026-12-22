@@ -265,8 +265,8 @@ theorem maskedBankConflictFree_add_mod32_singleWord (kind : AccessKind) (w : Acc
         have hj1 : j1.val = 0 := by have := j1.isLt; omega
         have hj2 : j2.val = 0 := by have := j2.isLt; omega
         rw [hj1, hj2] at hb ⊢
-        have hb' : bankOf ((addr (w.phaseLane p k1) + shift) % 2 ^ 32) 0 =
-                   bankOf ((addr (w.phaseLane p k2) + shift) % 2 ^ 32) 0 := by
+        have hb' : bankOf ((addr (w.effPhaseLane _ mask p k1) + shift) % 2 ^ 32) 0 =
+                   bankOf ((addr (w.effPhaseLane _ mask p k2) + shift) % 2 ^ 32) 0 := by
           rw [hbank, hbank]; exact hb
         have hw' := h p k1 k2 j1 j2 ha1 ha2 (by simpa [hj1, hj2] using hb')
         rw [hj1, hj2] at hw'
@@ -285,8 +285,8 @@ theorem maskedBankConflictFree_add_mod32_singleWord (kind : AccessKind) (w : Acc
         have hj1 : j1.val = 0 := by have := j1.isLt; omega
         have hj2 : j2.val = 0 := by have := j2.isLt; omega
         rw [hj1, hj2] at hb
-        have hb' : bankOf ((addr (w.phaseLane p k1) + shift) % 2 ^ 32) 0 =
-                   bankOf ((addr (w.phaseLane p k2) + shift) % 2 ^ 32) 0 := by
+        have hb' : bankOf ((addr (w.effPhaseLane _ mask p k1) + shift) % 2 ^ 32) 0 =
+                   bankOf ((addr (w.effPhaseLane _ mask p k2) + shift) % 2 ^ 32) 0 := by
           rw [hbank, hbank]; exact hb
         exact h p k1 k2 j1 j2 ha1 ha2 (by simpa [hj1, hj2] using hb')
       · intro h p k1 k2 j1 j2 ha1 ha2 hb
@@ -317,6 +317,20 @@ theorem maskedBankConflictFree_ptxSite_shifted (kind : AccessKind) (w : AccessWi
   rw [hfun]
   exact maskedBankConflictFree_add_mod32_aligned128 kind w mask (ptxSiteAddrFn v off) base.toNat
     halign (fun l => by have := hsite l; omega)
+
+theorem compactedBankConflictFree_ptxSite_shifted (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (v : LaneVec32) (off : Int) (base : UInt32)
+    (halign : base.toNat % 128 = 0)
+    (hbase : base.toNat < 2 ^ 31)
+    (hsite : ∀ l, ptxSiteAddrFn v off l < 2 ^ 31) :
+    CompactedBankConflictFree kind w mask (ptxSiteAddrFn (fun l => v l + base) off) ↔
+      CompactedBankConflictFree kind w mask (ptxSiteAddrFn v off) := by
+  have hfun : ptxSiteAddrFn (fun l => v l + base) off =
+      fun l => ptxSiteAddrFn v off l + base.toNat := by
+    funext l
+    rw [ptxSiteAddrFn_add_shift, Nat.mod_eq_of_lt (by have := hsite l; omega)]
+  rw [hfun]
+  exact compactedBankConflictFree_add_aligned128 kind w mask (ptxSiteAddrFn v off) base.toNat halign
 
 /-! #### AMD CDNA3 + CDNA4 Unified 256B Shift & Dual-Offset Invariance -/
 
@@ -541,11 +555,11 @@ theorem laneActive32_and_full (mask : Nat) (l : Fin 32) :
 theorem maskedBankConflictFree_of_isAtMostOneLane32 (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (addr : Fin 32 → Nat) (h : isAtMostOneLane32 mask = true) :
     MaskedBankConflictFree kind w mask addr := by
-  have hmono : MaskedBankConflictFree kind w (mask &&& fullWarpMask32) addr →
+  have hcongr : MaskedBankConflictFree kind w (mask &&& fullWarpMask32) addr →
       MaskedBankConflictFree kind w mask addr :=
-    maskedBankConflictFree_mono kind w mask (mask &&& fullWarpMask32) addr
-      (fun l hl => by rw [laneActive32_and_full]; exact hl)
-  apply hmono
+    (maskedBankConflictFree_congr_mask kind w mask (mask &&& fullWarpMask32) addr
+      (fun l => (laneActive32_and_full mask l).symm)).mpr
+  apply hcongr
   unfold isAtMostOneLane32 at h
   simp only [Bool.or_eq_true, beq_iff_eq, List.any_eq_true, List.mem_finRange, true_and] at h
   rcases h with hz | ⟨c, hc⟩
@@ -788,10 +802,51 @@ def AbsPtxState.init (alignBits : Nat := 7) : AbsPtxState := {
       | some m => fullWarpMask32 ^^^ (m &&& fullWarpMask32)
       | none   => fullWarpMask32
 
+/-- Exact guard-mask abstraction: returns `some m` when the dynamic active mask is known
+    to equal `m` bit-for-bit (unpredicated `.none` or known predicate), and `none` when
+    the predicate is dynamically unknown (requiring compacted-phase soundness on Hopper). -/
+@[inline] def AbsPtxState.evalGuardMaskExact (st : AbsPtxState) : PtxPredGuard → Option Nat
+  | .none => some fullWarpMask32
+  | .pos p => st.preds p
+  | .neg p => (st.preds p).map fun m => fullWarpMask32 ^^^ (m &&& fullWarpMask32)
+
 /-- Concretization relation linking `AbsPtxState` to exact dynamic `PtxWarpState`. -/
 def AbsPtxState.Concretizes (base : UInt32) (abs : AbsPtxState) (dyn : PtxWarpState) : Prop :=
   (∀ r : String, (abs.regs r).Concretizes base (dyn.regs r)) ∧
   (∀ p : String, AbsPredConcretizes (abs.preds p) (dyn.preds p))
+
+theorem AbsPtxState.evalGuardMaskExact_sound (abs : AbsPtxState) (dyn : PtxWarpState)
+    (base : UInt32) (guard : PtxPredGuard) (h : abs.Concretizes base dyn) :
+    ∀ m, abs.evalGuardMaskExact guard = some m →
+      ∀ l : Fin 32, laneActive32 (dyn.evalGuardMask guard) l = laneActive32 m l := by
+  intro m hm l
+  cases guard with
+  | none =>
+      simp only [AbsPtxState.evalGuardMaskExact, Option.some.injEq] at hm
+      subst hm; rfl
+  | pos p =>
+      have hp := h.2 p
+      dsimp only [AbsPtxState.evalGuardMaskExact] at hm
+      rw [hm] at hp
+      cases hd : dyn.preds p with
+      | none => rw [hd] at hp; exact False.elim hp
+      | some m' =>
+          rw [hd] at hp; subst hp
+          simp [PtxWarpState.evalGuardMask, hd]
+  | neg p =>
+      have hp := h.2 p
+      dsimp only [AbsPtxState.evalGuardMaskExact] at hm
+      cases ha : abs.preds p with
+      | none => rw [ha] at hm; cases hm
+      | some ma =>
+          rw [ha] at hm hp
+          simp only [Option.map_some, Option.some.injEq] at hm
+          subst hm
+          cases hd : dyn.preds p with
+          | none => rw [hd] at hp; exact False.elim hp
+          | some m' =>
+              rw [hd] at hp; subst hp
+              simp [PtxWarpState.evalGuardMask, hd]
 
 theorem AbsPtxState.evalOperand_sound (abs : AbsPtxState) (dyn : PtxWarpState)
     (base : UInt32) (op : PtxOperand) (h : abs.Concretizes base dyn) :
@@ -1041,34 +1096,39 @@ theorem stepAbsPtxInstr_sound (abs : AbsPtxState) (dyn : PtxWarpState)
       | none => exact h1
       | some dn => exact AbsPtxState.concretizes_setPred h1 dn (some _) (some _) rfl
 
-/-- Fail-closed executable abstract verifier for parsed NVPTX ASTs (`List PtxInstr`). -/
+/-- Fail-closed executable abstract verifier for parsed NVPTX ASTs (`List PtxInstr`),
+    sound under Hopper (`sm_90a`) warp-wide 4-lane-quad sparse-mask LSU compaction:
+    known/unpredicated masks check exact `fastMaskedBankStats`; unknown runtime predicates
+    check `fastCompactedBankConflictFree` so sparse dynamic masks cannot introduce hidden
+    compaction conflicts. -/
+def checkPtxSiteOk (kind : AccessKind) (w : AccessWidth) (off : Int)
+    (absMask? : Option Nat) (absAddr : AbsLaneVal 32) : Bool :=
+  match absMask? with
+  | some absMask =>
+      if isAtMostOneLane32 absMask then true
+      else match absAddr with
+        | .exact va => (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1
+        | .shifted va =>
+            (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1 &&
+            (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
+        | .top => false
+  | none =>
+      match absAddr with
+      | .exact va => fastCompactedBankConflictFree kind w fullWarpMask32 (ptxSiteAddrFn va off)
+      | .shifted va =>
+          fastCompactedBankConflictFree kind w fullWarpMask32 (ptxSiteAddrFn va off) &&
+          (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
+      | .top => false
+
 def checkPtxAstBcf : AbsPtxState → List PtxInstr → Bool
   | _, [] => true
   | st, ins :: rest =>
       let okHere :=
         match ins with
         | .smemMem _ w kind guard addrOp off =>
-            let mask := st.evalGuardMask guard
-            if isAtMostOneLane32 mask then true
-            else
-              match st.evalOperand addrOp with
-              | .exact va => (fastMaskedBankStats kind w mask (ptxSiteAddrFn va off)).1
-              | .shifted va =>
-                  (fastMaskedBankStats kind w mask (ptxSiteAddrFn va off)).1 &&
-                  (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
-              | .top => false
+            checkPtxSiteOk kind w off (st.evalGuardMaskExact guard) (st.evalOperand addrOp)
         | _ => true
       okHere && checkPtxAstBcf (stepAbsPtxInstr st ins) rest
-
-private def checkPtxSiteOk (kind : AccessKind) (w : AccessWidth) (off : Int)
-    (absMask : Nat) (absAddr : AbsLaneVal 32) : Bool :=
-  if isAtMostOneLane32 absMask then true
-  else match absAddr with
-    | .exact va => (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1
-    | .shifted va =>
-        (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1 &&
-        (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
-    | .top => false
 
 private def ptxSiteGoal (kind : AccessKind) (w : AccessWidth) (off : Int)
     (dynMask : Nat) : Option LaneVec32 → Prop
@@ -1076,35 +1136,55 @@ private def ptxSiteGoal (kind : AccessKind) (w : AccessWidth) (off : Int)
   | none => True
 
 theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
-    (dynMask absMask : Nat) (absAddr : AbsLaneVal 32) (dynAddr : Option LaneVec32) (base : UInt32)
+    (dynMask : Nat) (absMask? : Option Nat) (absAddr : AbsLaneVal 32) (dynAddr : Option LaneVec32) (base : UInt32)
     (h128 : base.toNat % 128 = 0) (hbase : base.toNat < 2 ^ 31)
-    (hmaskMono : ∀ l, laneActive32 dynMask l = true → laneActive32 absMask l = true)
+    (hmaskExact : ∀ m, absMask? = some m → ∀ l : Fin 32, laneActive32 dynMask l = laneActive32 m l)
     (hop : absAddr.Concretizes base dynAddr)
-    (hhere : checkPtxSiteOk kind w off absMask absAddr = true) :
+    (hhere : checkPtxSiteOk kind w off absMask? absAddr = true) :
     ptxSiteGoal kind w off dynMask dynAddr := by
   unfold checkPtxSiteOk at hhere
   unfold ptxSiteGoal
   cases dynAddr with
   | none => trivial
   | some d =>
-      apply maskedBankConflictFree_mono kind w dynMask absMask _ hmaskMono
-      by_cases hone : isAtMostOneLane32 absMask = true
-      · exact maskedBankConflictFree_of_isAtMostOneLane32 kind w _ _ hone
-      · simp only [hone, Bool.false_eq_true, ite_false] at hhere
-        cases absAddr with
-        | top => cases hhere
-        | exact va =>
-            rw [funext hop]
-            exact (fastMaskedBankStats_bcf_iff kind w _ _).mp hhere
-        | shifted va =>
-            rw [Bool.and_eq_true] at hhere
-            have hbcf := (fastMaskedBankStats_bcf_iff kind w _ _).mp hhere.1
-            have hlt : ∀ l, ptxSiteAddrFn va off l < 2 ^ 31 := by
-              have h' := hhere.2
-              simp only [List.all_eq_true, List.mem_finRange, decide_eq_true_eq, forall_const] at h'
-              exact h'
-            rw [funext hop]
-            exact (maskedBankConflictFree_ptxSite_shifted kind w _ va off base h128 hbase hlt).mpr hbcf
+      cases absMask? with
+      | some absMask =>
+          dsimp only at hhere ⊢
+          rw [maskedBankConflictFree_congr_mask kind w dynMask absMask _ (hmaskExact absMask rfl)]
+          by_cases hone : isAtMostOneLane32 absMask = true
+          · exact maskedBankConflictFree_of_isAtMostOneLane32 kind w _ _ hone
+          · simp only [hone, Bool.false_eq_true, ite_false] at hhere
+            cases absAddr with
+            | top => cases hhere
+            | exact va =>
+                rw [funext hop]
+                exact (fastMaskedBankStats_bcf_iff kind w _ _).mp hhere
+            | shifted va =>
+                rw [Bool.and_eq_true] at hhere
+                have hbcf := (fastMaskedBankStats_bcf_iff kind w _ _).mp hhere.1
+                have hlt : ∀ l, ptxSiteAddrFn va off l < 2 ^ 31 := by
+                  have h' := hhere.2
+                  simp only [List.all_eq_true, List.mem_finRange, decide_eq_true_eq, forall_const] at h'
+                  exact h'
+                rw [funext hop]
+                exact (maskedBankConflictFree_ptxSite_shifted kind w _ va off base h128 hbase hlt).mpr hbcf
+      | none =>
+          dsimp only at hhere
+          apply maskedBankConflictFree_of_compacted kind w dynMask fullWarpMask32 _ (fun l _ => laneActive32_full l)
+          cases absAddr with
+          | top => cases hhere
+          | exact va =>
+              rw [funext hop]
+              exact (fastCompactedBankConflictFree_iff kind w fullWarpMask32 _).mp hhere
+          | shifted va =>
+              rw [Bool.and_eq_true] at hhere
+              have hbcf := (fastCompactedBankConflictFree_iff kind w fullWarpMask32 _).mp hhere.1
+              have hlt : ∀ l, ptxSiteAddrFn va off l < 2 ^ 31 := by
+                have h' := hhere.2
+                simp only [List.all_eq_true, List.mem_finRange, decide_eq_true_eq, forall_const] at h'
+                exact h'
+              rw [funext hop]
+              exact (compactedBankConflictFree_ptxSite_shifted kind w fullWarpMask32 va off base h128 hbase hlt).mpr hbcf
 
 /-- **End-to-End Soundness Theorem for Parsed NVPTX ASTs (`checkPtxAstBcf_sound`):**
     If `checkPtxAstBcf abs prog = true` (with `7 ≤ abs.alignBits ≤ 31`, e.g., 128B alignment
@@ -1130,7 +1210,7 @@ theorem checkPtxAstBcf_sound (abs : AbsPtxState) (prog : List PtxInstr)
         | smemMem _ w kind guard addrOp off =>
             exact checkPtxSiteBcf_sound kind w off _ _ _ _ base
               (by simpa using mod_pow2_of_ge hlo halign) hbase
-              (abs.evalGuardMask_mono dyn base guard hrel)
+              (abs.evalGuardMaskExact_sound dyn base guard hrel)
               (abs.evalOperand_sound dyn base addrOp hrel) hhere
         | _ => trivial
       · have hbits' : (stepAbsPtxInstr abs ins).alignBits = abs.alignBits :=

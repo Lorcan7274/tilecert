@@ -672,42 +672,183 @@ abbrev fullWarpMask32 : Nat := 2 ^ 32 - 1
 @[inline] def laneActive32 (mask : Nat) (l : Fin 32) : Bool :=
   mask.testBit l.val
 
-/-- Predicated sub-warp phase hardware bank-conflict-free specification under `(kind, w, mask)`:
+/-- Number of active lanes inside the `q`-th 4-lane SIMT quad `[4q .. 4q+3]` of `mask`. -/
+@[inline] def quadPopcount (mask q : Nat) : Nat :=
+  (if mask.testBit (4 * q) then 1 else 0) +
+  (if mask.testBit (4 * q + 1) then 1 else 0) +
+  (if mask.testBit (4 * q + 2) then 1 else 0) +
+  (if mask.testBit (4 * q + 3) then 1 else 0)
+
+/-- Hopper (`sm_90a`) LSU sparse-mask compaction gate (empirically characterized to 544/544
+    exact concordance on physical H100 silicon):
+    returns `true` iff every 4-lane SIMT quad `[4q .. 4q+3]` (`q = 0..7`) in the 32-lane warp
+    has at most 2 active lanes. -/
+@[inline] def allQuadsLe2 (mask : Nat) : Bool :=
+  decide (quadPopcount mask 0 ≤ 2) &&
+  decide (quadPopcount mask 1 ≤ 2) &&
+  decide (quadPopcount mask 2 ≤ 2) &&
+  decide (quadPopcount mask 3 ≤ 2) &&
+  decide (quadPopcount mask 4 ≤ 2) &&
+  decide (quadPopcount mask 5 ≤ 2) &&
+  decide (quadPopcount mask 6 ≤ 2) &&
+  decide (quadPopcount mask 7 ≤ 2)
+
+theorem allQuadsLe2_fullWarpMask32 : allQuadsLe2 fullWarpMask32 = false := by
+  decide
+
+theorem allQuadsLe2_congr (m1 m2 : Nat)
+    (h : ∀ l : Fin 32, laneActive32 m1 l = laneActive32 m2 l) :
+    allQuadsLe2 m1 = allQuadsLe2 m2 := by
+  have hq : ∀ q < 8, quadPopcount m1 q = quadPopcount m2 q := by
+    intro q hq
+    unfold quadPopcount
+    have h0 := h ⟨4 * q, by omega⟩
+    have h1 := h ⟨4 * q + 1, by omega⟩
+    have h2 := h ⟨4 * q + 2, by omega⟩
+    have h3 := h ⟨4 * q + 3, by omega⟩
+    unfold laneActive32 at h0 h1 h2 h3
+    simp only [h0, h1, h2, h3]
+  unfold allQuadsLe2
+  rw [hq 0 (by decide), hq 1 (by decide), hq 2 (by decide), hq 3 (by decide),
+      hq 4 (by decide), hq 5 (by decide), hq 6 (by decide), hq 7 (by decide)]
+
+namespace AccessWidth
+
+/-- Whether `(kind, w)` is eligible for Hopper LSU sparse-mask phase compaction
+    (exclusively `.load` instructions of width `.b64` or `.b128`; stores, atomics,
+    `b8/b16/b32/b256`, and `ldmatrix`/`stmatrix` never compact). -/
+@[inline] def canCompact (w : AccessWidth) (kind : AccessKind) : Bool :=
+  match kind, w with
+  | .load, .b64  => true
+  | .load, .b128 => true
+  | _, _         => false
+
+/-- Exact Hopper (`sm_90a`) LSU sparse-mask compaction predicate for `(kind, w, mask)`:
+    true iff `(kind, w)` is an eligible load width (`b64`/`b128`) AND every 4-lane SIMT quad
+    in the 32-lane warp has at most 2 active lanes. -/
+@[inline] def loadCompacts (w : AccessWidth) (kind : AccessKind) (mask : Nat) : Bool :=
+  w.canCompact kind && allQuadsLe2 mask
+
+theorem loadCompacts_fullWarpMask32 (w : AccessWidth) (kind : AccessKind) :
+    w.loadCompacts kind fullWarpMask32 = false := by
+  unfold loadCompacts
+  rw [allQuadsLe2_fullWarpMask32, Bool.and_false]
+
+theorem loadCompacts_congr (w : AccessWidth) (kind : AccessKind) (m1 m2 : Nat)
+    (h : ∀ l : Fin 32, laneActive32 m1 l = laneActive32 m2 l) :
+    w.loadCompacts kind m1 = w.loadCompacts kind m2 := by
+  unfold loadCompacts
+  rw [allQuadsLe2_congr m1 m2 h]
+
+/-- Number of hardware sub-warp transaction phases given compaction flag `compacts`.
+    When `compacts = true`, `.b64` merges its two 16-lane half-warps into `1` warp phase
+    and `.b128` merges adjacent 8-lane quarter-warps into `2` half-warp phases. -/
+@[inline] def phaseCount (w : AccessWidth) (compacts : Bool) : Nat :=
+  if compacts then
+    match w with
+    | .b64  => 1
+    | .b128 => 2
+    | _     => w.numPhases
+  else w.numPhases
+
+/-- Number of warp lanes participating simultaneously in each phase given `compacts`. -/
+@[inline] def phaseLanes (w : AccessWidth) (compacts : Bool) : Nat :=
+  if compacts then
+    match w with
+    | .b64  => 32
+    | .b128 => 16
+    | _     => w.lanesPerPhase
+  else w.lanesPerPhase
+
+theorem phaseCount_mul_phaseLanes_le_32 (w : AccessWidth) (compacts : Bool) :
+    w.phaseCount compacts * w.phaseLanes compacts ≤ 32 := by
+  cases compacts <;> cases w <;> decide
+
+/-- Map `(phase, slot-in-phase)` to its warp lane index `∈ Fin 32` under compaction flag `compacts`. -/
+def phaseLaneOf (w : AccessWidth) (compacts : Bool)
+    (p : Fin (w.phaseCount compacts)) (k : Fin (w.phaseLanes compacts)) : Fin 32 :=
+  ⟨p.val * w.phaseLanes compacts + k.val, by
+    have h1 : p.val + 1 ≤ w.phaseCount compacts := p.isLt
+    have h2 : p.val * w.phaseLanes compacts + w.phaseLanes compacts ≤
+        w.phaseCount compacts * w.phaseLanes compacts := by
+      simpa [Nat.add_mul, Nat.one_mul] using Nat.mul_le_mul_right (w.phaseLanes compacts) h1
+    have h3 : w.phaseCount compacts * w.phaseLanes compacts ≤ 32 :=
+      phaseCount_mul_phaseLanes_le_32 w compacts
+    omega⟩
+
+/-- Effective phase count for `(kind, w, mask)`. -/
+@[inline] abbrev effNumPhases (w : AccessWidth) (kind : AccessKind) (mask : Nat) : Nat :=
+  w.phaseCount (w.loadCompacts kind mask)
+
+/-- Effective lanes per phase for `(kind, w, mask)`. -/
+@[inline] abbrev effLanesPerPhase (w : AccessWidth) (kind : AccessKind) (mask : Nat) : Nat :=
+  w.phaseLanes (w.loadCompacts kind mask)
+
+/-- Effective lane lookup for `(kind, w, mask)`. -/
+@[inline] abbrev effPhaseLane (w : AccessWidth) (kind : AccessKind) (mask : Nat)
+    (p : Fin (w.effNumPhases kind mask)) (k : Fin (w.effLanesPerPhase kind mask)) : Fin 32 :=
+  w.phaseLaneOf (w.loadCompacts kind mask) p k
+
+end AccessWidth
+
+/-- Parameterized predicated sub-warp phase specification under explicit compaction flag `compacts`. -/
+def MaskedPhaseConflictFreeC (kind : AccessKind) (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (addr : Fin 32 → Nat) (p : Fin (w.phaseCount compacts)) : Prop :=
+  match kind with
+  | .load | .store =>
+      ∀ (k1 k2 : Fin (w.phaseLanes compacts)) (j1 j2 : Fin w.wordsPerLane),
+        laneActive32 mask (w.phaseLaneOf compacts p k1) = true →
+        laneActive32 mask (w.phaseLaneOf compacts p k2) = true →
+        bankOf (addr (w.phaseLaneOf compacts p k1)) j1.val =
+          bankOf (addr (w.phaseLaneOf compacts p k2)) j2.val →
+        wordAddr (addr (w.phaseLaneOf compacts p k1)) j1.val =
+          wordAddr (addr (w.phaseLaneOf compacts p k2)) j2.val
+  | .atomic =>
+      ∀ (k1 k2 : Fin (w.phaseLanes compacts)) (j1 j2 : Fin w.wordsPerLane),
+        laneActive32 mask (w.phaseLaneOf compacts p k1) = true →
+        laneActive32 mask (w.phaseLaneOf compacts p k2) = true →
+        bankOf (addr (w.phaseLaneOf compacts p k1)) j1.val =
+          bankOf (addr (w.phaseLaneOf compacts p k2)) j2.val →
+        k1 = k2 ∧ j1 = j2
+
+/-- Parameterized predicated warp specification under explicit compaction flag `compacts`. -/
+def MaskedBankConflictFreeC (kind : AccessKind) (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (addr : Fin 32 → Nat) : Prop :=
+  ∀ p : Fin (w.phaseCount compacts), MaskedPhaseConflictFreeC kind w compacts mask addr p
+
+/-- Predicated sub-warp phase hardware bank-conflict-free specification under `(kind, w, mask)`,
+    incorporating Hopper (`sm_90a`) warp-wide 4-lane-quad LSU compaction for sparse `.load`
+    `.b64`/`.b128` instructions:
     - Only active lanes (`laneActive32 mask l = true`) participate.
     - For `.load` and `.store`, same-bank accesses stall iff they target distinct 32-bit
       words (`wordAddr1 ≠ wordAddr2`).
     - For `.atomic` (`atom.shared`, `red.shared`), ANY two distinct active `(lane, word)`
       accesses hitting the same bank serialize (including same-address contention). -/
-def MaskedPhaseConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
-    (addr : Fin 32 → Nat) (p : Fin w.numPhases) : Prop :=
-  match kind with
-  | .load | .store =>
-      ∀ (k1 k2 : Fin w.lanesPerPhase) (j1 j2 : Fin w.wordsPerLane),
-        laneActive32 mask (w.phaseLane p k1) = true →
-        laneActive32 mask (w.phaseLane p k2) = true →
-        bankOf (addr (w.phaseLane p k1)) j1.val = bankOf (addr (w.phaseLane p k2)) j2.val →
-        wordAddr (addr (w.phaseLane p k1)) j1.val = wordAddr (addr (w.phaseLane p k2)) j2.val
-  | .atomic =>
-      ∀ (k1 k2 : Fin w.lanesPerPhase) (j1 j2 : Fin w.wordsPerLane),
-        laneActive32 mask (w.phaseLane p k1) = true →
-        laneActive32 mask (w.phaseLane p k2) = true →
-        bankOf (addr (w.phaseLane p k1)) j1.val = bankOf (addr (w.phaseLane p k2)) j2.val →
-        k1 = k2 ∧ j1 = j2
+abbrev MaskedPhaseConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) (p : Fin (w.effNumPhases kind mask)) : Prop :=
+  MaskedPhaseConflictFreeC kind w (w.loadCompacts kind mask) mask addr p
 
 /-- Predicated warp-level shared-memory bank-conflict-freedom under `(kind, w, mask)`. -/
 def MaskedBankConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     (addr : Fin 32 → Nat) : Prop :=
-  ∀ p : Fin w.numPhases, MaskedPhaseConflictFree kind w mask addr p
+  MaskedBankConflictFreeC kind w (w.loadCompacts kind mask) mask addr
 
-/-- Boolean decision function mirroring `MaskedPhaseConflictFree`. -/
-def checkMaskedPhaseConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
-    (addr : Fin 32 → Nat) (p : Fin w.numPhases) : Bool :=
-  (List.finRange w.lanesPerPhase).all fun k1 =>
-    (List.finRange w.lanesPerPhase).all fun k2 =>
+/-- Worst-case compacted bank-conflict-free specification: evaluates `.load .b64`/`.b128` using
+    merged phases (`1×32` / `2×16`) regardless of mask density. Soundly over-approximates
+    `MaskedBankConflictFree` for **EVERY** unknown dynamic predicate mask `m1 ⊆ mask`. -/
+def CompactedBankConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) : Prop :=
+  MaskedBankConflictFreeC kind w (w.canCompact kind) mask addr
+
+/-- Boolean decision function mirroring `MaskedPhaseConflictFreeC`. -/
+def checkMaskedPhaseConflictFreeC (kind : AccessKind) (w : AccessWidth) (compacts : Bool)
+    (mask : Nat) (addr : Fin 32 → Nat) (p : Fin (w.phaseCount compacts)) : Bool :=
+  (List.finRange (w.phaseLanes compacts)).all fun k1 =>
+    (List.finRange (w.phaseLanes compacts)).all fun k2 =>
       (List.finRange w.wordsPerLane).all fun j1 =>
         (List.finRange w.wordsPerLane).all fun j2 =>
-          let l1 := w.phaseLane p k1
-          let l2 := w.phaseLane p k2
+          let l1 := w.phaseLaneOf compacts p k1
+          let l2 := w.phaseLaneOf compacts p k2
           if laneActive32 mask l1 && laneActive32 mask l2 &&
               (bankOf (addr l1) j1.val == bankOf (addr l2) j2.val) then
             match kind with
@@ -715,48 +856,85 @@ def checkMaskedPhaseConflictFree (kind : AccessKind) (w : AccessWidth) (mask : N
             | .atomic => k1 == k2 && j1 == j2
           else true
 
+/-- Boolean decision function mirroring `MaskedPhaseConflictFree`. -/
+def checkMaskedPhaseConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) (p : Fin (w.effNumPhases kind mask)) : Bool :=
+  checkMaskedPhaseConflictFreeC kind w (w.loadCompacts kind mask) mask addr p
+
+/-- Boolean decision function mirroring `MaskedBankConflictFreeC`. -/
+def checkMaskedBankConflictFreeC (kind : AccessKind) (w : AccessWidth) (compacts : Bool)
+    (mask : Nat) (addr : Fin 32 → Nat) : Bool :=
+  (List.finRange (w.phaseCount compacts)).all fun p =>
+    checkMaskedPhaseConflictFreeC kind w compacts mask addr p
+
 /-- Boolean decision function mirroring `MaskedBankConflictFree`. -/
 def checkMaskedBankConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     (addr : Fin 32 → Nat) : Bool :=
-  (List.finRange w.numPhases).all fun p => checkMaskedPhaseConflictFree kind w mask addr p
+  checkMaskedBankConflictFreeC kind w (w.loadCompacts kind mask) mask addr
 
-theorem checkMaskedPhaseConflictFree_eq_true_iff (kind : AccessKind) (w : AccessWidth)
-    (mask : Nat) (addr : Fin 32 → Nat) (p : Fin w.numPhases) :
-    checkMaskedPhaseConflictFree kind w mask addr p = true ↔
-      MaskedPhaseConflictFree kind w mask addr p := by
+theorem checkMaskedPhaseConflictFreeC_eq_true_iff (kind : AccessKind) (w : AccessWidth)
+    (compacts : Bool) (mask : Nat) (addr : Fin 32 → Nat) (p : Fin (w.phaseCount compacts)) :
+    checkMaskedPhaseConflictFreeC kind w compacts mask addr p = true ↔
+      MaskedPhaseConflictFreeC kind w compacts mask addr p := by
   cases kind <;> (
-    unfold checkMaskedPhaseConflictFree MaskedPhaseConflictFree
+    unfold checkMaskedPhaseConflictFreeC MaskedPhaseConflictFreeC
     simp only [List.all_eq_true, List.mem_finRange, forall_const]
     constructor
     · intro h k1 k2 j1 j2 ha1 ha2 hbank
       have hstep := h k1 k2 j1 j2
-      have hcond : (laneActive32 mask (w.phaseLane p k1) && laneActive32 mask (w.phaseLane p k2) &&
-          (bankOf (addr (w.phaseLane p k1)) j1.val == bankOf (addr (w.phaseLane p k2)) j2.val)) = true := by
+      have hcond : (laneActive32 mask (w.phaseLaneOf compacts p k1) &&
+          laneActive32 mask (w.phaseLaneOf compacts p k2) &&
+          (bankOf (addr (w.phaseLaneOf compacts p k1)) j1.val ==
+            bankOf (addr (w.phaseLaneOf compacts p k2)) j2.val)) = true := by
         simp [ha1, ha2, hbank]
       rw [hcond] at hstep
       simpa using hstep
     · intro h k1 k2 j1 j2
-      by_cases hcond : (laneActive32 mask (w.phaseLane p k1) && laneActive32 mask (w.phaseLane p k2) &&
-          (bankOf (addr (w.phaseLane p k1)) j1.val == bankOf (addr (w.phaseLane p k2)) j2.val)) = true
+      by_cases hcond : (laneActive32 mask (w.phaseLaneOf compacts p k1) &&
+          laneActive32 mask (w.phaseLaneOf compacts p k2) &&
+          (bankOf (addr (w.phaseLaneOf compacts p k1)) j1.val ==
+            bankOf (addr (w.phaseLaneOf compacts p k2)) j2.val)) = true
       · simp only [hcond, ite_true]
         simp only [Bool.and_eq_true, beq_iff_eq] at hcond
         simpa using h k1 k2 j1 j2 hcond.1.1 hcond.1.2 hcond.2
       · simp [hcond])
 
+theorem checkMaskedPhaseConflictFree_eq_true_iff (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (p : Fin (w.effNumPhases kind mask)) :
+    checkMaskedPhaseConflictFree kind w mask addr p = true ↔
+      MaskedPhaseConflictFree kind w mask addr p :=
+  checkMaskedPhaseConflictFreeC_eq_true_iff kind w (w.loadCompacts kind mask) mask addr p
+
+theorem checkMaskedBankConflictFreeC_eq_true_iff (kind : AccessKind) (w : AccessWidth)
+    (compacts : Bool) (mask : Nat) (addr : Fin 32 → Nat) :
+    checkMaskedBankConflictFreeC kind w compacts mask addr = true ↔
+      MaskedBankConflictFreeC kind w compacts mask addr := by
+  unfold checkMaskedBankConflictFreeC MaskedBankConflictFreeC
+  simp only [List.all_eq_true, List.mem_finRange, forall_const]
+  constructor
+  · intro h p; exact (checkMaskedPhaseConflictFreeC_eq_true_iff kind w compacts mask addr p).mp (h p)
+  · intro h p; exact (checkMaskedPhaseConflictFreeC_eq_true_iff kind w compacts mask addr p).mpr (h p)
+
 theorem checkMaskedBankConflictFree_eq_true_iff (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (addr : Fin 32 → Nat) :
     checkMaskedBankConflictFree kind w mask addr = true ↔
-      MaskedBankConflictFree kind w mask addr := by
-  unfold checkMaskedBankConflictFree MaskedBankConflictFree
-  simp only [List.all_eq_true, List.mem_finRange, forall_const]
-  constructor
-  · intro h p; exact (checkMaskedPhaseConflictFree_eq_true_iff kind w mask addr p).mp (h p)
-  · intro h p; exact (checkMaskedPhaseConflictFree_eq_true_iff kind w mask addr p).mpr (h p)
+      MaskedBankConflictFree kind w mask addr :=
+  checkMaskedBankConflictFreeC_eq_true_iff kind w (w.loadCompacts kind mask) mask addr
+
+instance instDecidableMaskedBankConflictFreeC (kind : AccessKind) (w : AccessWidth)
+    (compacts : Bool) (mask : Nat) (addr : Fin 32 → Nat) :
+    Decidable (MaskedBankConflictFreeC kind w compacts mask addr) :=
+  decidable_of_iff (checkMaskedBankConflictFreeC kind w compacts mask addr = true)
+    (checkMaskedBankConflictFreeC_eq_true_iff kind w compacts mask addr)
 
 instance instDecidableMaskedBankConflictFree (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (addr : Fin 32 → Nat) : Decidable (MaskedBankConflictFree kind w mask addr) :=
   decidable_of_iff (checkMaskedBankConflictFree kind w mask addr = true)
     (checkMaskedBankConflictFree_eq_true_iff kind w mask addr)
+
+instance instDecidableCompactedBankConflictFree (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) : Decidable (CompactedBankConflictFree kind w mask addr) :=
+  instDecidableMaskedBankConflictFreeC kind w (w.canCompact kind) mask addr
 
 /-- Under the full 32-lane mask (`0xFFFFFFFF`), every lane `l ∈ Fin 32` is active. -/
 theorem laneActive32_full (l : Fin 32) : laneActive32 fullWarpMask32 l = true := by
@@ -767,17 +945,165 @@ theorem laneActive32_full (l : Fin 32) : laneActive32 fullWarpMask32 l = true :=
   rw [hpow]
   exact decide_eq_true hl
 
-/-- Silicon-validated H100/B200 equivalence: hardware SMEM bank-conflict freedom counts
-    distinct 32-bit words per bank identically for loads and stores. -/
-theorem maskedBankConflictFree_load_iff_store (w : AccessWidth) (mask : Nat) (addr : Fin 32 → Nat) :
-    MaskedBankConflictFree .load w mask addr ↔ MaskedBankConflictFree .store w mask addr :=
-  Iff.rfl
+/-- Compacted phases are a strict coarsening (union of adjacent pairs of phases) of uncompacted
+    phases: conflict-freedom with `compacts = true` always implies `compacts = false`. -/
+theorem maskedBankConflictFreeC_true_imp_false (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat)
+    (h : MaskedBankConflictFreeC kind w true mask addr) :
+    MaskedBankConflictFreeC kind w false mask addr := by
+  cases w with
+  | b64 =>
+      cases kind with
+      | load | store =>
+          intro p k1 k2 j1 j2 ha1 ha2 hbank
+          let k1' : Fin (AccessWidth.b64.phaseLanes true) := ⟨p.val * 16 + k1.val, by
+            have hp : p.val < 2 := p.isLt; have hk : k1.val < 16 := k1.isLt; simp [AccessWidth.phaseLanes]; omega⟩
+          let k2' : Fin (AccessWidth.b64.phaseLanes true) := ⟨p.val * 16 + k2.val, by
+            have hp : p.val < 2 := p.isLt; have hk : k2.val < 16 := k2.isLt; simp [AccessWidth.phaseLanes]; omega⟩
+          have hl1 : AccessWidth.b64.phaseLaneOf true ⟨0, by decide⟩ k1' =
+              AccessWidth.b64.phaseLaneOf false p k1 := by
+            apply Fin.ext; simp [AccessWidth.phaseLaneOf, AccessWidth.phaseLanes, AccessWidth.lanesPerPhase, k1']
+          have hl2 : AccessWidth.b64.phaseLaneOf true ⟨0, by decide⟩ k2' =
+              AccessWidth.b64.phaseLaneOf false p k2 := by
+            apply Fin.ext; simp [AccessWidth.phaseLaneOf, AccessWidth.phaseLanes, AccessWidth.lanesPerPhase, k2']
+          rw [← hl1] at ha1 hbank ⊢
+          rw [← hl2] at ha2 hbank ⊢
+          exact h ⟨0, by decide⟩ k1' k2' j1 j2 ha1 ha2 hbank
+      | atomic =>
+          intro p k1 k2 j1 j2 ha1 ha2 hbank
+          let k1' : Fin (AccessWidth.b64.phaseLanes true) := ⟨p.val * 16 + k1.val, by
+            have hp : p.val < 2 := p.isLt; have hk : k1.val < 16 := k1.isLt; simp [AccessWidth.phaseLanes]; omega⟩
+          let k2' : Fin (AccessWidth.b64.phaseLanes true) := ⟨p.val * 16 + k2.val, by
+            have hp : p.val < 2 := p.isLt; have hk : k2.val < 16 := k2.isLt; simp [AccessWidth.phaseLanes]; omega⟩
+          have hl1 : AccessWidth.b64.phaseLaneOf true ⟨0, by decide⟩ k1' =
+              AccessWidth.b64.phaseLaneOf false p k1 := by
+            apply Fin.ext; simp [AccessWidth.phaseLaneOf, AccessWidth.phaseLanes, AccessWidth.lanesPerPhase, k1']
+          have hl2 : AccessWidth.b64.phaseLaneOf true ⟨0, by decide⟩ k2' =
+              AccessWidth.b64.phaseLaneOf false p k2 := by
+            apply Fin.ext; simp [AccessWidth.phaseLaneOf, AccessWidth.phaseLanes, AccessWidth.lanesPerPhase, k2']
+          rw [← hl1] at ha1 hbank
+          rw [← hl2] at ha2 hbank
+          rcases h ⟨0, by decide⟩ k1' k2' j1 j2 ha1 ha2 hbank with ⟨hk', hj⟩
+          refine ⟨Fin.ext ?_, hj⟩
+          have hv : k1'.val = k2'.val := congrArg Fin.val hk'
+          dsimp only [k1', k2'] at hv; omega
+  | b128 =>
+      cases kind with
+      | load | store =>
+          intro p k1 k2 j1 j2 ha1 ha2 hbank
+          let p' : Fin (AccessWidth.b128.phaseCount true) := ⟨p.val / 2, by
+            have hp : p.val < 4 := p.isLt; simp [AccessWidth.phaseCount]; omega⟩
+          let k1' : Fin (AccessWidth.b128.phaseLanes true) := ⟨(p.val % 2) * 8 + k1.val, by
+            have hk : k1.val < 8 := k1.isLt; simp [AccessWidth.phaseLanes]; omega⟩
+          let k2' : Fin (AccessWidth.b128.phaseLanes true) := ⟨(p.val % 2) * 8 + k2.val, by
+            have hk : k2.val < 8 := k2.isLt; simp [AccessWidth.phaseLanes]; omega⟩
+          have hl1 : AccessWidth.b128.phaseLaneOf true p' k1' =
+              AccessWidth.b128.phaseLaneOf false p k1 := by
+            apply Fin.ext; simp [AccessWidth.phaseLaneOf, AccessWidth.phaseLanes, AccessWidth.lanesPerPhase, p', k1']; omega
+          have hl2 : AccessWidth.b128.phaseLaneOf true p' k2' =
+              AccessWidth.b128.phaseLaneOf false p k2 := by
+            apply Fin.ext; simp [AccessWidth.phaseLaneOf, AccessWidth.phaseLanes, AccessWidth.lanesPerPhase, p', k2']; omega
+          rw [← hl1] at ha1 hbank ⊢
+          rw [← hl2] at ha2 hbank ⊢
+          exact h p' k1' k2' j1 j2 ha1 ha2 hbank
+      | atomic =>
+          intro p k1 k2 j1 j2 ha1 ha2 hbank
+          let p' : Fin (AccessWidth.b128.phaseCount true) := ⟨p.val / 2, by
+            have hp : p.val < 4 := p.isLt; simp [AccessWidth.phaseCount]; omega⟩
+          let k1' : Fin (AccessWidth.b128.phaseLanes true) := ⟨(p.val % 2) * 8 + k1.val, by
+            have hk : k1.val < 8 := k1.isLt; simp [AccessWidth.phaseLanes]; omega⟩
+          let k2' : Fin (AccessWidth.b128.phaseLanes true) := ⟨(p.val % 2) * 8 + k2.val, by
+            have hk : k2.val < 8 := k2.isLt; simp [AccessWidth.phaseLanes]; omega⟩
+          have hl1 : AccessWidth.b128.phaseLaneOf true p' k1' =
+              AccessWidth.b128.phaseLaneOf false p k1 := by
+            apply Fin.ext; simp [AccessWidth.phaseLaneOf, AccessWidth.phaseLanes, AccessWidth.lanesPerPhase, p', k1']; omega
+          have hl2 : AccessWidth.b128.phaseLaneOf true p' k2' =
+              AccessWidth.b128.phaseLaneOf false p k2 := by
+            apply Fin.ext; simp [AccessWidth.phaseLaneOf, AccessWidth.phaseLanes, AccessWidth.lanesPerPhase, p', k2']; omega
+          rw [← hl1] at ha1 hbank
+          rw [← hl2] at ha2 hbank
+          rcases h p' k1' k2' j1 j2 ha1 ha2 hbank with ⟨hk', hj⟩
+          refine ⟨Fin.ext ?_, hj⟩
+          have hv : k1'.val = k2'.val := congrArg Fin.val hk'
+          dsimp only [k1', k2'] at hv; omega
+  | b8 | b16 | b32 | b256 | ldmatrix_x1 | ldmatrix_x2 | ldmatrix_x4 =>
+      exact h
+
+/-- For fixed compaction flag `compacts`, mask restriction `m1 ⊆ m2` is unconditionally monotone. -/
+theorem maskedBankConflictFreeC_mono (kind : AccessKind) (w : AccessWidth) (compacts : Bool)
+    (m1 m2 : Nat) (addr : Fin 32 → Nat)
+    (hsub : ∀ l : Fin 32, laneActive32 m1 l = true → laneActive32 m2 l = true)
+    (h : MaskedBankConflictFreeC kind w compacts m2 addr) :
+    MaskedBankConflictFreeC kind w compacts m1 addr := by
+  cases kind <;> (
+    intro p k1 k2 j1 j2 ha1 ha2 hbank
+    exact h p k1 k2 j1 j2 (hsub _ ha1) (hsub _ ha2) hbank)
+
+/-- **Compacted Over-Approximation Soundness Theorem:**
+    `CompactedBankConflictFree kind w m2 addr` implies `MaskedBankConflictFree kind w m1 addr`
+    for **EVERY** subset mask `m1 ⊆ m2`, regardless of whether `m1` triggers Hopper sparse-mask
+    phase compaction or not. -/
+theorem maskedBankConflictFree_of_compacted (kind : AccessKind) (w : AccessWidth)
+    (m1 m2 : Nat) (addr : Fin 32 → Nat)
+    (hsub : ∀ l : Fin 32, laneActive32 m1 l = true → laneActive32 m2 l = true)
+    (h : CompactedBankConflictFree kind w m2 addr) :
+    MaskedBankConflictFree kind w m1 addr := by
+  unfold CompactedBankConflictFree at h
+  unfold MaskedBankConflictFree
+  have hm : MaskedBankConflictFreeC kind w (w.canCompact kind) m1 addr :=
+    maskedBankConflictFreeC_mono kind w (w.canCompact kind) m1 m2 addr hsub h
+  unfold AccessWidth.loadCompacts
+  cases hc : w.canCompact kind
+  · rw [hc] at hm; simpa using hm
+  · rw [hc] at hm
+    cases hq : allQuadsLe2 m1
+    · simpa using maskedBankConflictFreeC_true_imp_false kind w m1 addr hm
+    · simpa using hm
+
+/-- Mask congruence: masks with identical low-32 active bits have identical compaction state
+    and identical bank-conflict freedom. -/
+theorem maskedBankConflictFree_congr_mask (kind : AccessKind) (w : AccessWidth)
+    (m1 m2 : Nat) (addr : Fin 32 → Nat)
+    (heq : ∀ l : Fin 32, laneActive32 m1 l = laneActive32 m2 l) :
+    MaskedBankConflictFree kind w m1 addr ↔ MaskedBankConflictFree kind w m2 addr := by
+  unfold MaskedBankConflictFree
+  rw [w.loadCompacts_congr kind m1 m2 heq]
+  constructor
+  · exact maskedBankConflictFreeC_mono kind w (w.loadCompacts kind m2) m2 m1 addr
+      (fun l hl => by rw [heq l]; exact hl)
+  · exact maskedBankConflictFreeC_mono kind w (w.loadCompacts kind m2) m1 m2 addr
+      (fun l hl => by rw [← heq l]; exact hl)
+
+/-- Silicon-validated H100/B200 equivalence when sparse-mask load compaction is inactive
+    (e.g., full warp `0xFFFFFFFF`, any width outside `{b64, b128}`, or any mask with a quad
+    having `≥ 3` active lanes): loads and stores have identical bank-conflict freedom. -/
+theorem maskedBankConflictFree_load_iff_store_of_not_compacts (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) (hnc : w.loadCompacts .load mask = false) :
+    MaskedBankConflictFree .load w mask addr ↔ MaskedBankConflictFree .store w mask addr := by
+  unfold MaskedBankConflictFree
+  have hst : w.loadCompacts .store mask = false := by cases w <;> rfl
+  rw [hnc, hst]
+  rfl
+
+/-- Load conflict-freedom always implies store conflict-freedom for any mask (loads are at least
+    as strict as stores because Hopper sparse-mask phase compaction applies only to loads). -/
+theorem maskedBankConflictFree_load_imp_store (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) (h : MaskedBankConflictFree .load w mask addr) :
+    MaskedBankConflictFree .store w mask addr := by
+  unfold MaskedBankConflictFree at h ⊢
+  have hst : w.loadCompacts .store mask = false := by cases w <;> rfl
+  rw [hst]
+  cases hc : w.loadCompacts .load mask
+  · rw [hc] at h; exact h
+  · rw [hc] at h; exact maskedBankConflictFreeC_true_imp_false .load w mask addr h
 
 /-- Full-mask equivalence: `MaskedBankConflictFree kind w 0xFFFFFFFF addr` is equivalent to
-    the unmasked specification `BankConflictFreeKind kind w addr`. -/
+    the unmasked specification `BankConflictFreeKind kind w addr` (since `allQuadsLe2 0xFFFFFFFF = false`). -/
 theorem maskedBankConflictFree_full_iff (kind : AccessKind) (w : AccessWidth)
     (addr : Fin 32 → Nat) :
     MaskedBankConflictFree kind w fullWarpMask32 addr ↔ BankConflictFreeKind kind w addr := by
+  unfold MaskedBankConflictFree
+  rw [w.loadCompacts_fullWarpMask32 kind]
   cases kind <;> (
     constructor
     · intro h p k1 k2 j1 j2 hbank
@@ -792,26 +1118,29 @@ theorem maskedBankConflictFree_empty (kind : AccessKind) (w : AccessWidth)
     intro p k1 _ _ _ ha1
     simp [laneActive32] at ha1)
 
-/-- Mask monotonicity: restricting active lanes (`m' ⊆ m`) preserves bank-conflict-freedom. -/
+/-- Conditional mask monotonicity: restricting active lanes (`m1 ⊆ m2`) preserves
+    bank-conflict-freedom whenever `m1` does not cross into Hopper sparse-mask compaction
+    (`w.loadCompacts kind m1 = w.loadCompacts kind m2`). Note: without this condition,
+    narrowing a full-warp `ld.shared.b128` to a sparse mask such as `0x11111111` CAN
+    introduce real bank conflicts on Hopper silicon (`hopper_sparse_load_compaction_separation`). -/
 theorem maskedBankConflictFree_mono (kind : AccessKind) (w : AccessWidth)
     (m1 m2 : Nat) (addr : Fin 32 → Nat)
     (hsub : ∀ l : Fin 32, laneActive32 m1 l = true → laneActive32 m2 l = true)
+    (hcomp : w.loadCompacts kind m1 = w.loadCompacts kind m2)
     (h : MaskedBankConflictFree kind w m2 addr) :
     MaskedBankConflictFree kind w m1 addr := by
-  cases kind <;> (
-    intro p k1 k2 j1 j2 ha1 ha2 hbank
-    exact h p k1 k2 j1 j2 (hsub _ ha1) (hsub _ ha2) hbank)
+  unfold MaskedBankConflictFree at h ⊢
+  rw [hcomp]
+  exact maskedBankConflictFreeC_mono kind w (w.loadCompacts kind m2) m1 m2 addr hsub h
 
-/-- Store conflict-freedom implies load conflict-freedom for any active-lane mask. -/
-theorem maskedBankConflictFree_store_imp_load (w : AccessWidth) (mask : Nat)
-    (addr : Fin 32 → Nat) (h : MaskedBankConflictFree .store w mask addr) :
-    MaskedBankConflictFree .load w mask addr :=
-  h
-
-/-- Atomic conflict-freedom implies load conflict-freedom for any active-lane mask. -/
-theorem maskedBankConflictFree_atomic_imp_load (w : AccessWidth) (mask : Nat)
+/-- Atomic conflict-freedom implies store conflict-freedom for any active-lane mask. -/
+theorem maskedBankConflictFree_atomic_imp_store (w : AccessWidth) (mask : Nat)
     (addr : Fin 32 → Nat) (h : MaskedBankConflictFree .atomic w mask addr) :
-    MaskedBankConflictFree .load w mask addr := by
+    MaskedBankConflictFree .store w mask addr := by
+  unfold MaskedBankConflictFree at h ⊢
+  have ha : w.loadCompacts .atomic mask = false := by cases w <;> rfl
+  have hs : w.loadCompacts .store mask = false := by cases w <;> rfl
+  rw [ha] at h; rw [hs]
   intro p k1 k2 j1 j2 ha1 ha2 hbank
   rcases h p k1 k2 j1 j2 ha1 ha2 hbank with ⟨rfl, rfl⟩
   rfl
@@ -831,23 +1160,25 @@ theorem nvidia_atomic_serialization :
 theorem maskedBankConflictFree_single_lane (kind : AccessKind) (w : AccessWidth)
     (c : Fin 32) (addr : Fin 32 → Nat) :
     MaskedBankConflictFree kind w (1 <<< c.val) addr := by
-  have haux : ∀ (p : Fin w.numPhases) (k1 k2 : Fin w.lanesPerPhase) (j1 j2 : Fin w.wordsPerLane),
-      laneActive32 (1 <<< c.val) (w.phaseLane p k1) = true →
-      laneActive32 (1 <<< c.val) (w.phaseLane p k2) = true →
-      bankOf (addr (w.phaseLane p k1)) j1.val = bankOf (addr (w.phaseLane p k2)) j2.val →
+  have haux : ∀ (compacts : Bool) (p : Fin (w.phaseCount compacts))
+      (k1 k2 : Fin (w.phaseLanes compacts)) (j1 j2 : Fin w.wordsPerLane),
+      laneActive32 (1 <<< c.val) (w.phaseLaneOf compacts p k1) = true →
+      laneActive32 (1 <<< c.val) (w.phaseLaneOf compacts p k2) = true →
+      bankOf (addr (w.phaseLaneOf compacts p k1)) j1.val =
+        bankOf (addr (w.phaseLaneOf compacts p k2)) j2.val →
       k1 = k2 ∧ j1 = j2 := by
-    intro p k1 k2 j1 j2 ha1 ha2 hbank
-    have h1 : (w.phaseLane p k1).val = c.val := by
+    intro compacts p k1 k2 j1 j2 ha1 ha2 hbank
+    have h1 : (w.phaseLaneOf compacts p k1).val = c.val := by
       unfold laneActive32 at ha1
       rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.testBit_two_pow] at ha1
       exact (decide_eq_true_eq.mp ha1).symm
-    have h2 : (w.phaseLane p k2).val = c.val := by
+    have h2 : (w.phaseLaneOf compacts p k2).val = c.val := by
       unfold laneActive32 at ha2
       rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.testBit_two_pow] at ha2
       exact (decide_eq_true_eq.mp ha2).symm
     have hk : k1 = k2 := by
       apply Fin.ext
-      simp only [AccessWidth.phaseLane] at h1 h2
+      simp only [AccessWidth.phaseLaneOf] at h1 h2
       omega
     subst hk
     have hwle : w.wordsPerLane ≤ 32 := by cases w <;> decide
@@ -861,10 +1192,10 @@ theorem maskedBankConflictFree_single_lane (kind : AccessKind) (w : AccessWidth)
   cases kind with
   | load | store =>
       intro p k1 k2 j1 j2 ha1 ha2 hbank
-      rcases haux p k1 k2 j1 j2 ha1 ha2 hbank with ⟨rfl, rfl⟩
+      rcases haux _ p k1 k2 j1 j2 ha1 ha2 hbank with ⟨rfl, rfl⟩
       rfl
   | atomic =>
-      exact haux
+      exact haux _
 
 /-! ### Intra-Warp Byte-Level Write-Write Race Freedom (Separate from Bank Conflicts) -/
 
@@ -938,11 +1269,11 @@ theorem nvidia_store_silicon_separation :
 /-! ### Shift-Invariance & Universal Loop-IV Periodicity Theorems -/
 
 /-- Shifting every lane's byte address by any multiple of `128B` (`32 banks × 4B`) preserves
-    bank-conflict-freedom identically for both loads and stores under any active-lane mask. -/
-theorem maskedBankConflictFree_add_const_mul_128 (kind : AccessKind) (w : AccessWidth)
-    (mask : Nat) (addr : Fin 32 → Nat) (c : Nat) :
-    MaskedBankConflictFree kind w mask (fun l => addr l + 128 * c) ↔
-      MaskedBankConflictFree kind w mask addr := by
+    bank-conflict-freedom identically under any fixed compaction flag `compacts` and mask. -/
+theorem maskedBankConflictFreeC_add_const_mul_128 (kind : AccessKind) (w : AccessWidth)
+    (compacts : Bool) (mask : Nat) (addr : Fin 32 → Nat) (c : Nat) :
+    MaskedBankConflictFreeC kind w compacts mask (fun l => addr l + 128 * c) ↔
+      MaskedBankConflictFreeC kind w compacts mask addr := by
   have hbankEq : ∀ a j, bankOf (a + 128 * c) j = bankOf a j := by
     intro a j
     unfold bankOf wordAddr numBanks bankWidthBytes
@@ -957,8 +1288,8 @@ theorem maskedBankConflictFree_add_const_mul_128 (kind : AccessKind) (w : Access
   | load | store =>
       constructor
       · intro h p k1 k2 j1 j2 ha1 ha2 hb
-        have hb' : bankOf (addr (w.phaseLane p k1) + 128 * c) j1.val =
-                   bankOf (addr (w.phaseLane p k2) + 128 * c) j2.val := by
+        have hb' : bankOf (addr (w.phaseLaneOf compacts p k1) + 128 * c) j1.val =
+                   bankOf (addr (w.phaseLaneOf compacts p k2) + 128 * c) j2.val := by
           rw [hbankEq, hbankEq]; exact hb
         exact (hwordEq _ _ _ _).mp (h p k1 k2 j1 j2 ha1 ha2 hb')
       · intro h p k1 k2 j1 j2 ha1 ha2 hb
@@ -967,13 +1298,31 @@ theorem maskedBankConflictFree_add_const_mul_128 (kind : AccessKind) (w : Access
   | atomic =>
       constructor
       · intro h p k1 k2 j1 j2 ha1 ha2 hb
-        have hb' : bankOf (addr (w.phaseLane p k1) + 128 * c) j1.val =
-                   bankOf (addr (w.phaseLane p k2) + 128 * c) j2.val := by
+        have hb' : bankOf (addr (w.phaseLaneOf compacts p k1) + 128 * c) j1.val =
+                   bankOf (addr (w.phaseLaneOf compacts p k2) + 128 * c) j2.val := by
           rw [hbankEq, hbankEq]; exact hb
         exact h p k1 k2 j1 j2 ha1 ha2 hb'
       · intro h p k1 k2 j1 j2 ha1 ha2 hb
         rw [hbankEq, hbankEq] at hb
         exact h p k1 k2 j1 j2 ha1 ha2 hb
+
+/-- Shifting every lane's byte address by any multiple of `128B` (`32 banks × 4B`) preserves
+    bank-conflict-freedom identically for both loads and stores under any active-lane mask. -/
+theorem maskedBankConflictFree_add_const_mul_128 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (c : Nat) :
+    MaskedBankConflictFree kind w mask (fun l => addr l + 128 * c) ↔
+      MaskedBankConflictFree kind w mask addr :=
+  maskedBankConflictFreeC_add_const_mul_128 kind w (w.loadCompacts kind mask) mask addr c
+
+/-- Shifting every lane's byte address by any 128-byte-aligned base (`base % 128 = 0`)
+    preserves worst-case compacted bank-conflict-freedom under any active-lane mask. -/
+theorem compactedBankConflictFree_add_aligned128 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (base : Nat) (hBase : base % 128 = 0) :
+    CompactedBankConflictFree kind w mask (fun l => addr l + base) ↔
+      CompactedBankConflictFree kind w mask addr := by
+  have h : base = 128 * (base / 128) := by omega
+  rw [h]
+  exact maskedBankConflictFreeC_add_const_mul_128 kind w (w.canCompact kind) mask addr (base / 128)
 
 /-- Shifting every lane's byte address by any 128-byte-aligned base (`base % 128 = 0`)
     preserves bank-conflict-freedom under any active-lane mask. -/
@@ -1472,26 +1821,29 @@ theorem phaseStoreMaxWay_ge_one (nBanks : Nat) (banks : List (Fin nBanks)) :
     (fun bk => by rw [Vector.getElem_replicate]; simp)
     (by simp)).1
 
-/-- Active `(bank, wordAddr)` pairs for phase `p` of an NVIDIA warp access. -/
-def warpPhaseEntries (w : AccessWidth) (mask : Nat) (addr : Fin 32 → Nat)
-    (p : Fin w.numPhases) : List (Fin 32 × Nat) :=
-  (List.finRange w.lanesPerPhase).flatMap fun k =>
-    let l := w.phaseLane p k
+/-- Active `(bank, wordAddr)` pairs for phase `p` of an NVIDIA warp access under compaction flag `compacts`. -/
+def warpPhaseEntriesC (w : AccessWidth) (compacts : Bool) (mask : Nat) (addr : Fin 32 → Nat)
+    (p : Fin (w.phaseCount compacts)) : List (Fin 32 × Nat) :=
+  (List.finRange (w.phaseLanes compacts)).flatMap fun k =>
+    let l := w.phaseLaneOf compacts p k
     if laneActive32 mask l then
       (List.finRange w.wordsPerLane).map fun j =>
         let wa := wordAddr (addr l) j.val
         (⟨wa % 32, Nat.mod_lt _ (by decide)⟩, wa)
     else []
 
-/-- Single-pass `O(lanesPerPhase * wordsPerLane)` verified runtime evaluator for NVIDIA
-    SMEM bank conflicts:
-    - `.load` and `.store`: counts distinct 32-bit words per bank (matching H100/B200 NCU).
-    - `.atomic`: counts total active lane hits per bank (same-address atomics serialize). -/
-def fastMaskedBankStats (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+/-- Active `(bank, wordAddr)` pairs for effective phase `p` of an NVIDIA warp access. -/
+abbrev warpPhaseEntries (kind : AccessKind) (w : AccessWidth) (mask : Nat) (addr : Fin 32 → Nat)
+    (p : Fin (w.effNumPhases kind mask)) : List (Fin 32 × Nat) :=
+  warpPhaseEntriesC w (w.loadCompacts kind mask) mask addr p
+
+/-- Single-pass `O(lanesPerPhase * wordsPerLane)` verified runtime evaluator under explicit
+    compaction flag `compacts`. -/
+def fastMaskedBankStatsC (kind : AccessKind) (w : AccessWidth) (compacts : Bool) (mask : Nat)
     (addr : Fin 32 → Nat) : Bool × Nat × Nat :=
   let (mw, ex) :=
-    (List.finRange w.numPhases).foldl (fun (accMw, accEx) p =>
-      let entries := warpPhaseEntries w mask addr p
+    (List.finRange (w.phaseCount compacts)).foldl (fun (accMw, accEx) p =>
+      let entries := warpPhaseEntriesC w compacts mask addr p
       let pm :=
         match kind with
         | .load | .store => phaseLoadMaxWay 32 entries
@@ -1499,13 +1851,28 @@ def fastMaskedBankStats (kind : AccessKind) (w : AccessWidth) (mask : Nat)
       (max accMw pm, accEx + (pm - 1))) (1, 0)
   (mw == 1, mw, ex)
 
+/-- Single-pass `O(lanesPerPhase * wordsPerLane)` verified runtime evaluator for NVIDIA
+    SMEM bank conflicts (incorporating Hopper `sm_90a` warp-wide 4-lane-quad compaction
+    for sparse `.load .b64`/`.b128` accesses):
+    - `.load` and `.store`: counts distinct 32-bit words per bank (matching H100/B200 NCU).
+    - `.atomic`: counts total active lane hits per bank (same-address atomics serialize). -/
+def fastMaskedBankStats (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) : Bool × Nat × Nat :=
+  fastMaskedBankStatsC kind w (w.loadCompacts kind mask) mask addr
+
+/-- Single-pass executable checker for `CompactedBankConflictFree` (used when an abstract
+    predicate mask is unknown and may dynamically trigger Hopper sparse-mask compaction). -/
+def fastCompactedBankConflictFree (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) : Bool :=
+  (fastMaskedBankStatsC kind w (w.canCompact kind) mask addr).1
+
 /-- Zero-`List` imperative runtime equivalent of `fastMaskedBankStats` taking a pre-evaluated
     32-lane byte-address array `addrs`. Avoids `List.finRange`/`flatMap`/`Vector` heap churn
     inside hot loop-IV and parametric sweeps. -/
 def fastMaskedBankStatsArr (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     (addrs : Array Nat) : Bool × Nat × Nat := Id.run do
-  let nPh := w.numPhases
-  let lpp := w.lanesPerPhase
+  let nPh := w.effNumPhases kind mask
+  let lpp := w.effLanesPerPhase kind mask
   let wpl := w.wordsPerLane
   let mut accMw : Nat := 1
   let mut accEx : Nat := 0
@@ -1603,18 +1970,18 @@ theorem foldl_max_ge_one {α : Type} (f : α → Nat) (xs : List α)
         have hfx1 : f x = 1 := hall x List.mem_cons_self
         exact ⟨by omega, fun y hy => hall y (List.mem_cons_of_mem _ hy)⟩
 
-private theorem warpPhaseEntries_mem (w : AccessWidth) (mask : Nat) (addr : Fin 32 → Nat)
-    (p : Fin w.numPhases) (e : Fin 32 × Nat) :
-    e ∈ warpPhaseEntries w mask addr p ↔
-      ∃ (k : Fin w.lanesPerPhase) (j : Fin w.wordsPerLane),
-        laneActive32 mask (w.phaseLane p k) = true ∧
-        e.1.val = bankOf (addr (w.phaseLane p k)) j.val ∧
-        e.2 = wordAddr (addr (w.phaseLane p k)) j.val := by
-  unfold warpPhaseEntries
+private theorem warpPhaseEntriesC_mem (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (addr : Fin 32 → Nat) (p : Fin (w.phaseCount compacts)) (e : Fin 32 × Nat) :
+    e ∈ warpPhaseEntriesC w compacts mask addr p ↔
+      ∃ (k : Fin (w.phaseLanes compacts)) (j : Fin w.wordsPerLane),
+        laneActive32 mask (w.phaseLaneOf compacts p k) = true ∧
+        e.1.val = bankOf (addr (w.phaseLaneOf compacts p k)) j.val ∧
+        e.2 = wordAddr (addr (w.phaseLaneOf compacts p k)) j.val := by
+  unfold warpPhaseEntriesC
   simp only [List.mem_flatMap, List.mem_finRange, true_and]
   constructor
   · rintro ⟨k, hk⟩
-    by_cases ha : laneActive32 mask (w.phaseLane p k) = true
+    by_cases ha : laneActive32 mask (w.phaseLaneOf compacts p k) = true
     · simp only [ha, ite_true, List.mem_map, List.mem_finRange, true_and] at hk
       rcases hk with ⟨j, rfl⟩
       exact ⟨k, j, ha, rfl, rfl⟩
@@ -1627,9 +1994,10 @@ private theorem warpPhaseEntries_mem (w : AccessWidth) (mask : Nat) (addr : Fin 
     · apply Fin.ext; exact hb.symm
     · exact hw.symm
 
-private def warpActivePairs (w : AccessWidth) (mask : Nat) (p : Fin w.numPhases) :
-    List (Fin w.lanesPerPhase × Fin w.wordsPerLane) :=
-  ((List.finRange w.lanesPerPhase).filter (fun k => laneActive32 mask (w.phaseLane p k))).flatMap
+private def warpActivePairsC (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (p : Fin (w.phaseCount compacts)) :
+    List (Fin (w.phaseLanes compacts) × Fin w.wordsPerLane) :=
+  ((List.finRange (w.phaseLanes compacts)).filter (fun k => laneActive32 mask (w.phaseLaneOf compacts p k))).flatMap
     fun k => (List.finRange w.wordsPerLane).map (fun j => (k, j))
 
 theorem nodup_flatMap_pairs {α β : Type} (xs : List α) (ys : List β)
@@ -1650,14 +2018,16 @@ theorem nodup_flatMap_pairs {α β : Type} (xs : List α) (ys : List β)
       cases heq
       exact hx.1 ha'
 
-private theorem warpActivePairs_nodup (w : AccessWidth) (mask : Nat) (p : Fin w.numPhases) :
-    (warpActivePairs w mask p).Nodup :=
+private theorem warpActivePairsC_nodup (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (p : Fin (w.phaseCount compacts)) :
+    (warpActivePairsC w compacts mask p).Nodup :=
   nodup_flatMap_pairs _ _ ((List.nodup_finRange _).filter _) (List.nodup_finRange _)
 
-private theorem warpActivePairs_mem (w : AccessWidth) (mask : Nat) (p : Fin w.numPhases)
-    (kj : Fin w.lanesPerPhase × Fin w.wordsPerLane) :
-    kj ∈ warpActivePairs w mask p ↔ laneActive32 mask (w.phaseLane p kj.1) = true := by
-  unfold warpActivePairs
+private theorem warpActivePairsC_mem (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (p : Fin (w.phaseCount compacts))
+    (kj : Fin (w.phaseLanes compacts) × Fin w.wordsPerLane) :
+    kj ∈ warpActivePairsC w compacts mask p ↔ laneActive32 mask (w.phaseLaneOf compacts p kj.1) = true := by
+  unfold warpActivePairsC
   simp only [List.mem_flatMap, List.mem_filter, List.mem_finRange, true_and, List.mem_map]
   constructor
   · rintro ⟨k, ha, j, heq⟩
@@ -1665,29 +2035,29 @@ private theorem warpActivePairs_mem (w : AccessWidth) (mask : Nat) (p : Fin w.nu
   · intro ha
     exact ⟨kj.1, ha, kj.2, rfl⟩
 
-private theorem warpPhaseBanks_eq_map (w : AccessWidth) (mask : Nat) (addr : Fin 32 → Nat)
-    (p : Fin w.numPhases) :
-    (warpPhaseEntries w mask addr p).map Prod.fst =
-      (warpActivePairs w mask p).map (fun kj =>
-        (⟨bankOf (addr (w.phaseLane p kj.1)) kj.2.val, Nat.mod_lt _ (by decide)⟩ : Fin 32)) := by
-  unfold warpPhaseEntries warpActivePairs
+private theorem warpPhaseBanksC_eq_map (w : AccessWidth) (compacts : Bool) (mask : Nat)
+    (addr : Fin 32 → Nat) (p : Fin (w.phaseCount compacts)) :
+    (warpPhaseEntriesC w compacts mask addr p).map Prod.fst =
+      (warpActivePairsC w compacts mask p).map (fun kj =>
+        (⟨bankOf (addr (w.phaseLaneOf compacts p kj.1)) kj.2.val, Nat.mod_lt _ (by decide)⟩ : Fin 32)) := by
+  unfold warpPhaseEntriesC warpActivePairsC
   rw [List.map_flatMap, List.map_flatMap]
-  have haux : ∀ (xs : List (Fin w.lanesPerPhase)),
+  have haux : ∀ (xs : List (Fin (w.phaseLanes compacts))),
       (xs.flatMap fun k =>
-        (if laneActive32 mask (w.phaseLane p k) = true then
+        (if laneActive32 mask (w.phaseLaneOf compacts p k) = true then
           (List.finRange w.wordsPerLane).map fun j =>
-            ((⟨wordAddr (addr (w.phaseLane p k)) j.val % 32, Nat.mod_lt _ (by decide)⟩ : Fin 32),
-             wordAddr (addr (w.phaseLane p k)) j.val)
+            ((⟨wordAddr (addr (w.phaseLaneOf compacts p k)) j.val % 32, Nat.mod_lt _ (by decide)⟩ : Fin 32),
+             wordAddr (addr (w.phaseLaneOf compacts p k)) j.val)
         else []).map Prod.fst) =
-      ((xs.filter fun k => laneActive32 mask (w.phaseLane p k)).flatMap fun k =>
+      ((xs.filter fun k => laneActive32 mask (w.phaseLaneOf compacts p k)).flatMap fun k =>
         ((List.finRange w.wordsPerLane).map fun j => (k, j)).map fun kj =>
-          (⟨bankOf (addr (w.phaseLane p kj.1)) kj.2.val, Nat.mod_lt _ (by decide)⟩ : Fin 32)) := by
+          (⟨bankOf (addr (w.phaseLaneOf compacts p kj.1)) kj.2.val, Nat.mod_lt _ (by decide)⟩ : Fin 32)) := by
     intro xs
     induction xs with
     | nil => rfl
     | cons k tl ih =>
         rw [List.flatMap_cons, List.filter_cons]
-        by_cases ha : laneActive32 mask (w.phaseLane p k) = true
+        by_cases ha : laneActive32 mask (w.phaseLaneOf compacts p k) = true
         · simp only [ha, ite_true, List.flatMap_cons]
           rw [ih]
           congr 1
@@ -1695,7 +2065,80 @@ private theorem warpPhaseBanks_eq_map (w : AccessWidth) (mask : Nat) (addr : Fin
           rfl
         · simp only [ha, Bool.false_eq_true, ite_false, List.map_nil, List.nil_append]
           exact ih
-  exact haux (List.finRange w.lanesPerPhase)
+  exact haux (List.finRange (w.phaseLanes compacts))
+
+/-- Core refinement theorem under explicit compaction flag `compacts`. -/
+theorem fastMaskedBankStatsC_bcf_iff (kind : AccessKind) (w : AccessWidth) (compacts : Bool)
+    (mask : Nat) (addr : Fin 32 → Nat) :
+    (fastMaskedBankStatsC kind w compacts mask addr).1 = true ↔
+      MaskedBankConflictFreeC kind w compacts mask addr := by
+  cases kind with
+  | load | store =>
+      unfold fastMaskedBankStatsC
+      dsimp only
+      rw [beq_iff_eq]
+      let f : Fin (w.phaseCount compacts) → Nat := fun p =>
+        phaseLoadMaxWay 32 (warpPhaseEntriesC w compacts mask addr p)
+      have hfge : ∀ p ∈ List.finRange (w.phaseCount compacts), f p ≥ 1 := fun p _ =>
+        phaseLoadMaxWay_ge_one 32 _
+      have hfold := foldl_max_ge_one f (List.finRange (w.phaseCount compacts)) 1 0 (Nat.le_refl 1) hfge
+      change ((List.finRange (w.phaseCount compacts)).foldl (fun (m, e) p => (max m (f p), e + (f p - 1))) (1, 0)).1 = 1 ↔ _
+      rw [hfold.2]
+      simp only [true_and, List.mem_finRange, forall_const]
+      unfold MaskedBankConflictFreeC MaskedPhaseConflictFreeC
+      constructor
+      · intro h p k1 k2 j1 j2 ha1 ha2 hbank
+        have hp1 := h p
+        dsimp only [f] at hp1
+        rw [phaseLoadMaxWay_eq_one_iff] at hp1
+        have he1 : (⟨bankOf (addr (w.phaseLaneOf compacts p k1)) j1.val, Nat.mod_lt _ (by decide)⟩,
+                    wordAddr (addr (w.phaseLaneOf compacts p k1)) j1.val) ∈ warpPhaseEntriesC w compacts mask addr p :=
+          (warpPhaseEntriesC_mem w compacts mask addr p _).mpr ⟨k1, j1, ha1, rfl, rfl⟩
+        have he2 : (⟨bankOf (addr (w.phaseLaneOf compacts p k2)) j2.val, Nat.mod_lt _ (by decide)⟩,
+                    wordAddr (addr (w.phaseLaneOf compacts p k2)) j2.val) ∈ warpPhaseEntriesC w compacts mask addr p :=
+          (warpPhaseEntriesC_mem w compacts mask addr p _).mpr ⟨k2, j2, ha2, rfl, rfl⟩
+        exact hp1 _ he1 _ he2 (Fin.ext hbank)
+      · intro h p
+        dsimp only [f]
+        rw [phaseLoadMaxWay_eq_one_iff]
+        intro e1 he1 e2 he2 hbk
+        rcases (warpPhaseEntriesC_mem w compacts mask addr p e1).mp he1 with ⟨k1, j1, ha1, hb1, hw1⟩
+        rcases (warpPhaseEntriesC_mem w compacts mask addr p e2).mp he2 with ⟨k2, j2, ha2, hb2, hw2⟩
+        rw [hw1, hw2]
+        exact h p k1 k2 j1 j2 ha1 ha2 (by rw [← hb1, ← hb2, hbk])
+  | atomic =>
+      unfold fastMaskedBankStatsC
+      dsimp only
+      rw [beq_iff_eq]
+      let f : Fin (w.phaseCount compacts) → Nat := fun p =>
+        phaseStoreMaxWay 32 ((warpPhaseEntriesC w compacts mask addr p).map Prod.fst)
+      have hfge : ∀ p ∈ List.finRange (w.phaseCount compacts), f p ≥ 1 := fun p _ =>
+        phaseStoreMaxWay_ge_one 32 _
+      have hfold := foldl_max_ge_one f (List.finRange (w.phaseCount compacts)) 1 0 (Nat.le_refl 1) hfge
+      change ((List.finRange (w.phaseCount compacts)).foldl (fun (m, e) p => (max m (f p), e + (f p - 1))) (1, 0)).1 = 1 ↔ _
+      rw [hfold.2]
+      simp only [true_and, List.mem_finRange, forall_const]
+      unfold MaskedBankConflictFreeC MaskedPhaseConflictFreeC
+      constructor
+      · intro h p k1 k2 j1 j2 ha1 ha2 hbank
+        have hp1 := h p
+        dsimp only [f] at hp1
+        rw [phaseStoreMaxWay_eq_one_iff, warpPhaseBanksC_eq_map,
+            nodup_map_of_inj (warpActivePairsC_nodup w compacts mask p)] at hp1
+        have h1 : (k1, j1) ∈ warpActivePairsC w compacts mask p := (warpActivePairsC_mem w compacts mask p _).mpr ha1
+        have h2 : (k2, j2) ∈ warpActivePairsC w compacts mask p := (warpActivePairsC_mem w compacts mask p _).mpr ha2
+        have heq := hp1 (k1, j1) h1 (k2, j2) h2 (Fin.ext hbank)
+        cases heq
+        exact ⟨rfl, rfl⟩
+      · intro h p
+        dsimp only [f]
+        rw [phaseStoreMaxWay_eq_one_iff, warpPhaseBanksC_eq_map,
+            nodup_map_of_inj (warpActivePairsC_nodup w compacts mask p)]
+        intro kj1 h1 kj2 h2 hbk
+        have ha1 := (warpActivePairsC_mem w compacts mask p kj1).mp h1
+        have ha2 := (warpActivePairsC_mem w compacts mask p kj2).mp h2
+        rcases h p kj1.1 kj2.1 kj1.2 kj2.2 ha1 ha2 (congrArg Fin.val hbk) with ⟨hk, hj⟩
+        exact Prod.ext hk hj
 
 /-- **End-to-End Fast-Checker Refinement Theorem (NVIDIA SMEM):**
     The `O(lanes × words)` runtime evaluator `fastMaskedBankStats` returns `isConflictFree = true`
@@ -1704,74 +2147,42 @@ private theorem warpPhaseBanks_eq_map (w : AccessWidth) (mask : Nat) (addr : Fin
 theorem fastMaskedBankStats_bcf_iff (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     (addr : Fin 32 → Nat) :
     (fastMaskedBankStats kind w mask addr).1 = true ↔
-      MaskedBankConflictFree kind w mask addr := by
-  cases kind with
-  | load | store =>
-      unfold fastMaskedBankStats
-      dsimp only
-      rw [beq_iff_eq]
-      let f : Fin w.numPhases → Nat := fun p =>
-        phaseLoadMaxWay 32 (warpPhaseEntries w mask addr p)
-      have hfge : ∀ p ∈ List.finRange w.numPhases, f p ≥ 1 := fun p _ =>
-        phaseLoadMaxWay_ge_one 32 _
-      have hfold := foldl_max_ge_one f (List.finRange w.numPhases) 1 0 (Nat.le_refl 1) hfge
-      change ((List.finRange w.numPhases).foldl (fun (m, e) p => (max m (f p), e + (f p - 1))) (1, 0)).1 = 1 ↔ _
-      rw [hfold.2]
-      simp only [true_and, List.mem_finRange, forall_const]
-      unfold MaskedBankConflictFree MaskedPhaseConflictFree
-      constructor
-      · intro h p k1 k2 j1 j2 ha1 ha2 hbank
-        have hp1 := h p
-        dsimp only [f] at hp1
-        rw [phaseLoadMaxWay_eq_one_iff] at hp1
-        have he1 : (⟨bankOf (addr (w.phaseLane p k1)) j1.val, Nat.mod_lt _ (by decide)⟩,
-                    wordAddr (addr (w.phaseLane p k1)) j1.val) ∈ warpPhaseEntries w mask addr p :=
-          (warpPhaseEntries_mem w mask addr p _).mpr ⟨k1, j1, ha1, rfl, rfl⟩
-        have he2 : (⟨bankOf (addr (w.phaseLane p k2)) j2.val, Nat.mod_lt _ (by decide)⟩,
-                    wordAddr (addr (w.phaseLane p k2)) j2.val) ∈ warpPhaseEntries w mask addr p :=
-          (warpPhaseEntries_mem w mask addr p _).mpr ⟨k2, j2, ha2, rfl, rfl⟩
-        exact hp1 _ he1 _ he2 (Fin.ext hbank)
-      · intro h p
-        dsimp only [f]
-        rw [phaseLoadMaxWay_eq_one_iff]
-        intro e1 he1 e2 he2 hbk
-        rcases (warpPhaseEntries_mem w mask addr p e1).mp he1 with ⟨k1, j1, ha1, hb1, hw1⟩
-        rcases (warpPhaseEntries_mem w mask addr p e2).mp he2 with ⟨k2, j2, ha2, hb2, hw2⟩
-        rw [hw1, hw2]
-        exact h p k1 k2 j1 j2 ha1 ha2 (by rw [← hb1, ← hb2, hbk])
-  | atomic =>
-      unfold fastMaskedBankStats
-      dsimp only
-      rw [beq_iff_eq]
-      let f : Fin w.numPhases → Nat := fun p =>
-        phaseStoreMaxWay 32 ((warpPhaseEntries w mask addr p).map Prod.fst)
-      have hfge : ∀ p ∈ List.finRange w.numPhases, f p ≥ 1 := fun p _ =>
-        phaseStoreMaxWay_ge_one 32 _
-      have hfold := foldl_max_ge_one f (List.finRange w.numPhases) 1 0 (Nat.le_refl 1) hfge
-      change ((List.finRange w.numPhases).foldl (fun (m, e) p => (max m (f p), e + (f p - 1))) (1, 0)).1 = 1 ↔ _
-      rw [hfold.2]
-      simp only [true_and, List.mem_finRange, forall_const]
-      unfold MaskedBankConflictFree MaskedPhaseConflictFree
-      constructor
-      · intro h p k1 k2 j1 j2 ha1 ha2 hbank
-        have hp1 := h p
-        dsimp only [f] at hp1
-        rw [phaseStoreMaxWay_eq_one_iff, warpPhaseBanks_eq_map,
-            nodup_map_of_inj (warpActivePairs_nodup w mask p)] at hp1
-        have h1 : (k1, j1) ∈ warpActivePairs w mask p := (warpActivePairs_mem w mask p _).mpr ha1
-        have h2 : (k2, j2) ∈ warpActivePairs w mask p := (warpActivePairs_mem w mask p _).mpr ha2
-        have heq := hp1 (k1, j1) h1 (k2, j2) h2 (Fin.ext hbank)
-        cases heq
-        exact ⟨rfl, rfl⟩
-      · intro h p
-        dsimp only [f]
-        rw [phaseStoreMaxWay_eq_one_iff, warpPhaseBanks_eq_map,
-            nodup_map_of_inj (warpActivePairs_nodup w mask p)]
-        intro kj1 h1 kj2 h2 hbk
-        have ha1 := (warpActivePairs_mem w mask p kj1).mp h1
-        have ha2 := (warpActivePairs_mem w mask p kj2).mp h2
-        rcases h p kj1.1 kj2.1 kj1.2 kj2.2 ha1 ha2 (congrArg Fin.val hbk) with ⟨hk, hj⟩
-        exact Prod.ext hk hj
+      MaskedBankConflictFree kind w mask addr :=
+  fastMaskedBankStatsC_bcf_iff kind w (w.loadCompacts kind mask) mask addr
+
+/-- **Compacted Fast-Checker Refinement Theorem:**
+    `fastCompactedBankConflictFree` returns `true` iff `CompactedBankConflictFree` holds. -/
+theorem fastCompactedBankConflictFree_iff (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addr : Fin 32 → Nat) :
+    fastCompactedBankConflictFree kind w mask addr = true ↔
+      CompactedBankConflictFree kind w mask addr :=
+  fastMaskedBankStatsC_bcf_iff kind w (w.canCompact kind) mask addr
+
+/-- **Hopper (`sm_90a`) Sparse-Mask LSU Compaction Separation Theorem (Silicon-Validated on H100):**
+    Demonstrates the non-monotonicity and load/store asymmetry of Hopper's warp-wide 4-lane-quad
+    sparse-mask phase compaction (matching 544/544 physical H100 `ncu` kernels):
+    1. Contiguous `ld.shared.b128 [l*16]` is conflict-free under the full warp (`0xFFFFFFFF`).
+    2. Contiguous `st.shared.b128 [l*16]` under sparse mask `0x11111111` (1 lane/quad) is conflict-free.
+    3. Contiguous `ld.shared.b128 [l*16]` under sparse mask `0x11111111` CONFLICTS with `2` excess
+       replay wavefronts (`c3` on H100) because `allQuadsLe2 0x11111111 = true` merges quarter-warps
+       into half-warp phases (`lanes 0, 8` and `16, 24` collide on banks `0..3`).
+    4. Contiguous `ld.shared.b64 [l*8]` is conflict-free under `0xFFFFFFFF` and as a sparse store
+       under `0x55555555`, yet CONFLICTS with `1` excess replay wavefront as a sparse load under
+       `0x55555555` (`allQuadsLe2 0x55555555 = true` merges half-warps into a single 32-lane phase).
+    5. The compaction gate is strictly warp-wide: `0xb5c04623` (H100 Seed-2 case 174, where HW0 has
+       all quads `≤ 2` active lanes but HW1 quad 7 has `3` active lanes) disables compaction across
+       BOTH half-warps (`allQuadsLe2 0xb5c04623 = false`). -/
+theorem hopper_sparse_load_compaction_separation :
+    MaskedBankConflictFree .load .b128 fullWarpMask32 (fun l => l.val * 16) ∧
+    MaskedBankConflictFree .store .b128 0x11111111 (fun l => l.val * 16) ∧
+    ¬ MaskedBankConflictFree .load .b128 0x11111111 (fun l => l.val * 16) ∧
+    (fastMaskedBankStats .load .b128 0x11111111 (fun l => l.val * 16)).2.2 = 2 ∧
+    MaskedBankConflictFree .load .b64 fullWarpMask32 (fun l => l.val * 8) ∧
+    MaskedBankConflictFree .store .b64 0x55555555 (fun l => l.val * 8) ∧
+    ¬ MaskedBankConflictFree .load .b64 0x55555555 (fun l => l.val * 8) ∧
+    (fastMaskedBankStats .load .b64 0x55555555 (fun l => l.val * 8)).2.2 = 1 ∧
+    allQuadsLe2 0xb5c04623 = false := by
+  decide
 
 /-- Executable universal `∀ k : Nat` certificate helper (4B-aligned stride, checks `k ∈ 0..31`). -/
 theorem maskedBankConflictFree_affine_forall_k_of_check32 (kind : AccessKind) (w : AccessWidth)

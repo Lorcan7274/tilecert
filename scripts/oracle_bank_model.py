@@ -68,11 +68,23 @@ def sim_hardware_banks(width: str, addrs: list[int]) -> tuple[int, int, int]:
     return (conflict_free, max_way, excess_wavefronts)
 
 
+def all_quads_le_2(mask: int) -> bool:
+    """Hopper (sm_90a) warp-wide 4-lane-quad compaction gate:
+    every 4-lane SIMT quad [4q .. 4q+3] (q = 0..7) has at most 2 active lanes."""
+    return all(((mask >> (4 * q)) & 0xF).bit_count() <= 2 for q in range(8))
+
+
 def sim_hardware_banks_masked(width: str, kind: str, mask: int, addrs: list[int]) -> tuple[int, int, int]:
     """Silicon-validated reference simulator (H100 sm_90a & B200 sm_100a NCU):
-    counts distinct 32-bit words per bank for both loads and stores under 32-bit mask."""
-    _ = kind
+    counts distinct 32-bit words per bank for loads and stores under 32-bit mask,
+    incorporating Hopper's warp-wide 4-lane-quad phase compaction for sparse
+    ld.shared.b64 (2x16 -> 1x32) and ld.shared.b128 (4x8 -> 2x16)."""
     num_phases, lanes_per_phase, words_per_lane, _ = WIDTH_SPEC[width]
+    if kind == "load" and all_quads_le_2(mask):
+        if width == "b64":
+            num_phases, lanes_per_phase = 1, 32
+        elif width == "b128":
+            num_phases, lanes_per_phase = 2, 16
     max_way = 1
     excess_wavefronts = 0
     for p in range(num_phases):
@@ -174,11 +186,25 @@ def run_bank_oracle(num_random: int = 2000, seed: int = 20261205) -> None:
         add_masked("pred_lane0", "b32", kind, 1, [0] * 32)
         add_masked("ldm_x1_inactive", "ldmatrix_x1", kind, full32, [l * 16 if l < 8 else l * 128 for l in range(32)])
         add_masked("ldm_x2_inactive", "ldmatrix_x2", kind, full32, [l * 16 if l < 16 else l * 128 for l in range(32)])
+        # Hopper sparse-mask compaction regression cases (H100 silicon 544/544)
+        add_masked("hopper_c3_b128_0x11111111", "b128", kind, 0x11111111, [l * 16 for l in range(32)])
+        add_masked("hopper_b64_0x55555555", "b64", kind, 0x55555555, [l * 8 for l in range(32)])
+        add_masked("hopper_warpwide_0xb5c04623", "b128", kind, 0xB5C04623, [l * 16 for l in range(32)])
+        add_masked("hopper_hw_boundary_0x00010001", "b128", kind, 0x00010001, [l * 16 for l in range(32)])
         for j in range(150):
             w = rng.choice(widths)
             m = rng.getrandbits(32)
             addrs = [rng.choice([0, 1, 2, 4, 8, 128, rng.randrange(0, 512)]) for _ in range(32)]
             add_masked(f"rand_masked_{j}", w, kind, m, addrs)
+        # Targeted sparse all_quads_le_2 fuzzing across b64/b128
+        sparse_quads = [q for q in range(16) if q.bit_count() <= 2]
+        for j in range(100):
+            w = rng.choice(["b64", "b128"])
+            m = 0
+            for q in range(8):
+                m |= rng.choice(sparse_quads) << (4 * q)
+            addrs = [rng.choice([0, 8, 16, 32, 64, 128, rng.randrange(0, 512, 8)]) for _ in range(32)]
+            add_masked(f"rand_sparse_quad_{j}", w, kind, m, addrs)
 
     proc = subprocess.run(
         [str(ORACLE_BIN), "batch"],

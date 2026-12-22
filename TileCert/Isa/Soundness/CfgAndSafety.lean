@@ -1115,13 +1115,17 @@ def AllPtxSitesSafe (smemLimitBytes : Nat) : PtxWarpState → List PtxInstr → 
       AllPtxSitesSafe smemLimitBytes (stepPtxInstr st ins) rest
 
 private def checkPtxSiteSafe (smemLimitBytes maxBaseBytes : Nat) (kind : AccessKind)
-    (w : AccessWidth) (off : Int) (absMask : Nat) (absAddr : AbsLaneVal 32) : Bool :=
+    (w : AccessWidth) (off : Int) (absMask? : Option Nat) (absAddr : AbsLaneVal 32) : Bool :=
+  let absMask := absMask?.getD fullWarpMask32
   if (absMask &&& fullWarpMask32) == 0 then true
   else
     match absAddr with
     | .exact va =>
         let addr := ptxSiteAddrFn va off
-        let bcfOk := isAtMostOneLane32 absMask || (fastMaskedBankStats kind w absMask addr).1
+        let bcfOk :=
+          match absMask? with
+          | some m => isAtMostOneLane32 m || (fastMaskedBankStats kind w m addr).1
+          | none   => fastCompactedBankConflictFree kind w fullWarpMask32 addr
         let bndOk := checkMaskedPtxSmemInBounds w absMask smemLimitBytes addr
         let raceOk :=
           if kind == .store then
@@ -1131,7 +1135,10 @@ private def checkPtxSiteSafe (smemLimitBytes maxBaseBytes : Nat) (kind : AccessK
     | .shifted va =>
         let addr := ptxSiteAddrFn va off
         let noWrap := (List.finRange 32).all fun l => decide (addr l < 2 ^ 31)
-        let bcfOk := isAtMostOneLane32 absMask || (fastMaskedBankStats kind w absMask addr).1
+        let bcfOk :=
+          match absMask? with
+          | some m => isAtMostOneLane32 m || (fastMaskedBankStats kind w m addr).1
+          | none   => fastCompactedBankConflictFree kind w fullWarpMask32 addr
         let bndOk :=
           decide (maxBaseBytes < 2 ^ 31) &&
           (List.finRange 32).all fun l =>
@@ -1155,28 +1162,50 @@ private def ptxSiteSafeGoal (smemLimitBytes : Nat) (kind : AccessKind) (w : Acce
   | none => True
 
 private theorem checkPtxSiteSafe_sound (smemLimitBytes maxBaseBytes : Nat) (kind : AccessKind)
-    (w : AccessWidth) (off : Int) (dynMask absMask : Nat) (absAddr : AbsLaneVal 32)
+    (w : AccessWidth) (off : Int) (dynMask : Nat) (absMask? : Option Nat) (absAddr : AbsLaneVal 32)
     (dynAddr : Option LaneVec32) (base : UInt32)
     (h128 : base.toNat % 128 = 0) (hbase : base.toNat < 2 ^ 31)
     (hbaseMax : base.toNat ≤ maxBaseBytes)
-    (hmaskMono : ∀ l, laneActive32 dynMask l = true → laneActive32 absMask l = true)
+    (hmaskExact : ∀ m, absMask? = some m → ∀ l : Fin 32, laneActive32 dynMask l = laneActive32 m l)
     (hop : absAddr.Concretizes base dynAddr)
-    (hhere : checkPtxSiteSafe smemLimitBytes maxBaseBytes kind w off absMask absAddr = true) :
+    (hhere : checkPtxSiteSafe smemLimitBytes maxBaseBytes kind w off absMask? absAddr = true) :
     ptxSiteSafeGoal smemLimitBytes kind w off dynMask dynAddr := by
+  have hmaskMono : ∀ l : Fin 32, laneActive32 dynMask l = true →
+      laneActive32 (absMask?.getD fullWarpMask32) l = true := by
+    intro l hl
+    cases hopt : absMask? with
+    | none => exact laneActive32_full l
+    | some m =>
+        simp only [Option.getD_some]
+        rw [← hmaskExact m hopt l]; exact hl
   unfold checkPtxSiteSafe at hhere
+  dsimp only at hhere
   unfold ptxSiteSafeGoal
   cases dynAddr with
   | none => trivial
   | some d =>
-      by_cases hemp : ((absMask &&& fullWarpMask32) == 0) = true
-      · have hone : isAtMostOneLane32 absMask = true := by
+      by_cases hemp : (((absMask?.getD fullWarpMask32) &&& fullWarpMask32) == 0) = true
+      · have hdynEmpty : ∀ l : Fin 32, laneActive32 dynMask l = false := by
+          intro l
+          cases hdl : laneActive32 dynMask l with
+          | false => rfl
+          | true =>
+              have habs := hmaskMono l hdl
+              have hz : (absMask?.getD fullWarpMask32) &&& fullWarpMask32 = 0 := beq_iff_eq.mp hemp
+              have : laneActive32 ((absMask?.getD fullWarpMask32) &&& fullWarpMask32) l = true := by
+                rw [laneActive32_and_full]; exact habs
+              rw [hz] at this; simp [laneActive32] at this
+        have hdyn0 : MaskedBankConflictFree kind w dynMask (ptxSiteAddrFn d off) :=
+          (maskedBankConflictFree_congr_mask kind w dynMask 0 _
+            (fun l => by rw [hdynEmpty l]; simp [laneActive32])).mpr
+            (maskedBankConflictFree_empty kind w _)
+        have hone : isAtMostOneLane32 (absMask?.getD fullWarpMask32) = true := by
           unfold isAtMostOneLane32; simp [hemp]
-        refine ⟨maskedBankConflictFree_mono kind w dynMask absMask _ hmaskMono
-                  (maskedBankConflictFree_of_isAtMostOneLane32 kind w absMask _ hone),
-                maskedPtxSmemInBounds_mono w dynMask absMask smemLimitBytes _ hmaskMono
-                  (maskedPtxSmemInBounds_of_emptyMask32 w absMask smemLimitBytes _ hemp),
-                fun _ => maskedWarpByteWriteRaceFree_mono w dynMask absMask _ hmaskMono
-                  (maskedWarpByteWriteRaceFree_of_isAtMostOneLane32 w absMask _ hone)⟩
+        refine ⟨hdyn0,
+                maskedPtxSmemInBounds_mono w dynMask (absMask?.getD fullWarpMask32) smemLimitBytes _ hmaskMono
+                  (maskedPtxSmemInBounds_of_emptyMask32 w (absMask?.getD fullWarpMask32) smemLimitBytes _ hemp),
+                fun _ => maskedWarpByteWriteRaceFree_mono w dynMask (absMask?.getD fullWarpMask32) _ hmaskMono
+                  (maskedWarpByteWriteRaceFree_of_isAtMostOneLane32 w (absMask?.getD fullWarpMask32) _ hone)⟩
       · simp only [hemp, Bool.false_eq_true, ite_false] at hhere
         cases absAddr with
         | top => cases hhere
@@ -1185,21 +1214,31 @@ private theorem checkPtxSiteSafe_sound (smemLimitBytes maxBaseBytes : Nat) (kind
             simp only [Bool.and_eq_true] at hhere
             rcases hhere with ⟨⟨hbcf, hbnd⟩, hrace⟩
             refine ⟨?_, ?_, ?_⟩
-            · apply maskedBankConflictFree_mono kind w dynMask absMask _ hmaskMono
-              rw [Bool.or_eq_true] at hbcf
-              rcases hbcf with hone | hfast
-              · exact maskedBankConflictFree_of_isAtMostOneLane32 kind w absMask _ hone
-              · exact (fastMaskedBankStats_bcf_iff kind w absMask _).mp hfast
-            · apply maskedPtxSmemInBounds_mono w dynMask absMask smemLimitBytes _ hmaskMono
-              exact (checkMaskedPtxSmemInBounds_eq_true_iff w absMask smemLimitBytes _).mp hbnd
+            · cases hopt : absMask? with
+              | some m =>
+                  rw [hopt] at hbcf
+                  dsimp only at hbcf
+                  rw [maskedBankConflictFree_congr_mask kind w dynMask m _ (hmaskExact m hopt)]
+                  rw [Bool.or_eq_true] at hbcf
+                  rcases hbcf with hone | hfast
+                  · exact maskedBankConflictFree_of_isAtMostOneLane32 kind w m _ hone
+                  · exact (fastMaskedBankStats_bcf_iff kind w m _).mp hfast
+              | none =>
+                  rw [hopt] at hbcf
+                  dsimp only at hbcf
+                  exact maskedBankConflictFree_of_compacted kind w dynMask fullWarpMask32 _
+                    (fun l _ => laneActive32_full l)
+                    ((fastCompactedBankConflictFree_iff kind w fullWarpMask32 _).mp hbcf)
+            · apply maskedPtxSmemInBounds_mono w dynMask (absMask?.getD fullWarpMask32) smemLimitBytes _ hmaskMono
+              exact (checkMaskedPtxSmemInBounds_eq_true_iff w (absMask?.getD fullWarpMask32) smemLimitBytes _).mp hbnd
             · intro hst
               subst hst
               have hstEq : (AccessKind.store == AccessKind.store) = true := rfl
               simp only [hstEq, ite_true, Bool.or_eq_true] at hrace
-              apply maskedWarpByteWriteRaceFree_mono w dynMask absMask _ hmaskMono
+              apply maskedWarpByteWriteRaceFree_mono w dynMask (absMask?.getD fullWarpMask32) _ hmaskMono
               rcases hrace with hone | hr
-              · exact maskedWarpByteWriteRaceFree_of_isAtMostOneLane32 w absMask _ hone
-              · exact (checkMaskedWarpByteWriteRaceFree_eq_true_iff w absMask _).mp hr
+              · exact maskedWarpByteWriteRaceFree_of_isAtMostOneLane32 w (absMask?.getD fullWarpMask32) _ hone
+              · exact (checkMaskedWarpByteWriteRaceFree_eq_true_iff w (absMask?.getD fullWarpMask32) _).mp hr
         | shifted va =>
             rw [funext hop]
             simp only [Bool.and_eq_true] at hhere
@@ -1208,12 +1247,23 @@ private theorem checkPtxSiteSafe_sound (smemLimitBytes maxBaseBytes : Nat) (kind
               simp only [List.all_eq_true, List.mem_finRange, decide_eq_true_eq, forall_const] at hnowrap
               exact hnowrap
             refine ⟨?_, ?_, ?_⟩
-            · apply maskedBankConflictFree_mono kind w dynMask absMask _ hmaskMono
-              rw [Bool.or_eq_true] at hbcf
-              rcases hbcf with hone | hfast
-              · exact maskedBankConflictFree_of_isAtMostOneLane32 kind w absMask _ hone
-              · exact (maskedBankConflictFree_ptxSite_shifted kind w absMask va off base h128 hbase hlt).mpr
-                  ((fastMaskedBankStats_bcf_iff kind w absMask _).mp hfast)
+            · cases hopt : absMask? with
+              | some m =>
+                  rw [hopt] at hbcf
+                  dsimp only at hbcf
+                  rw [maskedBankConflictFree_congr_mask kind w dynMask m _ (hmaskExact m hopt)]
+                  rw [Bool.or_eq_true] at hbcf
+                  rcases hbcf with hone | hfast
+                  · exact maskedBankConflictFree_of_isAtMostOneLane32 kind w m _ hone
+                  · exact (maskedBankConflictFree_ptxSite_shifted kind w m va off base h128 hbase hlt).mpr
+                      ((fastMaskedBankStats_bcf_iff kind w m _).mp hfast)
+              | none =>
+                  rw [hopt] at hbcf
+                  dsimp only at hbcf
+                  exact maskedBankConflictFree_of_compacted kind w dynMask fullWarpMask32 _
+                    (fun l _ => laneActive32_full l)
+                    ((compactedBankConflictFree_ptxSite_shifted kind w fullWarpMask32 va off base h128 hbase hlt).mpr
+                      ((fastCompactedBankConflictFree_iff kind w fullWarpMask32 _).mp hbcf))
             · intro l hl
               have hlAbs := hmaskMono l hl
               have hball := (List.all_eq_true.mp hbnd.2) l (List.mem_finRange l)
@@ -1224,11 +1274,11 @@ private theorem checkPtxSiteSafe_sound (smemLimitBytes maxBaseBytes : Nat) (kind
               subst hst
               have hstEq : (AccessKind.store == AccessKind.store) = true := rfl
               simp only [hstEq, ite_true, Bool.or_eq_true] at hrace
-              apply maskedWarpByteWriteRaceFree_mono w dynMask absMask _ hmaskMono
+              apply maskedWarpByteWriteRaceFree_mono w dynMask (absMask?.getD fullWarpMask32) _ hmaskMono
               rcases hrace with hone | hr
-              · exact maskedWarpByteWriteRaceFree_of_isAtMostOneLane32 w absMask _ hone
-              · exact (maskedWarpByteWriteRaceFree_ptxSite_shifted w absMask va off base hbase hlt).mpr
-                  ((checkMaskedWarpByteWriteRaceFree_eq_true_iff w absMask _).mp hr)
+              · exact maskedWarpByteWriteRaceFree_of_isAtMostOneLane32 w (absMask?.getD fullWarpMask32) _ hone
+              · exact (maskedWarpByteWriteRaceFree_ptxSite_shifted w (absMask?.getD fullWarpMask32) va off base hbase hlt).mpr
+                  ((checkMaskedWarpByteWriteRaceFree_eq_true_iff w (absMask?.getD fullWarpMask32) _).mp hr)
 
 /-- Fail-closed executable safety verifier for parsed NVPTX ASTs (`List PtxInstr`):
     verifies bank-conflict freedom + static SMEM bounds (`smemLimitBytes`) + intra-warp byte
@@ -1242,7 +1292,7 @@ def checkPtxAstSafe (smemLimitBytes : Nat) (maxBaseBytes : Nat := 0) :
         match ins with
         | .smemMem _ w kind guard addrOp off =>
             checkPtxSiteSafe smemLimitBytes maxBaseBytes kind w off
-              (st.evalGuardMask guard) (st.evalOperand addrOp)
+              (st.evalGuardMaskExact guard) (st.evalOperand addrOp)
         | _ => true
       okHere && checkPtxAstSafe smemLimitBytes maxBaseBytes (stepAbsPtxInstr st ins) rest
 
@@ -1274,7 +1324,7 @@ theorem checkPtxAstSafe_sound (smemLimitBytes : Nat) (maxBaseBytes : Nat := 0)
         | smemMem _ w kind guard addrOp off =>
             exact checkPtxSiteSafe_sound smemLimitBytes maxBaseBytes kind w off _ _ _ _ base
               (by simpa using mod_pow2_of_ge hlo halign) hbase hbaseMax
-              (abs.evalGuardMask_mono dyn base guard hrel)
+              (abs.evalGuardMaskExact_sound dyn base guard hrel)
               (abs.evalOperand_sound dyn base addrOp hrel) hhere
         | _ => trivial
       · have hbits' : (stepAbsPtxInstr abs ins).alignBits = abs.alignBits :=
@@ -1620,7 +1670,7 @@ def checkPtxCertAstSafe (smemLimitBytes : Nat) (maxBaseBytes : Nat := 0) :
         match ins with
         | .smemMem w kind guard addrOp off =>
             checkPtxSiteSafe smemLimitBytes maxBaseBytes kind w off
-              (st.evalGuardMask guard) (st.evalOperand addrOp)
+              (st.evalGuardMaskExact guard) (st.evalOperand addrOp)
         | _ => true
       okHere && checkPtxCertAstSafe smemLimitBytes maxBaseBytes (stepPtxCertAbs st ins) rest
 
@@ -1649,7 +1699,7 @@ theorem ptx_ast_safe_cert_theorem (smemLimitBytes maxBaseBytes : Nat)
         | smemMem w kind guard addrOp off =>
             exact checkPtxSiteSafe_sound smemLimitBytes maxBaseBytes kind w off _ _ _ _ base
               (by simpa using mod_pow2_of_ge hlo halign) hbase hbaseMax
-              (abs.evalGuardMask_mono nm dyn base guard hrel)
+              (abs.evalGuardMaskExact_sound nm dyn base guard hrel)
               (abs.evalOperand_sound nm dyn base addrOp hrel) hhere
         | _ => trivial
       · have hbits' : (stepPtxCertAbs abs ins).alignBits = abs.alignBits :=

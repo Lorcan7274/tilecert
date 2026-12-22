@@ -527,13 +527,23 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
                 lines := lines.push "  intro i j hi hj"
                 lines := lines.push "  bv_decide"
             | .b64 =>
-                lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b64 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
-                lines := lines.push "  intro i j wi wj hph hi hj"
-                lines := lines.push "  bv_decide"
+                if ps.accessWidth.loadCompacts ps.kind ps.activeMask then
+                  lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b64_compacted {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                  lines := lines.push "  intro i j wi wj hi hj"
+                  lines := lines.push "  bv_decide"
+                else
+                  lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b64 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                  lines := lines.push "  intro i j wi wj hph hi hj"
+                  lines := lines.push "  bv_decide"
             | .b128 =>
-                lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b128 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
-                lines := lines.push "  intro i j wi wj hph hi hj"
-                lines := lines.push "  bv_decide"
+                if ps.accessWidth.loadCompacts ps.kind ps.activeMask then
+                  lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b128_compacted {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                  lines := lines.push "  intro i j wi wj hph hi hj"
+                  lines := lines.push "  bv_decide"
+                else
+                  lines := lines.push s!"  apply maskedBankConflictFree_of_bv32_b128 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                  lines := lines.push "  intro i j wi wj hph hi hj"
+                  lines := lines.push "  bv_decide"
             | _ => pure ()
             lines := lines.push ""
             paramEmitted := paramEmitted + 1

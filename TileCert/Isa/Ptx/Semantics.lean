@@ -365,13 +365,15 @@ theorem predAnd_lane_subset (mask pm : Nat) (l : Fin 32) :
   rw [Nat.testBit_and, Bool.and_eq_true] at h
   exact h.1
 
-/-- **Predicate Narrowing Preserves Bank-Conflict-Freedom:**
-    Any bank-conflict-free warp access remains bank-conflict-free under any tighter predicate mask. -/
+/-- **Predicate Narrowing Preserves Bank-Conflict-Freedom (When Compaction State Is Preserved):**
+    Any bank-conflict-free warp access remains bank-conflict-free under any tighter predicate mask
+    that does not cross into Hopper sparse-mask load compaction. -/
 theorem predAnd_preserves_bcf (kind : AccessKind) (w : AccessWidth)
     (mask pm : Nat) (addr : Fin 32 → Nat)
+    (hcomp : w.loadCompacts kind (mask &&& pm) = w.loadCompacts kind mask)
     (hbcf : MaskedBankConflictFree kind w mask addr) :
     MaskedBankConflictFree kind w (mask &&& pm) addr :=
-  maskedBankConflictFree_mono kind w (mask &&& pm) mask addr (predAnd_lane_subset mask pm) hbcf
+  maskedBankConflictFree_mono kind w (mask &&& pm) mask addr (predAnd_lane_subset mask pm) hcomp hbcf
 
 /-- Executable per-instruction Blackwell `tcgen05` TMEM column-bounds check. -/
 def checkTmemInstrBounds (shape : TmemShape) (mult : Nat) (packing : TmemPacking)
