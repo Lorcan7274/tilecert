@@ -12,6 +12,7 @@ import TileCert.Hardware.OptimizerModel
 import TileCert.Hardware.Parametric
 import TileCert.Hardware.AmdLdsModel
 import TileCert.Hardware.LinearLayout
+import TileCert.Hardware.RewritePreservation
 import TileCert.Hardware.BoundsModel
 import TileCert.Hardware.IntRangeModel
 import TileCert.Hardware.ConsistencyModel
