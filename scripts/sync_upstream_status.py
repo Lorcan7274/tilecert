@@ -23,6 +23,7 @@ ROW_RE = re.compile(
 
 STATUS_ORDER = {
     "Merged": 0,
+    "Merged (`dev`)": 0,
     "Approved": 1,
     "Open": 2,
     "Closed": 3,
@@ -66,6 +67,12 @@ def classify_pr(pr: dict) -> str:
     if pr["merged"]:
         return "Merged"
     if pr["state"] == "CLOSED":
+        # Copybara / Phabricator / Sapling land PRs directly via commit and close the GitHub PR.
+        events = (pr.get("timelineItems") or {}).get("nodes") or []
+        for ev in events:
+            closer = (ev or {}).get("closer") or {}
+            if closer.get("__typename") == "Commit":
+                return "Merged"
         return "Closed"
     decision = pr.get("reviewDecision")
     if decision == "APPROVED":
@@ -89,7 +96,9 @@ def fetch_statuses(token: str, items: list[tuple[str, str, str, int]]) -> list[s
                 parts.append(
                     f'p{idx}: repository(owner: "{owner}", name: "{repo}") '
                     f"{{ pullRequest(number: {num}) {{ state merged reviewDecision "
-                    f"latestOpinionatedReviews(last: 20) {{ nodes {{ state }} }} }} }}"
+                    f"latestOpinionatedReviews(last: 20) {{ nodes {{ state }} }} "
+                    f"timelineItems(last: 5, itemTypes: [CLOSED_EVENT]) {{ "
+                    f"nodes {{ ... on ClosedEvent {{ closer {{ __typename }} }} }} }} }} }}"
                 )
             else:
                 parts.append(
@@ -146,6 +155,9 @@ def sync_file(path: Path) -> bool:
 
     changed = False
     for row, live in zip(parsed_rows, live_statuses):
+        # Preserve manual branch-merge annotations like `Merged (`dev`)` until PR merges to main.
+        if row["status"].startswith("Merged (") and live in ("Open", "Approved"):
+            continue
         if row["status"] != live:
             print(f"Updated {row['owner']}/{row['repo']}#{row['num']}: {row['status']} -> {live}")
             row["status"] = live
