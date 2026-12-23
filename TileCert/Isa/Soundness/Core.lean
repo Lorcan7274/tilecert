@@ -227,6 +227,179 @@ theorem naive_mod128_congruence_unsound :
     have hc := (checkMaskedBankConflictFree_eq_true_iff .load .b32 fullWarpMask32 _).mpr h
     exact absurd hc (by decide)
 
+/-! #### Unified Relational Abstraction-Preservation Theorem (NVIDIA & AMD) -/
+
+/-- Exact relational equivalence criterion for NVIDIA shared-memory bank-conflict preservation:
+    two warp address maps `addr₁, addr₂ : Fin 32 → Nat` are conflict-equivalent for width `w`
+    whenever they induce the same bank-collision relation AND the same 32-bit word-broadcast
+    relation across all lanes and word offsets. -/
+def NvidiaRelConflictEquiv (w : AccessWidth) (addr₁ addr₂ : Fin 32 → Nat) : Prop :=
+  (∀ (l₁ l₂ : Fin 32) (j₁ j₂ : Fin w.wordsPerLane),
+    bankOf (addr₁ l₁) j₁.val = bankOf (addr₁ l₂) j₂.val ↔
+      bankOf (addr₂ l₁) j₁.val = bankOf (addr₂ l₂) j₂.val) ∧
+  (∀ (l₁ l₂ : Fin 32) (j₁ j₂ : Fin w.wordsPerLane),
+    wordAddr (addr₁ l₁) j₁.val = wordAddr (addr₁ l₂) j₂.val ↔
+      wordAddr (addr₂ l₁) j₁.val = wordAddr (addr₂ l₂) j₂.val)
+
+/-- **Unified Abstraction-Preservation Theorem (NVIDIA Masked):**
+    Any address transformation satisfying `NvidiaRelConflictEquiv` preserves
+    `MaskedBankConflictFree` identically across all access kinds (`load`/`store`/`atomic`),
+    widths, and predicate masks (including Hopper `allQuadsLe2` compaction). -/
+theorem maskedBankConflictFree_iff_of_relEquiv (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr₁ addr₂ : Fin 32 → Nat)
+    (hrel : NvidiaRelConflictEquiv w addr₁ addr₂) :
+    MaskedBankConflictFree kind w mask addr₁ ↔ MaskedBankConflictFree kind w mask addr₂ := by
+  rcases hrel with ⟨hbank, hword⟩
+  cases kind with
+  | load | store =>
+      constructor
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact (hword _ _ j₁ j₂).mp (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb))
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact (hword _ _ j₁ j₂).mpr (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb))
+  | atomic =>
+      constructor
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb)
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb)
+
+/-- **Unified Abstraction-Preservation Theorem (NVIDIA Compacted):**
+    `NvidiaRelConflictEquiv` likewise preserves conservative `CompactedBankConflictFree`. -/
+theorem compactedBankConflictFree_iff_of_relEquiv (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr₁ addr₂ : Fin 32 → Nat)
+    (hrel : NvidiaRelConflictEquiv w addr₁ addr₂) :
+    CompactedBankConflictFree kind w mask addr₁ ↔ CompactedBankConflictFree kind w mask addr₂ := by
+  rcases hrel with ⟨hbank, hword⟩
+  cases kind with
+  | load | store =>
+      constructor
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact (hword _ _ j₁ j₂).mp (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb))
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact (hword _ _ j₁ j₂).mpr (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb))
+  | atomic =>
+      constructor
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb)
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb)
+
+/-- **Corollary 1 (General 4-Byte Uniform Word-Shift / Bank-Rotation Invariance):**
+    ANY lane-uniform multiple-of-4 byte shift (`shift % 4 = 0`, even when `shift % 128 ≠ 0`
+    rotates absolute bank indices!) satisfies `NvidiaRelConflictEquiv`, hence preserves both
+    `MaskedBankConflictFree` and `CompactedBankConflictFree` identically. -/
+theorem nvidiaRelConflictEquiv_add_wordAligned (w : AccessWidth) (addr : Fin 32 → Nat)
+    (shift : Nat) (halign : shift % 4 = 0) :
+    NvidiaRelConflictEquiv w (fun l => addr l + shift) addr := by
+  refine ⟨?_, ?_⟩
+  · intro l₁ l₂ j₁ j₂
+    dsimp only
+    unfold bankOf wordAddr numBanks bankWidthBytes
+    omega
+  · intro l₁ l₂ j₁ j₂
+    dsimp only
+    unfold wordAddr bankWidthBytes
+    omega
+
+theorem maskedBankConflictFree_add_wordAligned (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (shift : Nat) (halign : shift % 4 = 0) :
+    MaskedBankConflictFree kind w mask (fun l => addr l + shift) ↔
+      MaskedBankConflictFree kind w mask addr :=
+  maskedBankConflictFree_iff_of_relEquiv kind w mask _ _
+    (nvidiaRelConflictEquiv_add_wordAligned w addr shift halign)
+
+/-- **Corollary 2 (Generalized Swizzle-Window Lifting down to `W ≥ 2`):**
+    Via bank-rotation invariance (`4 ∣ 2^W`), swizzle-window aligned-base lifting holds for
+    EVERY swizzle with window `W = M + B + |S| ≥ 2` (not just `W ≥ 7`!), across all kinds
+    and predicate masks. -/
+theorem maskedBankConflictFree_swizzled_add_aligned_rel (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (sw : Swizzle) (base : Nat) (addr : Fin 32 → Nat)
+    (hwin : sw.M + sw.B + sw.S.natAbs ≥ 2)
+    (hbase : base % 2 ^ (sw.M + sw.B + sw.S.natAbs) = 0)
+    (haddr : ∀ l, addr l < 2 ^ (sw.M + sw.B + sw.S.natAbs)) :
+    MaskedBankConflictFree kind w mask (fun l => sw.applyNat (base + addr l)) ↔
+      MaskedBankConflictFree kind w mask (fun l => sw.applyNat (addr l)) := by
+  have hspan : sw.spanSize = 2 ^ (sw.M + sw.B + sw.S.natAbs) := by
+    unfold Swizzle.spanSize Swizzle.windowBits
+    simp [Nat.shiftLeft_eq]
+  have hcomm : (fun l => sw.applyNat (base + addr l)) = (fun l => sw.applyNat (addr l) + base) := by
+    funext l
+    rw [swizzle_applyNat_add_aligned sw base (addr l) (hspan ▸ hbase) (hspan ▸ haddr l), Nat.add_comm]
+  rw [hcomm]
+  have h4 : base % 4 = 0 := by
+    have hdvd : 2 ^ 2 ∣ 2 ^ (sw.M + sw.B + sw.S.natAbs) := pow2_dvd_pow2 hwin
+    exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans hdvd (Nat.dvd_of_mod_eq_zero hbase))
+  exact maskedBankConflictFree_add_wordAligned kind w mask _ base h4
+
+/-- Exact relational equivalence criterion for AMD CDNA3/CDNA4 LDS bank-conflict preservation
+    (covering both `C_base = 1` pairwise and CDNA4 `b96`/`b128` `C_base = 2` triple-word paths). -/
+def AmdRelConflictEquiv (arch : AmdGpuArch) (w : AmdLdsWidth) (addr₁ addr₂ : Fin 64 → Nat) : Prop :=
+  (∀ (l₁ l₂ : Fin 64) (j₁ j₂ : Fin w.wordsPerLane),
+    amdBankOfW arch w (addr₁ l₁) j₁.val = amdBankOfW arch w (addr₁ l₂) j₂.val ↔
+      amdBankOfW arch w (addr₂ l₁) j₁.val = amdBankOfW arch w (addr₂ l₂) j₂.val) ∧
+  (∀ (l₁ l₂ : Fin 64) (j₁ j₂ : Fin w.wordsPerLane),
+    amdWordAddr (addr₁ l₁) j₁.val = amdWordAddr (addr₁ l₂) j₂.val ↔
+      amdWordAddr (addr₂ l₁) j₁.val = amdWordAddr (addr₂ l₂) j₂.val)
+
+/-- **Unified Abstraction-Preservation Theorem (AMD CDNA3/CDNA4 Masked):**
+    `AmdRelConflictEquiv` preserves `MaskedAmdLdsConflictFree` across both CDNA3 and CDNA4
+    (including asymmetric 32-bank and 64-bank widths and `C_base = 2` triple-word conflicts). -/
+theorem maskedAmdLdsConflictFree_iff_of_relEquiv (arch : AmdGpuArch) (kind : AccessKind)
+    (w : AmdLdsWidth) (mask : Nat) (addr₁ addr₂ : Fin 64 → Nat)
+    (hrel : AmdRelConflictEquiv arch w addr₁ addr₂) :
+    MaskedAmdLdsConflictFree arch kind w mask addr₁ ↔
+      MaskedAmdLdsConflictFree arch kind w mask addr₂ := by
+  rcases hrel with ⟨hbank, hword⟩
+  cases kind with
+  | atomic =>
+      constructor
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb)
+      · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+        exact h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb)
+  | load | store =>
+      unfold MaskedAmdLdsConflictFree MaskedAmdPhaseConflictFree
+      by_cases hbase : w.baselineCycles arch = 1
+      · simp only [hbase, ↓reduceIte]
+        constructor
+        · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+          exact (hword _ _ j₁ j₂).mp (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb))
+        · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+          exact (hword _ _ j₁ j₂).mpr (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb))
+      · simp only [hbase, ↓reduceIte]
+        constructor
+        · intro h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ hb₁₂ hb₁₃
+          have h12' := (hbank _ _ j₁ j₂).mpr hb₁₂
+          have h13' := (hbank _ _ j₂ j₃).mpr hb₁₃
+          rcases h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ h12' h13' with h1 | h2 | h3
+          · exact Or.inl ((hword _ _ j₁ j₂).mp h1)
+          · exact Or.inr (Or.inl ((hword _ _ j₁ j₃).mp h2))
+          · exact Or.inr (Or.inr ((hword _ _ j₂ j₃).mp h3))
+        · intro h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ hb₁₂ hb₁₃
+          have h12' := (hbank _ _ j₁ j₂).mp hb₁₂
+          have h13' := (hbank _ _ j₂ j₃).mp hb₁₃
+          rcases h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ h12' h13' with h1 | h2 | h3
+          · exact Or.inl ((hword _ _ j₁ j₂).mpr h1)
+          · exact Or.inr (Or.inl ((hword _ _ j₁ j₃).mpr h2))
+          · exact Or.inr (Or.inr ((hword _ _ j₂ j₃).mpr h3))
+
+theorem maskedAmdLdsConflictFree_add_wordAligned (arch : AmdGpuArch) (kind : AccessKind)
+    (w : AmdLdsWidth) (mask : Nat) (addr : Fin 64 → Nat) (shift : Nat)
+    (halign : shift % 4 = 0) :
+    MaskedAmdLdsConflictFree arch kind w mask (fun l => addr l + shift) ↔
+      MaskedAmdLdsConflictFree arch kind w mask addr := by
+  apply maskedAmdLdsConflictFree_iff_of_relEquiv
+  refine ⟨?_, ?_⟩
+  · intro l₁ l₂ j₁ j₂
+    dsimp only
+    unfold amdBankOfW amdWordAddr
+    cases arch <;> cases w <;> simp only [AmdLdsWidth.effectiveBanks] <;> omega
+  · intro l₁ l₂ j₁ j₂
+    dsimp only
+    unfold amdWordAddr
+    omega
+
 /-- 32-bit wrapped 128B-aligned shift invariance under non-overflow (`addr l + shift < 2^32`). -/
 theorem maskedBankConflictFree_add_mod32_aligned128 (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (addr : Fin 32 → Nat) (shift : Nat)

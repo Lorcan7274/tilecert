@@ -636,7 +636,8 @@ $L_JOIN:
 """
     )
     cert_stale = tmp_path / "stale_cert.lean"
-    _run_lean(["audit-ptx", str(stale_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_stale)])
+    r_stale = _run_lean(["audit-ptx", str(stale_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_stale)])
+    assert r_stale.returncode == 0, r_stale.stdout + r_stale.stderr
     txt_stale = cert_stale.read_text() if cert_stale.exists() else ""
     assert "ptx_cfg_cert_theorem" not in txt_stale, txt_stale
 
@@ -665,6 +666,7 @@ $L_SKIP:
 """
     )
     cert_div = tmp_path / "div_pred_cert.lean"
-    _run_lean(["audit-ptx", str(div_pred_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_div)])
+    r_div = _run_lean(["audit-ptx", str(div_pred_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_div)])
+    assert r_div.returncode == 0, r_div.stdout + r_div.stderr
     txt_div = cert_div.read_text() if cert_div.exists() else ""
     assert "ptx_cfg_cert_theorem" not in txt_div, txt_div
