@@ -128,10 +128,11 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
         regIds := regIds'
         let some (g0, predIds') := parsePtxPredGuard? ins.pred predIds | return none
         predIds := predIds'
-        -- Under a conditional branch, force compactable loads without an explicit guard to use
-        -- an unassigned unknown predicate so `checkPtxSiteOk` checks `CompactedBankConflictFree`.
+        -- Under a conditional branch, force EVERY compactable load (even if it also carries an
+        -- explicit `@%p2` instruction guard) to use an unassigned unknown predicate so
+        -- `checkPtxSiteOk` verifies conservative `CompactedBankConflictFree` for all subsets.
         let mut g := g0
-        if hasCondBranch && w.canCompact kind && g0 == .none then
+        if hasCondBranch && w.canCompact kind then
           match unknownBranchPredId? with
           | some pid => g := PtxCertPredGuard.pos pid
           | none =>
@@ -174,7 +175,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
                 insOut := insOut.push (.invalidate dstId)
       else if op.startsWith "setp." then
         if let (some d0, some (cmpOp, sg)) := (ins.dst, parsePtxCmpOp? op) then
-          if ins.srcs.size ≥ 2 then
+          if ins.srcs.size == 2 then
             let (aOp, r1) := lowerPtxOperand ins.srcs[0]! regIds smemSyms
             let (bOp, r2) := lowerPtxOperand ins.srcs[1]! r1 smemSyms
             regIds := r2

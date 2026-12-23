@@ -516,6 +516,9 @@ def test_hopper_unknown_pred_compaction_soundness(tmp_path: Path):
     k_ld = json.loads(r_ld.stdout)["kernels"][0]
     assert k_ld["smem_sites_sliced"] == 1, k_ld
     assert k_ld["smem_sites_bank_conflicts"] == 1, k_ld
+    assert k_ld["smem_site_reports"][0]["compaction_triggered"] is True, k_ld["smem_site_reports"][0]
+    assert k_ld["smem_site_reports"][0]["has_unresolved_guard"] is True, k_ld["smem_site_reports"][0]
+    assert any("allQuadsLe2" in w for w in k_ld["warnings"]), k_ld["warnings"]
 
     # Unpredicated contiguous ld.shared.v4.u32 [lane*16] stays 100% clean:
     unpred_ld = tmp_path / "unpred_ld_b128.ptx"
@@ -636,3 +639,32 @@ $L_JOIN:
     _run_lean(["audit-ptx", str(stale_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_stale)])
     txt_stale = cert_stale.read_text() if cert_stale.exists() else ""
     assert "ptx_cfg_cert_theorem" not in txt_stale, txt_stale
+
+    # Explicitly predicated compactable load under a divergent branch must ALSO widen to
+    # CompactedBankConflictFree and refuse to emit a bogus ptx_cfg_cert_theorem on 16*l!
+    div_pred_ptx = tmp_path / "div_pred_b128.ptx"
+    div_pred_ptx.write_text(
+        """.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry k_div_pred(.param .u32 p_flag) {
+    .reg .pred %p<3>;
+    .reg .b32 %r<10>;
+    .shared .align 128 .b8 smem[1024];
+    ld.param.u32 %r0, [p_flag];
+    mov.u32 %r1, %tid.x;
+    and.b32 %r2, %r1, %r0;
+    setp.eq.u32 %p1, %r2, 0;
+    mov.pred %p2, 1;
+    shl.b32 %r5, %r1, 4;
+    @!%p1 bra $L_SKIP;
+    @%p2 ld.shared.v4.u32 {%r6, %r7, %r8, %r9}, [%r5];
+$L_SKIP:
+    ret;
+}
+"""
+    )
+    cert_div = tmp_path / "div_pred_cert.lean"
+    _run_lean(["audit-ptx", str(div_pred_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_div)])
+    txt_div = cert_div.read_text() if cert_div.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in txt_div, txt_div

@@ -52,6 +52,8 @@ private def ptxSiteToJson (s : PtxSiteResult) : String :=
     s!"\"write_race\":{s.writeRace}",
     s!"\"iv_strides\":{jsonNatList s.ivStrides}",
     s!"\"stage_mod\":{jsonOptNat s.stageMod}",
+    s!"\"has_unresolved_guard\":{s.hasUnresolvedGuard}",
+    s!"\"compaction_triggered\":{s.compactionTriggered}",
     "\"lean_verified\":true"
   ] ++ "}"
 

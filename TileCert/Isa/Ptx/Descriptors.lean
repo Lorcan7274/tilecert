@@ -68,6 +68,7 @@ structure PtxSiteResult where
   ptxasFusedWidth?      : Option AccessWidth := none
   ptxasFusedMaxWay?     : Option Nat := none
   hasUnresolvedGuard    : Bool := false
+  compactionTriggered   : Bool := false
   deriving Repr
 
 instance : Inhabited PtxSiteResult where
