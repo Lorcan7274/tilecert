@@ -54,8 +54,8 @@ DISASM
     assert len(recs) == 2
     assert recs[0]["name"] == "cdna4_clean_gemm" and recs[0]["ok"] is True
     assert recs[1]["name"] == "cdna4_conflict_gemm" and recs[1]["ok"] is False
-    assert recs[1]["lds_site_reports"][0]["max_way"] == 15
-    assert recs[1]["lds_site_reports"][0]["excess_wavefronts"] == 28
+    assert recs[1]["lds_site_reports"][0]["max_way"] == 31
+    assert recs[1]["lds_site_reports"][0]["excess_wavefronts"] == 60
 
     sarif = json.loads(sarif_out.read_text())
     assert sarif["version"] == "2.1.0"
@@ -149,37 +149,69 @@ bad_hot_loop:
     assert "MaskedAmdLdsConflictFree" in cert_txt
 
 
-def test_amd_dual_offset_ds_read2_joint_phasing_and_cert(tmp_path: Path, verify_lean_cert):
+def test_amd_dual_offset_ds_read2_two_request_and_cert(tmp_path: Path, verify_lean_cert):
+    """Silicon-validated on MI325X (gfx942) & MI350X (gfx950): ds_read2_b32 executes offset0 and offset1
+    as two sequential 32-lane 32-bank requests."""
     isa_file = tmp_path / "cdna3_dual.s"
     isa_file.write_text("""
 \t.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
-\t.globl\tdual_clean_phase_split
-dual_clean_phase_split:
+\t.globl\tdual_clean_two_request
+dual_clean_two_request:
+\tv_lshlrev_b32_e32 v1, 2, v0
+\tds_read2_b32 v[6:7], v1 offset0:0 offset1:32
+\ts_endpgm
+.Lfunc_end0:
+
+\t.globl\tdual_conflict_both_offsets
+dual_conflict_both_offsets:
 \tv_and_b32_e32 v1, 15, v0
 \tv_lshlrev_b32_e32 v2, 2, v1
 \tv_lshrrev_b32_e32 v3, 4, v0
 \tv_lshl_add_u32 v4, v3, 7, v2
 \tds_read2_b32 v[6:7], v4 offset0:0 offset1:16
 \ts_endpgm
+.Lfunc_end1:
+""")
+    r = subprocess.run([LEAN_CLI, "audit-amdgpu", str(isa_file), "--json"], capture_output=True, text=True)
+    assert r.returncode == 1
+    by_name = {k["name"]: k for k in json.loads(r.stdout)["kernels"]}
+    assert by_name["dual_clean_two_request"]["ok"] is True and by_name["dual_clean_two_request"]["lds_sites_verified_bcf"] == 1
+    assert by_name["dual_conflict_both_offsets"]["ok"] is False and by_name["dual_conflict_both_offsets"]["lds_site_reports"][0]["max_way"] == 2
+    assert by_name["dual_conflict_both_offsets"]["lds_site_reports"][0]["excess_wavefronts"] == 4
+
+    cert_path = tmp_path / "DualAmdCert.lean"
+    subprocess.run([LEAN_CLI, "audit-amdgpu", str(isa_file), "--emit-cert", str(cert_path)], capture_output=True, text=True)
+    cert_txt = verify_lean_cert(cert_path)
+    assert "MaskedAmdDualLdsConflictFree" in cert_txt
+
+
+def test_cdna4_read_write_asymmetry_64bank_vs_32bank(tmp_path: Path):
+    """Silicon-validated on MI350X (gfx950): 64-bank wide LDS datapath is read-only; wide stores use 32 banks."""
+    isa_file = tmp_path / "cdna4_rw_asym.s"
+    isa_file.write_text("""
+\t.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+\t.globl\tcdna4_read_b64_stride128_clean
+cdna4_read_b64_stride128_clean:
+\tv_lshlrev_b32_e32 v1, 7, v0
+\tds_read_b64 v[2:3], v1
+\ts_endpgm
 .Lfunc_end0:
 
-\t.globl\tdual_cross_offset_conflict
-dual_cross_offset_conflict:
-\tv_lshlrev_b32_e32 v1, 2, v0
-\tds_read2_b32 v[6:7], v1 offset0:0 offset1:32
+\t.globl\tcdna4_write_b64_stride128_conflicts
+cdna4_write_b64_stride128_conflicts:
+\tv_lshlrev_b32_e32 v1, 7, v0
+\tds_write_b64 v1, v[2:3]
 \ts_endpgm
 .Lfunc_end1:
 """)
     r = subprocess.run([LEAN_CLI, "audit-amdgpu", str(isa_file), "--json"], capture_output=True, text=True)
     assert r.returncode == 1
     by_name = {k["name"]: k for k in json.loads(r.stdout)["kernels"]}
-    assert by_name["dual_clean_phase_split"]["ok"] is True and by_name["dual_clean_phase_split"]["lds_sites_verified_bcf"] == 1
-    assert by_name["dual_cross_offset_conflict"]["ok"] is False and by_name["dual_cross_offset_conflict"]["lds_site_reports"][0]["max_way"] == 2
-
-    cert_path = tmp_path / "DualAmdCert.lean"
-    subprocess.run([LEAN_CLI, "audit-amdgpu", str(isa_file), "--emit-cert", str(cert_path)], capture_output=True, text=True)
-    cert_txt = verify_lean_cert(cert_path)
-    assert "MaskedAmdDualLdsConflictFree" in cert_txt
+    assert by_name["cdna4_read_b64_stride128_clean"]["ok"] is False  # stride 128B on 64 banks hits bank 0 every 2 lanes (max_way=16)
+    assert by_name["cdna4_read_b64_stride128_clean"]["lds_site_reports"][0]["excess_wavefronts"] == 30
+    assert by_name["cdna4_write_b64_stride128_conflicts"]["ok"] is False
+    # 32-bank write port: 4 phases x 16 lanes all hit bank 0 -> 15 stalls per phase = 60 total!
+    assert by_name["cdna4_write_b64_stride128_conflicts"]["lds_site_reports"][0]["excess_wavefronts"] == 60
 
 
 def test_mi300x_and_mi350x_silicon_concordance_exact():

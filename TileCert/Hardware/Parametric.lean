@@ -384,40 +384,43 @@ private theorem mod64_b128_pigeonhole (a b c u v w r : Nat)
     `base + l * stride` is `AmdLdsConflictFree arch w` for **all** `base stride : Nat`. -/
 theorem amd_col_stride_mod256_lift (arch : AmdGpuArch) (w : AmdLdsWidth) (base stride : Nat)
     (halign : stride % 4 = 0)
-    (hres1 : w.baselineCycles arch = 1 →
-      ∀ (p : Fin (w.numPhases arch)) (k1 k2 : Fin (w.lanesPerPhase arch)) (j1 j2 : Fin w.wordsPerLane),
-        ((w.phaseLane arch p k1).val * ((stride % 256) / 4) + j1.val) % (w.effectiveBanks arch) =
-          ((w.phaseLane arch p k2).val * ((stride % 256) / 4) + j2.val) % (w.effectiveBanks arch) →
+    (hres1 : w.baselineCyclesK arch .load = 1 →
+      ∀ (p : Fin (w.numPhasesK arch .load)) (k1 k2 : Fin (w.lanesPerPhaseK arch .load)) (j1 j2 : Fin w.wordsPerLane),
+        ((w.phaseLaneK arch .load p k1).val * ((stride % 256) / 4) + j1.val) % (w.effectiveBanksK arch .load) =
+          ((w.phaseLaneK arch .load p k2).val * ((stride % 256) / 4) + j2.val) % (w.effectiveBanksK arch .load) →
         k1 = k2 ∧ j1 = j2)
-    (hres2 : w.baselineCycles arch ≠ 1 →
-      ∀ (p : Fin (w.numPhases arch)) (k1 k2 k3 : Fin (w.lanesPerPhase arch)) (j1 j2 j3 : Fin w.wordsPerLane),
-        ((w.phaseLane arch p k1).val * ((stride % 256) / 4) + j1.val) % (w.effectiveBanks arch) =
-          ((w.phaseLane arch p k2).val * ((stride % 256) / 4) + j2.val) % (w.effectiveBanks arch) →
-        ((w.phaseLane arch p k2).val * ((stride % 256) / 4) + j2.val) % (w.effectiveBanks arch) =
-          ((w.phaseLane arch p k3).val * ((stride % 256) / 4) + j3.val) % (w.effectiveBanks arch) →
+    (hres2 : w.baselineCyclesK arch .load ≠ 1 →
+      ∀ (p : Fin (w.numPhasesK arch .load)) (k1 k2 k3 : Fin (w.lanesPerPhaseK arch .load)) (j1 j2 j3 : Fin w.wordsPerLane),
+        ((w.phaseLaneK arch .load p k1).val * ((stride % 256) / 4) + j1.val) % (w.effectiveBanksK arch .load) =
+          ((w.phaseLaneK arch .load p k2).val * ((stride % 256) / 4) + j2.val) % (w.effectiveBanksK arch .load) →
+        ((w.phaseLaneK arch .load p k2).val * ((stride % 256) / 4) + j2.val) % (w.effectiveBanksK arch .load) =
+          ((w.phaseLaneK arch .load p k3).val * ((stride % 256) / 4) + j3.val) % (w.effectiveBanksK arch .load) →
         (k1 = k2 ∧ j1 = j2) ∨ (k1 = k3 ∧ j1 = j3) ∨ (k2 = k3 ∧ j2 = j3)) :
     AmdLdsConflictFree arch w (fun l : Fin 64 => base + l.val * stride) := by
   have hs : stride = stride % 256 + 256 * (stride / 256) := by omega
   have hrmod4 : (stride % 256) % 4 = 0 := by omega
+  have heff : arch.effective .load = arch := by cases arch <;> rfl
   have hbankRed : ∀ (l : Fin 64) (j : Nat),
-      amdBankOfW arch w (base + l.val * stride) j =
-        (base / 4 + l.val * ((stride % 256) / 4) + j) % w.effectiveBanks arch := by
+      amdBankOfWK arch .load w (base + l.val * stride) j =
+        (base / 4 + l.val * ((stride % 256) / 4) + j) % w.effectiveBanksK arch .load := by
     intro l j
     have h1 := amd_col_bankOfW_add_mul256 arch w base (stride % 256) (stride / 256) l j
     rw [← hs] at h1
+    simp only [amdBankOfWK, AmdLdsWidth.effectiveBanksK, heff]
+    change amdBankOfW arch w (base + l.val * stride) j = _
     rw [h1]
     simp only [amdBankOfW, amdWordAddr]
     rw [div4_add_mul_aligned base l.val (stride % 256) hrmod4]
   intro p
   unfold AmdPhaseConflictFree MaskedAmdPhaseConflictFree
-  by_cases hbc : w.baselineCycles arch = 1
+  by_cases hbc : w.baselineCyclesK arch .load = 1
   · simp only [hbc, ↓reduceIte]
     intro k1 k2 j1 j2 _ _ hbank
     rw [hbankRed, hbankRed] at hbank
-    have hnb : w.effectiveBanks arch = 32 ∨ w.effectiveBanks arch = 64 := by
-      cases arch <;> cases w <;> simp [AmdLdsWidth.effectiveBanks]
-    have hbank' : ((w.phaseLane arch p k1).val * ((stride % 256) / 4) + j1.val) % w.effectiveBanks arch =
-        ((w.phaseLane arch p k2).val * ((stride % 256) / 4) + j2.val) % w.effectiveBanks arch := by
+    have hnb : w.effectiveBanksK arch .load = 32 ∨ w.effectiveBanksK arch .load = 64 := by
+      cases arch <;> cases w <;> simp [AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective]
+    have hbank' : ((w.phaseLaneK arch .load p k1).val * ((stride % 256) / 4) + j1.val) % w.effectiveBanksK arch .load =
+        ((w.phaseLaneK arch .load p k2).val * ((stride % 256) / 4) + j2.val) % w.effectiveBanksK arch .load := by
       rcases hnb with h32 | h64
       · rw [h32] at hbank ⊢; omega
       · rw [h64] at hbank ⊢; omega
@@ -427,15 +430,15 @@ theorem amd_col_stride_mod256_lift (arch : AmdGpuArch) (w : AmdLdsWidth) (base s
     intro k1 k2 k3 j1 j2 j3 _ _ _ hbank12 hbank23
     rw [hbankRed, hbankRed] at hbank12
     rw [hbankRed, hbankRed] at hbank23
-    have hnb : w.effectiveBanks arch = 32 ∨ w.effectiveBanks arch = 64 := by
-      cases arch <;> cases w <;> simp [AmdLdsWidth.effectiveBanks]
-    have h12' : ((w.phaseLane arch p k1).val * ((stride % 256) / 4) + j1.val) % w.effectiveBanks arch =
-        ((w.phaseLane arch p k2).val * ((stride % 256) / 4) + j2.val) % w.effectiveBanks arch := by
+    have hnb : w.effectiveBanksK arch .load = 32 ∨ w.effectiveBanksK arch .load = 64 := by
+      cases arch <;> cases w <;> simp [AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective]
+    have h12' : ((w.phaseLaneK arch .load p k1).val * ((stride % 256) / 4) + j1.val) % w.effectiveBanksK arch .load =
+        ((w.phaseLaneK arch .load p k2).val * ((stride % 256) / 4) + j2.val) % w.effectiveBanksK arch .load := by
       rcases hnb with h32 | h64
       · rw [h32] at hbank12 ⊢; omega
       · rw [h64] at hbank12 ⊢; omega
-    have h23' : ((w.phaseLane arch p k2).val * ((stride % 256) / 4) + j2.val) % w.effectiveBanks arch =
-        ((w.phaseLane arch p k3).val * ((stride % 256) / 4) + j3.val) % w.effectiveBanks arch := by
+    have h23' : ((w.phaseLaneK arch .load p k2).val * ((stride % 256) / 4) + j2.val) % w.effectiveBanksK arch .load =
+        ((w.phaseLaneK arch .load p k3).val * ((stride % 256) / 4) + j3.val) % w.effectiveBanksK arch .load := by
       rcases hnb with h32 | h64
       · rw [h32] at hbank23 ⊢; omega
       · rw [h64] at hbank23 ⊢; omega
@@ -452,7 +455,7 @@ theorem amd_cdna3_col_stride_b32_bcf (base stride : Nat) (hmod : stride % 8 = 4)
   · intro _ p k1 k2 j1 j2 hbank
     have hj1 : j1.val = 0 := by have := j1.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
     have hj2 : j2.val = 0 := by have := j2.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
-    simp only [AmdLdsWidth.phaseLane, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanks, hj1, hj2, Nat.add_zero] at hbank
+    simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, hj1, hj2, Nat.add_zero] at hbank
     rw [Nat.add_mul, Nat.add_mul] at hbank
     have hp1 : (p.val * 32 * ((stride % 256) / 4)) % 32 = 0 := by
       have hm : p.val * 32 * ((stride % 256) / 4) = 32 * (p.val * ((stride % 256) / 4)) := by ac_rfl
@@ -469,7 +472,7 @@ theorem amd_cdna3_col_stride_b64_bcf (base stride : Nat) (hmod : stride % 16 = 8
     AmdLdsConflictFree .cdna3 .b64 (fun l : Fin 64 => base + l.val * stride) := by
   apply amd_col_stride_mod256_lift .cdna3 .b64 base stride (by omega)
   · intro _ p k1 k2 j1 j2 hbank
-    simp only [AmdLdsWidth.phaseLane, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanks] at hbank
+    simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at hbank
     rw [Nat.add_mul, Nat.add_mul] at hbank
     have h2 : (stride % 256) / 4 = 2 * (((stride % 256) / 4) / 2) := by omega
     have hp16 : (p.val * 16 * ((stride % 256) / 4)) % 32 = 0 := by
@@ -492,32 +495,46 @@ theorem amd_cdna3_col_stride_b64_bcf (base stride : Nat) (hmod : stride % 16 = 8
   · intro hne; exact absurd rfl hne
 
 /-- **Universal AMD CDNA3 `b128` Column-Stride Theorem (`∀ base stride : Nat`):**
-    Any odd multiple of 16 bytes (`stride % 32 = 16`) is conflict-free on CDNA3 (`gfx942`). -/
+    Any odd multiple of 16 bytes (`stride % 32 = 16`) is conflict-free on CDNA3 (`gfx942`),
+    including under CDNA3's 4×16 interleaved `ds_read_b128` scheduling (`C_base = 2`). -/
 theorem amd_cdna3_col_stride_b128_bcf (base stride : Nat) (hmod : stride % 32 = 16) :
     AmdLdsConflictFree .cdna3 .b128 (fun l : Fin 64 => base + l.val * stride) := by
   apply amd_col_stride_mod256_lift .cdna3 .b128 base stride (by omega)
-  · intro _ p k1 k2 j1 j2 hbank
-    simp only [AmdLdsWidth.phaseLane, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanks] at hbank
-    rw [Nat.add_mul, Nat.add_mul] at hbank
-    have h4 : (stride % 256) / 4 = 4 * (((stride % 256) / 4) / 4) := by omega
-    have hp8 : (p.val * 8 * ((stride % 256) / 4)) % 32 = 0 := by
-      have hm : p.val * 8 * ((stride % 256) / 4) = 32 * (p.val * (((stride % 256) / 4) / 4)) := by
-        rw [congrArg (p.val * 8 * ·) h4]
-        calc p.val * 8 * (4 * (((stride % 256) / 4) / 4))
-            = (8 * 4) * (p.val * (((stride % 256) / 4) / 4)) := by ac_rfl
-          _ = 32 * (p.val * (((stride % 256) / 4) / 4)) := rfl
-      omega
-    have hk' : (k1.val * (((stride % 256) / 4) % 32) + j1.val) % 32 =
-        (k2.val * (((stride % 256) / 4) % 32) + j2.val) % 32 := by
-      have h1 : (k1.val * ((stride % 256) / 4)) % 32 = (k1.val * (((stride % 256) / 4) % 32)) % 32 := by
-        rw [Nat.mul_mod, Nat.mul_mod k1.val (((stride % 256) / 4) % 32), Nat.mod_mod]
-      have h2m : (k2.val * ((stride % 256) / 4)) % 32 = (k2.val * (((stride % 256) / 4) % 32)) % 32 := by
-        rw [Nat.mul_mod, Nat.mul_mod k2.val (((stride % 256) / 4) % 32), Nat.mod_mod]
-      omega
-    obtain ⟨hk, hj⟩ := mod32_b128_inj k1.val k2.val j1.val j2.val (((stride % 256) / 4) % 32)
-      k1.isLt k2.isLt j1.isLt j2.isLt (Nat.mod_lt _ (by decide)) (by omega) hk'
-    exact ⟨Fin.ext hk, Fin.ext hj⟩
-  · intro hne; exact absurd rfl hne
+  · intro h1; simp [AmdLdsWidth.baselineCyclesK] at h1
+  · intro _ p k1 k2 k3 j1 j2 j3 h12 h23
+    have hpair : ∀ (a b : Fin 16) (ja jb : Fin 4),
+        a.val / 8 = b.val / 8 →
+        (((p.val / 2) * 32 + (p.val % 2) * 8 + (a.val / 8) * 16 + (a.val % 8)) * ((stride % 256) / 4) + ja.val) % 32 =
+        (((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16 + (b.val % 8)) * ((stride % 256) / 4) + jb.val) % 32 →
+        a = b ∧ ja = jb := by
+      intro a b ja jb hgrp hb
+      rw [hgrp] at hb
+      have hmulA : ((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16 + a.val % 8) * ((stride % 256) / 4) =
+          ((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16) * ((stride % 256) / 4) +
+          (a.val % 8) * ((stride % 256) / 4) := Nat.add_mul _ _ _
+      have hmulB : ((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16 + b.val % 8) * ((stride % 256) / 4) =
+          ((p.val / 2) * 32 + (p.val % 2) * 8 + (b.val / 8) * 16) * ((stride % 256) / 4) +
+          (b.val % 8) * ((stride % 256) / 4) := Nat.add_mul _ _ _
+      rw [hmulA, hmulB] at hb
+      have hk' : ((a.val % 8) * (((stride % 256) / 4) % 32) + ja.val) % 32 =
+                 ((b.val % 8) * (((stride % 256) / 4) % 32) + jb.val) % 32 := by
+        have h1m : ((a.val % 8) * ((stride % 256) / 4)) % 32 = ((a.val % 8) * (((stride % 256) / 4) % 32)) % 32 := by
+          rw [Nat.mul_mod, Nat.mul_mod (a.val % 8) (((stride % 256) / 4) % 32), Nat.mod_mod]
+        have h2m : ((b.val % 8) * ((stride % 256) / 4)) % 32 = ((b.val % 8) * (((stride % 256) / 4) % 32)) % 32 := by
+          rw [Nat.mul_mod, Nat.mul_mod (b.val % 8) (((stride % 256) / 4) % 32), Nat.mod_mod]
+        omega
+      obtain ⟨hmod8, hj⟩ := mod32_b128_inj (a.val % 8) (b.val % 8) ja.val jb.val (((stride % 256) / 4) % 32)
+        (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide)) ja.isLt jb.isLt (Nat.mod_lt _ (by decide)) (by omega) hk'
+      exact ⟨Fin.ext (by omega), Fin.ext hj⟩
+    simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at h12 h23
+    have hk1 : k1.val < 16 := k1.isLt
+    have hk2 : k2.val < 16 := k2.isLt
+    have hk3 : k3.val < 16 := k3.isLt
+    by_cases h12g : k1.val / 8 = k2.val / 8
+    · exact Or.inl (hpair k1 k2 j1 j2 h12g h12)
+    · by_cases h13g : k1.val / 8 = k3.val / 8
+      · exact Or.inr (Or.inl (hpair k1 k3 j1 j3 h13g (h12.trans h23)))
+      · exact Or.inr (Or.inr (hpair k2 k3 j2 j3 (by omega) h23))
 
 /-- **Universal AMD CDNA4 `b32` Column-Stride Theorem (`∀ base stride : Nat`):**
     Any odd multiple of 4 bytes (`stride % 8 = 4`) is conflict-free on CDNA4 (`gfx950`, 32-bank path). -/
@@ -527,7 +544,7 @@ theorem amd_cdna4_col_stride_b32_bcf (base stride : Nat) (hmod : stride % 8 = 4)
   · intro _ p k1 k2 j1 j2 hbank
     have hj1 : j1.val = 0 := by have := j1.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
     have hj2 : j2.val = 0 := by have := j2.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
-    simp only [AmdLdsWidth.phaseLane, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanks, hj1, hj2, Nat.add_zero] at hbank
+    simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, hj1, hj2, Nat.add_zero] at hbank
     rw [Nat.add_mul, Nat.add_mul] at hbank
     have hp1 : (p.val * 32 * ((stride % 256) / 4)) % 32 = 0 := by
       have hm : p.val * 32 * ((stride % 256) / 4) = 32 * (p.val * ((stride % 256) / 4)) := by ac_rfl
@@ -544,7 +561,7 @@ theorem amd_cdna4_col_stride_b64_bcf (base stride : Nat) (hmod : stride % 16 = 8
     AmdLdsConflictFree .cdna4 .b64 (fun l : Fin 64 => base + l.val * stride) := by
   apply amd_col_stride_mod256_lift .cdna4 .b64 base stride (by omega)
   · intro _ p k1 k2 j1 j2 hbank
-    simp only [AmdLdsWidth.phaseLane, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanks] at hbank
+    simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at hbank
     rw [Nat.add_mul, Nat.add_mul] at hbank
     have h2 : (stride % 256) / 4 = 2 * (((stride % 256) / 4) / 2) := by omega
     have hp32 : (p.val * 32 * ((stride % 256) / 4)) % 64 = 0 := by
@@ -567,9 +584,9 @@ theorem amd_cdna4_col_stride_b64_bcf (base stride : Nat) (hmod : stride % 16 = 8
 theorem amd_cdna4_col_stride_b128_bcf (base stride : Nat) (hmod : stride % 32 = 16) :
     AmdLdsConflictFree .cdna4 .b128 (fun l : Fin 64 => base + l.val * stride) := by
   apply amd_col_stride_mod256_lift .cdna4 .b128 base stride (by omega)
-  · intro h1; simp [AmdLdsWidth.baselineCycles] at h1
+  · intro h1; simp [AmdLdsWidth.baselineCyclesK, AmdLdsWidth.baselineCycles, AmdGpuArch.effective] at h1
   · intro _ p k1 k2 k3 j1 j2 j3 h12 h23
-    simp only [AmdLdsWidth.phaseLane, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanks] at h12 h23
+    simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at h12 h23
     rw [Nat.add_mul, Nat.add_mul] at h12
     rw [Nat.add_mul, Nat.add_mul] at h23
     have h4 : (stride % 256) / 4 = 4 * (((stride % 256) / 4) / 4) := by omega
@@ -800,7 +817,7 @@ theorem amd_cdna4_swizzle_b128_forall_logRowB (logRowB : Nat) (hge : logRowB ≥
     omega
   · intro p
     unfold AmdPhaseConflictFree MaskedAmdPhaseConflictFree
-    have hbc : AmdLdsWidth.b128.baselineCycles .cdna4 ≠ 1 := by decide
+    have hbc : AmdLdsWidth.b128.baselineCyclesK .cdna4 .load ≠ 1 := by decide
     simp only [hbc, ↓reduceIte]
     intro k1 k2 k3 j1 j2 j3 _ _ _ h12 h23
     have hpow : 2 ^ logRowB = 256 * 2 ^ (logRowB - 8) := by
@@ -808,27 +825,27 @@ theorem amd_cdna4_swizzle_b128_forall_logRowB (logRowB : Nat) (hge : logRowB ≥
       calc 2 ^ logRowB = 2 ^ (8 + (logRowB - 8)) := congrArg (2 ^ ·) h8
         _ = 2 ^ 8 * 2 ^ (logRowB - 8) := Nat.pow_add 2 8 (logRowB - 8)
         _ = 256 * 2 ^ (logRowB - 8) := rfl
-    have he1 := swizzle_applyNat_col_pow2 4 4 logRowB (AmdLdsWidth.b128.phaseLane .cdna4 p k1).val (by omega)
-    have he2 := swizzle_applyNat_col_pow2 4 4 logRowB (AmdLdsWidth.b128.phaseLane .cdna4 p k2).val (by omega)
-    have he3 := swizzle_applyNat_col_pow2 4 4 logRowB (AmdLdsWidth.b128.phaseLane .cdna4 p k3).val (by omega)
+    have he1 := swizzle_applyNat_col_pow2 4 4 logRowB (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val (by omega)
+    have he2 := swizzle_applyNat_col_pow2 4 4 logRowB (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val (by omega)
+    have he3 := swizzle_applyNat_col_pow2 4 4 logRowB (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k3).val (by omega)
     rw [he1, he2] at h12
     rw [he2, he3] at h23
     rw [he1, he2, he3]
-    have hl1 : (AmdLdsWidth.b128.phaseLane .cdna4 p k1).val % 16 = k1.val % 16 := by
-      simp only [AmdLdsWidth.phaseLane, AmdLdsWidth.lanesPerPhase]; omega
-    have hl2 : (AmdLdsWidth.b128.phaseLane .cdna4 p k2).val % 16 = k2.val % 16 := by
-      simp only [AmdLdsWidth.phaseLane, AmdLdsWidth.lanesPerPhase]; omega
-    have hl3 : (AmdLdsWidth.b128.phaseLane .cdna4 p k3).val % 16 = k3.val % 16 := by
-      simp only [AmdLdsWidth.phaseLane, AmdLdsWidth.lanesPerPhase]; omega
+    have hl1 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val % 16 = k1.val % 16 := by
+      simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdGpuArch.effective]; omega
+    have hl2 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val % 16 = k2.val % 16 := by
+      simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdGpuArch.effective]; omega
+    have hl3 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k3).val % 16 = k3.val % 16 := by
+      simp only [AmdLdsWidth.phaseLaneK, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdGpuArch.effective]; omega
     rw [hl1, hl2] at h12
     rw [hl2, hl3] at h23
-    simp only [amdBankOfW, amdWordAddr, AmdLdsWidth.effectiveBanks] at h12 h23
-    have hmul1 : (AmdLdsWidth.b128.phaseLane .cdna4 p k1).val * 2 ^ logRowB =
-        256 * ((AmdLdsWidth.b128.phaseLane .cdna4 p k1).val * 2 ^ (logRowB - 8)) := by rw [hpow]; ac_rfl
-    have hmul2 : (AmdLdsWidth.b128.phaseLane .cdna4 p k2).val * 2 ^ logRowB =
-        256 * ((AmdLdsWidth.b128.phaseLane .cdna4 p k2).val * 2 ^ (logRowB - 8)) := by rw [hpow]; ac_rfl
-    have hmul3 : (AmdLdsWidth.b128.phaseLane .cdna4 p k3).val * 2 ^ logRowB =
-        256 * ((AmdLdsWidth.b128.phaseLane .cdna4 p k3).val * 2 ^ (logRowB - 8)) := by rw [hpow]; ac_rfl
+    simp only [amdBankOfWK, amdWordAddr, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] at h12 h23
+    have hmul1 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val * 2 ^ logRowB =
+        256 * ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k1).val * 2 ^ (logRowB - 8)) := by rw [hpow]; ac_rfl
+    have hmul2 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val * 2 ^ logRowB =
+        256 * ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k2).val * 2 ^ (logRowB - 8)) := by rw [hpow]; ac_rfl
+    have hmul3 : (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k3).val * 2 ^ logRowB =
+        256 * ((AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k3).val * 2 ^ (logRowB - 8)) := by rw [hpow]; ac_rfl
     rw [hmul1, hmul2] at h12
     rw [hmul2, hmul3] at h23
     have hk1 : k1.val < 32 := k1.isLt
@@ -1425,8 +1442,11 @@ private def fastAmdBcfGo (nb bc lpp wpl : Nat) (addr : Nat → Nat) : Nat → Bo
 
 /-- Kernel-fast AMD CDNA3/CDNA4 LDS bank-conflict-freedom checker (zero `Vector.set`). -/
 def fastAmdBcf (arch : AmdGpuArch) (w : AmdLdsWidth) (addr : Nat → Nat) : Bool :=
-  fastAmdBcfGo (w.effectiveBanks arch) (w.baselineCycles arch)
-    (w.lanesPerPhase arch) w.wordsPerLane addr (w.numPhases arch)
+  match w with
+  | .b128 => false  -- Use `fastMaskedAmdLdsStats` for sub-group broadcast-scoped `ds_read_b128`
+  | _ =>
+      fastAmdBcfGo (w.effectiveBanks arch) (w.baselineCycles arch)
+        (w.lanesPerPhase arch) w.wordsPerLane addr (w.numPhases arch)
 
 private theorem fastAmdBcfGo_sound (nb bc lpp wpl : Nat) (addr : Nat → Nat) :
     ∀ n, fastAmdBcfGo nb bc lpp wpl addr n = true →
@@ -1448,41 +1468,67 @@ private theorem fastAmdBcfGo_sound (nb bc lpp wpl : Nat) (addr : Nat → Nat) :
 theorem fastAmdBcf_sound (arch : AmdGpuArch) (w : AmdLdsWidth) (addr : Nat → Nat)
     (h : fastAmdBcf arch w addr = true) :
     AmdLdsConflictFree arch w (fun l : Fin 64 => addr l.val) := by
+  have hwne : w ≠ .b128 := by intro hw; rw [hw] at h; simp [fastAmdBcf] at h
+  have hnb : w.effectiveBanksK arch .load = w.effectiveBanks arch := by cases arch <;> cases w <;> rfl
+  have hbc : w.baselineCyclesK arch .load = w.baselineCycles arch := by
+    cases arch <;> cases w <;> first | rfl | exact absurd rfl hwne
+  have hlpp : w.lanesPerPhaseK arch .load = w.lanesPerPhase arch := by
+    cases arch <;> cases w <;> first | rfl | exact absurd rfl hwne
+  have hnph : w.numPhasesK arch .load = w.numPhases arch := by
+    cases arch <;> cases w <;> first | rfl | exact absurd rfl hwne
+  have hbg0 : ∀ k, amdBroadcastGroup arch .load w k = 0 := by
+    intro k; cases arch <;> cases w <;> first | rfl | exact absurd rfl hwne
+  have hpl : ∀ (p : Fin (w.numPhasesK arch .load)) (k : Fin (w.lanesPerPhaseK arch .load)),
+      (w.phaseLaneK arch .load p k).val = p.val * w.lanesPerPhase arch + k.val := by
+    intro p k
+    cases arch <;> cases w <;>
+      first | exact absurd rfl hwne | rfl
+  have hgo : fastAmdBcfGo (w.effectiveBanks arch) (w.baselineCycles arch)
+      (w.lanesPerPhase arch) w.wordsPerLane addr (w.numPhases arch) = true := by
+    cases w <;> first | exact absurd rfl hwne | exact h
   intro p
   unfold AmdPhaseConflictFree MaskedAmdPhaseConflictFree
   have hphase := fastAmdBcfGo_sound (w.effectiveBanks arch) (w.baselineCycles arch)
-    (w.lanesPerPhase arch) w.wordsPerLane addr (w.numPhases arch) h p.val p.isLt
-  by_cases hbc1 : w.baselineCycles arch = 1
-  · simp only [hbc1, ↓reduceIte, beq_self_eq_true] at hphase ⊢
+    (w.lanesPerPhase arch) w.wordsPerLane addr (w.numPhases arch) hgo p.val (hnph ▸ p.isLt)
+  by_cases hbc1 : w.baselineCyclesK arch .load = 1
+  · simp only [hbc1, ↓reduceIte]
+    have hbc1' : (w.baselineCycles arch == 1) = true := by rw [← hbc]; exact beq_iff_eq.mpr hbc1
+    simp only [hbc1', ↓reduceIte] at hphase
     intro k1 k2 j1 j2 _ _ hbk
     have hpair := fastEntriesBc1_sound _ hphase
-    have hm1 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k1.val j1.val k1.isLt j1.isLt
-    have hm2 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k2.val j2.val k2.isLt j2.isLt
-    have hl1 : (w.phaseLane arch p k1).val = p.val * w.lanesPerPhase arch + k1.val := rfl
-    have hl2 : (w.phaseLane arch p k2).val = p.val * w.lanesPerPhase arch + k2.val := rfl
+    have hm1 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k1.val j1.val (by have := k1.isLt; omega) j1.isLt
+    have hm2 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k2.val j2.val (by have := k2.isLt; omega) j2.isLt
+    have hl1 := hpl p k1
+    have hl2 := hpl p k2
     have hbk' : (addr (p.val * w.lanesPerPhase arch + k1.val) / 4 + j1.val) % w.effectiveBanks arch =
                 (addr (p.val * w.lanesPerPhase arch + k2.val) / 4 + j2.val) % w.effectiveBanks arch := by
-      simpa [amdBankOfW, amdWordAddr, hl1, hl2] using hbk
+      simpa [amdBankOfWK, amdWordAddr, hnb, hl1, hl2] using hbk
     have hwa := hpair _ hm1 _ hm2 hbk'
-    simpa [amdWordAddr, hl1, hl2] using hwa
-  · have hbcB : (w.baselineCycles arch == 1) = false := by simp [hbc1]
-    simp only [hbc1, hbcB, Bool.false_eq_true, ↓reduceIte] at hphase ⊢
+    unfold amdWordKey amdWordAddr
+    rw [hbg0, hbg0, hl1, hl2]
+    omega
+  · have hbcB : (w.baselineCycles arch == 1) = false := by
+      rw [← hbc]; exact beq_eq_false_iff_ne.mpr hbc1
+    simp only [hbc1, ↓reduceIte]
+    simp only [hbcB, Bool.false_eq_true, ↓reduceIte] at hphase
     intro k1 k2 k3 j1 j2 j3 _ _ _ h12 h23
     have htri := fastEntriesBc2_sound _ hphase
-    have hm1 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k1.val j1.val k1.isLt j1.isLt
-    have hm2 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k2.val j2.val k2.isLt j2.isLt
-    have hm3 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k3.val j3.val k3.isLt j3.isLt
-    have hl1 : (w.phaseLane arch p k1).val = p.val * w.lanesPerPhase arch + k1.val := rfl
-    have hl2 : (w.phaseLane arch p k2).val = p.val * w.lanesPerPhase arch + k2.val := rfl
-    have hl3 : (w.phaseLane arch p k3).val = p.val * w.lanesPerPhase arch + k3.val := rfl
+    have hm1 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k1.val j1.val (by have := k1.isLt; omega) j1.isLt
+    have hm2 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k2.val j2.val (by have := k2.isLt; omega) j2.isLt
+    have hm3 := mem_fastPhaseEntriesNat (w.effectiveBanks arch) (w.lanesPerPhase arch) w.wordsPerLane p.val addr k3.val j3.val (by have := k3.isLt; omega) j3.isLt
+    have hl1 := hpl p k1
+    have hl2 := hpl p k2
+    have hl3 := hpl p k3
     have h12' : (addr (p.val * w.lanesPerPhase arch + k1.val) / 4 + j1.val) % w.effectiveBanks arch =
                 (addr (p.val * w.lanesPerPhase arch + k2.val) / 4 + j2.val) % w.effectiveBanks arch := by
-      simpa [amdBankOfW, amdWordAddr, hl1, hl2] using h12
+      simpa [amdBankOfWK, amdWordAddr, hnb, hl1, hl2] using h12
     have h23' : (addr (p.val * w.lanesPerPhase arch + k2.val) / 4 + j2.val) % w.effectiveBanks arch =
                 (addr (p.val * w.lanesPerPhase arch + k3.val) / 4 + j3.val) % w.effectiveBanks arch := by
-      simpa [amdBankOfW, amdWordAddr, hl2, hl3] using h23
-    have hwa := htri _ hm1 _ hm2 _ hm3 h12' h23'
-    simpa [amdWordAddr, hl1, hl2, hl3] using hwa
+      simpa [amdBankOfWK, amdWordAddr, hnb, hl2, hl3] using h23
+    rcases htri _ hm1 _ hm2 _ hm3 h12' h23' with hwa | hwa | hwa
+    · left; unfold amdWordKey amdWordAddr; rw [hbg0, hbg0, hl1, hl2]; omega
+    · right; left; unfold amdWordKey amdWordAddr; rw [hbg0, hbg0, hl1, hl3]; omega
+    · right; right; unfold amdWordKey amdWordAddr; rw [hbg0, hbg0, hl2, hl3]; omega
 
 /-- Check whether a swizzled address map `sw.applyNat (addr l)` is conflict-free on `arch`/`w`.
     Uses the soundness-proved `fastNvBcf`/`fastAmdBcf` fast path (~20× faster under `decide`),
@@ -2909,8 +2955,8 @@ theorem maskedBankConflictFree_of_bv32_b128_compacted (kind : AccessKind) (hk : 
 
 /-- Exact `BitVec 32` bridge for AMD CDNA3/CDNA4 `b8`/`b16`/`b32` (2 half-waves × 32 lanes × 1 word, 32 banks). -/
 theorem maskedAmdLdsConflictFree_of_bv32_w1 (arch : AmdGpuArch) (kind : AccessKind) (hk : kind ≠ .atomic)
-    (w : AmdLdsWidth) (hw_w : w.wordsPerLane = 1) (hw_b : w.baselineCycles arch = 1)
-    (hw_l : w.lanesPerPhase arch = 32) (hw_bk : w.effectiveBanks arch = 32)
+    (w : AmdLdsWidth) (hw_w : w.wordsPerLane = 1) (hw_b : w.baselineCyclesK arch kind = 1)
+    (hw_l : w.lanesPerPhaseK arch kind = 32) (hw_bk : w.effectiveBanksK arch kind = 32)
     (mask : Nat) (bvAddr : BitVec 32 → BitVec 32)
     (hbv : ∀ (i j : BitVec 6),
       (i >>> 5#6) = (j >>> 5#6) →
@@ -2920,14 +2966,22 @@ theorem maskedAmdLdsConflictFree_of_bv32_w1 (arch : AmdGpuArch) (kind : AccessKi
       let aJ := bvAddr (j.zeroExtend 32) >>> 2#32
       aI = aJ ∨ (aI &&& 31#32) ≠ (aJ &&& 31#32)) :
     MaskedAmdLdsConflictFree arch kind w mask (fun l => (bvAddr (BitVec.ofNat 32 l.val)).toNat) := by
+  have hnb128 : w ≠ .b128 := by intro hw; rw [hw] at hw_w; simp [AmdLdsWidth.wordsPerLane] at hw_w
+  have hbg0 : ∀ k, amdBroadcastGroup arch kind w k = 0 := by
+    intro k; cases arch <;> cases kind <;> cases w <;> first | rfl | exact absurd rfl hnb128
+  have hplEq : ∀ (ph : Fin (w.numPhasesK arch kind)) (k : Fin (w.lanesPerPhaseK arch kind)),
+      (w.phaseLaneK arch kind ph k).val = ph.val * 32 + k.val := by
+    intro ph k
+    cases arch <;> cases kind <;> cases w <;>
+      first | exact absurd rfl hnb128 | (simp only [AmdLdsWidth.phaseLaneK, hw_l] at *; try rfl)
   intro ph
   cases kind with
   | atomic => exact absurd rfl hk
-  | load | store =>
+  | load =>
     simp only [MaskedAmdPhaseConflictFree, hw_b, ↓reduceIte]
     intro k1 k2 j1 j2 ha1 ha2 hbank
-    let l1 := w.phaseLane arch ph k1
-    let l2 := w.phaseLane arch ph k2
+    let l1 := w.phaseLaneK arch .load ph k1
+    let l2 := w.phaseLaneK arch .load ph k2
     have hj1 : j1.val = 0 := by omega
     have hj2 : j2.val = 0 := by omega
     let i1 : BitVec 6 := BitVec.ofNat 6 l1.val
@@ -2938,10 +2992,8 @@ theorem maskedAmdLdsConflictFree_of_bv32_w1 (arch : AmdGpuArch) (kind : AccessKi
     have hi2_64 : i2.zeroExtend 64 = BitVec.ofNat 64 l2.val := bv_zeroExtend_ofNat 6 64 l2.val l2.isLt (by omega)
     have hk1' : k1.val < 32 := hw_l ▸ k1.isLt
     have hk2' : k2.val < 32 := hw_l ▸ k2.isLt
-    have hl1eq : l1.val = ph.val * 32 + k1.val :=
-      congrArg (fun x => ph.val * x + k1.val) hw_l
-    have hl2eq : l2.val = ph.val * 32 + k2.val :=
-      congrArg (fun x => ph.val * x + k2.val) hw_l
+    have hl1eq : l1.val = ph.val * 32 + k1.val := hplEq ph k1
+    have hl2eq : l2.val = ph.val * 32 + k2.val := hplEq ph k2
     have hph : (i1 >>> 5#6) = (i2 >>> 5#6) := by
       show (BitVec.ofNat 6 l1.val >>> 5#6) = (BitVec.ofNat 6 l2.val >>> 5#6)
       rw [hl1eq, hl2eq]
@@ -2953,15 +3005,54 @@ theorem maskedAmdLdsConflictFree_of_bv32_w1 (arch : AmdGpuArch) (kind : AccessKi
     have hres := hbv i1 i2 hph hm1 hm2
     rw [hi1_32, hi2_32] at hres
     rcases hres with heq | hne
-    · simp only [amdWordAddr, hj1, hj2, Nat.add_zero]
-      have := congrArg BitVec.toNat heq
-      rw [bv32_shr2_toNat, bv32_shr2_toNat] at this
-      exact this
+    · simp only [amdWordKey, amdWordAddr, hbg0, hj1, hj2, Nat.add_zero]
+      have hnat := congrArg BitVec.toNat heq
+      rw [bv32_shr2_toNat, bv32_shr2_toNat] at hnat
+      dsimp only [l1, l2] at hnat
+      rw [hnat]
     · exfalso
       apply hne
       apply BitVec.eq_of_toNat_eq
       rw [bv32_and_31_toNat, bv32_and_31_toNat, bv32_shr2_toNat, bv32_shr2_toNat]
-      simpa [amdBankOfW, amdWordAddr, hj1, hj2, hw_bk] using hbank
+      simpa [amdBankOfWK, amdWordAddr, hj1, hj2, hw_bk] using hbank
+  | store =>
+    simp only [MaskedAmdPhaseConflictFree, hw_b, ↓reduceIte]
+    intro k1 k2 j1 j2 ha1 ha2 hbank
+    let l1 := w.phaseLaneK arch .store ph k1
+    let l2 := w.phaseLaneK arch .store ph k2
+    have hj1 : j1.val = 0 := by omega
+    have hj2 : j2.val = 0 := by omega
+    let i1 : BitVec 6 := BitVec.ofNat 6 l1.val
+    let i2 : BitVec 6 := BitVec.ofNat 6 l2.val
+    have hi1_32 : i1.zeroExtend 32 = BitVec.ofNat 32 l1.val := bv_zeroExtend_ofNat 6 32 l1.val l1.isLt (by omega)
+    have hi2_32 : i2.zeroExtend 32 = BitVec.ofNat 32 l2.val := bv_zeroExtend_ofNat 6 32 l2.val l2.isLt (by omega)
+    have hi1_64 : i1.zeroExtend 64 = BitVec.ofNat 64 l1.val := bv_zeroExtend_ofNat 6 64 l1.val l1.isLt (by omega)
+    have hi2_64 : i2.zeroExtend 64 = BitVec.ofNat 64 l2.val := bv_zeroExtend_ofNat 6 64 l2.val l2.isLt (by omega)
+    have hk1' : k1.val < 32 := hw_l ▸ k1.isLt
+    have hk2' : k2.val < 32 := hw_l ▸ k2.isLt
+    have hl1eq : l1.val = ph.val * 32 + k1.val := hplEq ph k1
+    have hl2eq : l2.val = ph.val * 32 + k2.val := hplEq ph k2
+    have hph : (i1 >>> 5#6) = (i2 >>> 5#6) := by
+      show (BitVec.ofNat 6 l1.val >>> 5#6) = (BitVec.ofNat 6 l2.val >>> 5#6)
+      rw [hl1eq, hl2eq]
+      exact bv_phase_eq 6 5 ph.val k1.val k2.val (by omega) hk1' hk2' (hl1eq ▸ l1.isLt) (hl2eq ▸ l2.isLt)
+    have hm1 : ((BitVec.ofNat 64 mask >>> i1.zeroExtend 64) &&& 1#64) = 1#64 := by
+      rw [hi1_64]; exact bv_mask_bit_of_testBit 64 mask l1.val (by omega) l1.isLt ha1
+    have hm2 : ((BitVec.ofNat 64 mask >>> i2.zeroExtend 64) &&& 1#64) = 1#64 := by
+      rw [hi2_64]; exact bv_mask_bit_of_testBit 64 mask l2.val (by omega) l2.isLt ha2
+    have hres := hbv i1 i2 hph hm1 hm2
+    rw [hi1_32, hi2_32] at hres
+    rcases hres with heq | hne
+    · simp only [amdWordKey, amdWordAddr, hbg0, hj1, hj2, Nat.add_zero]
+      have hnat := congrArg BitVec.toNat heq
+      rw [bv32_shr2_toNat, bv32_shr2_toNat] at hnat
+      dsimp only [l1, l2] at hnat
+      rw [hnat]
+    · exfalso
+      apply hne
+      apply BitVec.eq_of_toNat_eq
+      rw [bv32_and_31_toNat, bv32_and_31_toNat, bv32_shr2_toNat, bv32_shr2_toNat]
+      simpa [amdBankOfWK, amdWordAddr, hj1, hj2, hw_bk] using hbank
 
 /-- Exact `BitVec 32` bridge for AMD CDNA3 `b8`/`b16`/`b32` (2 half-waves × 32 lanes × 1 word, 32 banks). -/
 abbrev maskedAmdLdsConflictFree_of_bv32_cdna3_w1 := maskedAmdLdsConflictFree_of_bv32_w1 .cdna3
@@ -2969,8 +3060,8 @@ abbrev maskedAmdLdsConflictFree_of_bv32_cdna3_w1 := maskedAmdLdsConflictFree_of_
 /-- Exact `BitVec 32` bridge for AMD CDNA4 `b8`/`b16`/`b32` (2 half-waves × 32 lanes × 1 word, 32 banks). -/
 abbrev maskedAmdLdsConflictFree_of_bv32_cdna4_w1 := maskedAmdLdsConflictFree_of_bv32_w1 .cdna4
 
-/-- Exact `BitVec 32` bridge for AMD CDNA4 `b64` (2 half-waves × 32 lanes × 2 words, 64 banks). -/
-theorem maskedAmdLdsConflictFree_of_bv32_cdna4_b64 (kind : AccessKind) (hk : kind ≠ .atomic)
+/-- Exact `BitVec 32` bridge for AMD CDNA4 `ds_read_b64` (2 half-waves × 32 lanes × 2 words, 64-bank read port). -/
+theorem maskedAmdLdsConflictFree_of_bv32_cdna4_b64
     (mask : Nat) (bvAddr : BitVec 32 → BitVec 32)
     (hbv : ∀ (i j : BitVec 6) (wi wj : BitVec 1),
       (i >>> 5#6) = (j >>> 5#6) →
@@ -2979,43 +3070,42 @@ theorem maskedAmdLdsConflictFree_of_bv32_cdna4_b64 (kind : AccessKind) (hk : kin
       let aI := (bvAddr (i.zeroExtend 32) >>> 2#32) + wi.zeroExtend 32
       let aJ := (bvAddr (j.zeroExtend 32) >>> 2#32) + wj.zeroExtend 32
       aI = aJ ∨ (aI &&& 63#32) ≠ (aJ &&& 63#32)) :
-    MaskedAmdLdsConflictFree .cdna4 kind .b64 mask (fun l => (bvAddr (BitVec.ofNat 32 l.val)).toNat) := by
+    MaskedAmdLdsConflictFree .cdna4 .load .b64 mask (fun l => (bvAddr (BitVec.ofNat 32 l.val)).toNat) := by
   intro ph
-  cases kind with
-  | atomic => exact absurd rfl hk
-  | load | store =>
-    simp only [MaskedAmdPhaseConflictFree, AmdLdsWidth.baselineCycles, ↓reduceIte]
-    intro k1 k2 j1 j2 ha1 ha2 hbank
-    let l1 := AmdLdsWidth.b64.phaseLane .cdna4 ph k1
-    let l2 := AmdLdsWidth.b64.phaseLane .cdna4 ph k2
-    let i1 : BitVec 6 := BitVec.ofNat 6 l1.val
-    let i2 : BitVec 6 := BitVec.ofNat 6 l2.val
-    let w1 : BitVec 1 := BitVec.ofNat 1 j1.val
-    let w2 : BitVec 1 := BitVec.ofNat 1 j2.val
-    have hi1_32 : i1.zeroExtend 32 = BitVec.ofNat 32 l1.val := bv_zeroExtend_ofNat 6 32 l1.val l1.isLt (by omega)
-    have hi2_32 : i2.zeroExtend 32 = BitVec.ofNat 32 l2.val := bv_zeroExtend_ofNat 6 32 l2.val l2.isLt (by omega)
-    have hi1_64 : i1.zeroExtend 64 = BitVec.ofNat 64 l1.val := bv_zeroExtend_ofNat 6 64 l1.val l1.isLt (by omega)
-    have hi2_64 : i2.zeroExtend 64 = BitVec.ofNat 64 l2.val := bv_zeroExtend_ofNat 6 64 l2.val l2.isLt (by omega)
-    have hw1 : w1.zeroExtend 32 = BitVec.ofNat 32 j1.val := bv_zeroExtend_ofNat 1 32 j1.val j1.isLt (by omega)
-    have hw2 : w2.zeroExtend 32 = BitVec.ofNat 32 j2.val := bv_zeroExtend_ofNat 1 32 j2.val j2.isLt (by omega)
-    have hph : (i1 >>> 5#6) = (i2 >>> 5#6) :=
-      bv_phase_eq 6 5 ph.val k1.val k2.val (by omega) k1.isLt k2.isLt l1.isLt l2.isLt
-    have hm1 : ((BitVec.ofNat 64 mask >>> i1.zeroExtend 64) &&& 1#64) = 1#64 := by
-      rw [hi1_64]; exact bv_mask_bit_of_testBit 64 mask l1.val (by omega) l1.isLt ha1
-    have hm2 : ((BitVec.ofNat 64 mask >>> i2.zeroExtend 64) &&& 1#64) = 1#64 := by
-      rw [hi2_64]; exact bv_mask_bit_of_testBit 64 mask l2.val (by omega) l2.isLt ha2
-    have hres := hbv i1 i2 w1 w2 hph hm1 hm2
-    rw [hi1_32, hi2_32, hw1, hw2] at hres
-    have hj1lt : j1.val < 4 := by have := j1.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
-    have hj2lt : j2.val < 4 := by have := j2.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
-    rcases hres with heq | hne
-    · have := congrArg BitVec.toNat heq
-      rw [bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt] at this
-      exact this
-    · exfalso
-      apply hne
-      apply BitVec.eq_of_toNat_eq
-      rw [bv32_and_63_toNat, bv32_and_63_toNat, bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt]
-      simpa [amdBankOfW, amdWordAddr, AmdLdsWidth.effectiveBanks] using hbank
+  simp only [MaskedAmdPhaseConflictFree, AmdLdsWidth.baselineCyclesK, AmdLdsWidth.baselineCycles, ↓reduceIte]
+  intro k1 k2 j1 j2 ha1 ha2 hbank
+  let l1 := AmdLdsWidth.b64.phaseLaneK .cdna4 .load ph k1
+  let l2 := AmdLdsWidth.b64.phaseLaneK .cdna4 .load ph k2
+  let i1 : BitVec 6 := BitVec.ofNat 6 l1.val
+  let i2 : BitVec 6 := BitVec.ofNat 6 l2.val
+  let w1 : BitVec 1 := BitVec.ofNat 1 j1.val
+  let w2 : BitVec 1 := BitVec.ofNat 1 j2.val
+  have hi1_32 : i1.zeroExtend 32 = BitVec.ofNat 32 l1.val := bv_zeroExtend_ofNat 6 32 l1.val l1.isLt (by omega)
+  have hi2_32 : i2.zeroExtend 32 = BitVec.ofNat 32 l2.val := bv_zeroExtend_ofNat 6 32 l2.val l2.isLt (by omega)
+  have hi1_64 : i1.zeroExtend 64 = BitVec.ofNat 64 l1.val := bv_zeroExtend_ofNat 6 64 l1.val l1.isLt (by omega)
+  have hi2_64 : i2.zeroExtend 64 = BitVec.ofNat 64 l2.val := bv_zeroExtend_ofNat 6 64 l2.val l2.isLt (by omega)
+  have hw1 : w1.zeroExtend 32 = BitVec.ofNat 32 j1.val := bv_zeroExtend_ofNat 1 32 j1.val j1.isLt (by omega)
+  have hw2 : w2.zeroExtend 32 = BitVec.ofNat 32 j2.val := bv_zeroExtend_ofNat 1 32 j2.val j2.isLt (by omega)
+  have hph : (i1 >>> 5#6) = (i2 >>> 5#6) :=
+    bv_phase_eq 6 5 ph.val k1.val k2.val (by omega) k1.isLt k2.isLt l1.isLt l2.isLt
+  have hm1 : ((BitVec.ofNat 64 mask >>> i1.zeroExtend 64) &&& 1#64) = 1#64 := by
+    rw [hi1_64]; exact bv_mask_bit_of_testBit 64 mask l1.val (by omega) l1.isLt ha1
+  have hm2 : ((BitVec.ofNat 64 mask >>> i2.zeroExtend 64) &&& 1#64) = 1#64 := by
+    rw [hi2_64]; exact bv_mask_bit_of_testBit 64 mask l2.val (by omega) l2.isLt ha2
+  have hres := hbv i1 i2 w1 w2 hph hm1 hm2
+  rw [hi1_32, hi2_32, hw1, hw2] at hres
+  have hj1lt : j1.val < 4 := by have := j1.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
+  have hj2lt : j2.val < 4 := by have := j2.isLt; simp [AmdLdsWidth.wordsPerLane] at this; omega
+  rcases hres with heq | hne
+  · unfold amdWordKey amdBroadcastGroup amdWordAddr; dsimp only
+    have hnat := congrArg BitVec.toNat heq
+    rw [bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt] at hnat
+    dsimp only [l1, l2] at hnat
+    rw [hnat]
+  · exfalso
+    apply hne
+    apply BitVec.eq_of_toNat_eq
+    rw [bv32_and_63_toNat, bv32_and_63_toNat, bv32_shr2_add_toNat _ _ hj1lt, bv32_shr2_add_toNat _ _ hj2lt]
+    simpa [amdBankOfWK, amdWordAddr, AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] using hbank
 
 end TileCert.Hardware

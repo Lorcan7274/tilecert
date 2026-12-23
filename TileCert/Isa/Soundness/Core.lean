@@ -333,24 +333,39 @@ theorem maskedBankConflictFree_swizzled_add_aligned_rel (kind : AccessKind) (w :
   exact maskedBankConflictFree_add_wordAligned kind w mask _ base h4
 
 /-- Exact relational equivalence criterion for AMD CDNA3/CDNA4 LDS bank-conflict preservation
-    (covering both `C_base = 1` pairwise and CDNA4 `b96`/`b128` `C_base = 2` triple-word paths). -/
-def AmdRelConflictEquiv (arch : AmdGpuArch) (w : AmdLdsWidth) (addr₁ addr₂ : Fin 64 → Nat) : Prop :=
+    (covering both `C_base = 1` pairwise, CDNA3/CDNA4 `b128` `C_base = 2` triple-word paths,
+    and CDNA4 read-only 64-bank datapath asymmetry). -/
+def AmdRelConflictEquiv (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (addr₁ addr₂ : Fin 64 → Nat) : Prop :=
   (∀ (l₁ l₂ : Fin 64) (j₁ j₂ : Fin w.wordsPerLane),
-    amdBankOfW arch w (addr₁ l₁) j₁.val = amdBankOfW arch w (addr₁ l₂) j₂.val ↔
-      amdBankOfW arch w (addr₂ l₁) j₁.val = amdBankOfW arch w (addr₂ l₂) j₂.val) ∧
+    amdBankOfWK arch kind w (addr₁ l₁) j₁.val = amdBankOfWK arch kind w (addr₁ l₂) j₂.val ↔
+      amdBankOfWK arch kind w (addr₂ l₁) j₁.val = amdBankOfWK arch kind w (addr₂ l₂) j₂.val) ∧
   (∀ (l₁ l₂ : Fin 64) (j₁ j₂ : Fin w.wordsPerLane),
     amdWordAddr (addr₁ l₁) j₁.val = amdWordAddr (addr₁ l₂) j₂.val ↔
       amdWordAddr (addr₂ l₁) j₁.val = amdWordAddr (addr₂ l₂) j₂.val)
 
 /-- **Unified Abstraction-Preservation Theorem (AMD CDNA3/CDNA4 Masked):**
     `AmdRelConflictEquiv` preserves `MaskedAmdLdsConflictFree` across both CDNA3 and CDNA4
-    (including asymmetric 32-bank and 64-bank widths and `C_base = 2` triple-word conflicts). -/
+    (including asymmetric 32-bank and 64-bank read/write paths and `C_base = 2` triple-word paths). -/
 theorem maskedAmdLdsConflictFree_iff_of_relEquiv (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (addr₁ addr₂ : Fin 64 → Nat)
-    (hrel : AmdRelConflictEquiv arch w addr₁ addr₂) :
+    (hrel : AmdRelConflictEquiv arch kind w addr₁ addr₂) :
     MaskedAmdLdsConflictFree arch kind w mask addr₁ ↔
       MaskedAmdLdsConflictFree arch kind w mask addr₂ := by
   rcases hrel with ⟨hbank, hword⟩
+  have hkey : ∀ (l₁ l₂ : Fin 64) (k₁ k₂ : Fin (w.lanesPerPhaseK arch kind)) (j₁ j₂ : Fin w.wordsPerLane),
+      amdWordKey arch kind w (addr₁ l₁) k₁.val j₁.val = amdWordKey arch kind w (addr₁ l₂) k₂.val j₂.val ↔
+        amdWordKey arch kind w (addr₂ l₁) k₁.val j₁.val = amdWordKey arch kind w (addr₂ l₂) k₂.val j₂.val := by
+    intro l₁ l₂ k₁ k₂ j₁ j₂
+    have hbg1 : amdBroadcastGroup arch kind w k₁.val < 2 := by
+      cases arch <;> cases kind <;> cases w <;>
+        (have := k₁.isLt; simp only [amdBroadcastGroup, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdGpuArch.effective] at *; omega)
+    have hbg2 : amdBroadcastGroup arch kind w k₂.val < 2 := by
+      cases arch <;> cases kind <;> cases w <;>
+        (have := k₂.isLt; simp only [amdBroadcastGroup, AmdLdsWidth.lanesPerPhaseK, AmdLdsWidth.lanesPerPhase, AmdGpuArch.effective] at *; omega)
+    have hw := hword l₁ l₂ j₁ j₂
+    unfold amdWordKey
+    omega
   cases kind with
   | atomic =>
       constructor
@@ -358,31 +373,56 @@ theorem maskedAmdLdsConflictFree_iff_of_relEquiv (arch : AmdGpuArch) (kind : Acc
         exact h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb)
       · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
         exact h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb)
-  | load | store =>
+  | load =>
       unfold MaskedAmdLdsConflictFree MaskedAmdPhaseConflictFree
-      by_cases hbase : w.baselineCycles arch = 1
+      by_cases hbase : w.baselineCyclesK arch .load = 1
       · simp only [hbase, ↓reduceIte]
         constructor
         · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
-          exact (hword _ _ j₁ j₂).mp (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb))
+          exact (hkey _ _ k₁ k₂ j₁ j₂).mp (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb))
         · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
-          exact (hword _ _ j₁ j₂).mpr (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb))
+          exact (hkey _ _ k₁ k₂ j₁ j₂).mpr (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb))
       · simp only [hbase, ↓reduceIte]
         constructor
         · intro h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ hb₁₂ hb₁₃
           have h12' := (hbank _ _ j₁ j₂).mpr hb₁₂
           have h13' := (hbank _ _ j₂ j₃).mpr hb₁₃
           rcases h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ h12' h13' with h1 | h2 | h3
-          · exact Or.inl ((hword _ _ j₁ j₂).mp h1)
-          · exact Or.inr (Or.inl ((hword _ _ j₁ j₃).mp h2))
-          · exact Or.inr (Or.inr ((hword _ _ j₂ j₃).mp h3))
+          · exact Or.inl ((hkey _ _ k₁ k₂ j₁ j₂).mp h1)
+          · exact Or.inr (Or.inl ((hkey _ _ k₁ k₃ j₁ j₃).mp h2))
+          · exact Or.inr (Or.inr ((hkey _ _ k₂ k₃ j₂ j₃).mp h3))
         · intro h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ hb₁₂ hb₁₃
           have h12' := (hbank _ _ j₁ j₂).mp hb₁₂
           have h13' := (hbank _ _ j₂ j₃).mp hb₁₃
           rcases h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ h12' h13' with h1 | h2 | h3
-          · exact Or.inl ((hword _ _ j₁ j₂).mpr h1)
-          · exact Or.inr (Or.inl ((hword _ _ j₁ j₃).mpr h2))
-          · exact Or.inr (Or.inr ((hword _ _ j₂ j₃).mpr h3))
+          · exact Or.inl ((hkey _ _ k₁ k₂ j₁ j₂).mpr h1)
+          · exact Or.inr (Or.inl ((hkey _ _ k₁ k₃ j₁ j₃).mpr h2))
+          · exact Or.inr (Or.inr ((hkey _ _ k₂ k₃ j₂ j₃).mpr h3))
+  | store =>
+      unfold MaskedAmdLdsConflictFree MaskedAmdPhaseConflictFree
+      by_cases hbase : w.baselineCyclesK arch .store = 1
+      · simp only [hbase, ↓reduceIte]
+        constructor
+        · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+          exact (hkey _ _ k₁ k₂ j₁ j₂).mp (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mpr hb))
+        · intro h p k₁ k₂ j₁ j₂ ha₁ ha₂ hb
+          exact (hkey _ _ k₁ k₂ j₁ j₂).mpr (h p k₁ k₂ j₁ j₂ ha₁ ha₂ ((hbank _ _ j₁ j₂).mp hb))
+      · simp only [hbase, ↓reduceIte]
+        constructor
+        · intro h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ hb₁₂ hb₁₃
+          have h12' := (hbank _ _ j₁ j₂).mpr hb₁₂
+          have h13' := (hbank _ _ j₂ j₃).mpr hb₁₃
+          rcases h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ h12' h13' with h1 | h2 | h3
+          · exact Or.inl ((hkey _ _ k₁ k₂ j₁ j₂).mp h1)
+          · exact Or.inr (Or.inl ((hkey _ _ k₁ k₃ j₁ j₃).mp h2))
+          · exact Or.inr (Or.inr ((hkey _ _ k₂ k₃ j₂ j₃).mp h3))
+        · intro h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ hb₁₂ hb₁₃
+          have h12' := (hbank _ _ j₁ j₂).mp hb₁₂
+          have h13' := (hbank _ _ j₂ j₃).mp hb₁₃
+          rcases h p k₁ k₂ k₃ j₁ j₂ j₃ ha₁ ha₂ ha₃ h12' h13' with h1 | h2 | h3
+          · exact Or.inl ((hkey _ _ k₁ k₂ j₁ j₂).mpr h1)
+          · exact Or.inr (Or.inl ((hkey _ _ k₁ k₃ j₁ j₃).mpr h2))
+          · exact Or.inr (Or.inr ((hkey _ _ k₂ k₃ j₂ j₃).mpr h3))
 
 theorem maskedAmdLdsConflictFree_add_wordAligned (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (addr : Fin 64 → Nat) (shift : Nat)
@@ -393,8 +433,9 @@ theorem maskedAmdLdsConflictFree_add_wordAligned (arch : AmdGpuArch) (kind : Acc
   refine ⟨?_, ?_⟩
   · intro l₁ l₂ j₁ j₂
     dsimp only
-    unfold amdBankOfW amdWordAddr
-    cases arch <;> cases w <;> simp only [AmdLdsWidth.effectiveBanks] <;> omega
+    unfold amdBankOfWK amdWordAddr
+    cases arch <;> cases kind <;> cases w <;>
+      simp only [AmdLdsWidth.effectiveBanksK, AmdLdsWidth.effectiveBanks, AmdGpuArch.effective] <;> omega
   · intro l₁ l₂ j₁ j₂
     dsimp only
     unfold amdWordAddr
@@ -522,45 +563,16 @@ theorem maskedAmdDualLdsConflictFree_mono (arch : AmdGpuArch) (kind : AccessKind
     (w : AmdLdsWidth) (m1 m2 : Nat) (addr0 addr1 : Fin 64 → Nat)
     (hsub : ∀ l : Fin 64, laneActive64 m1 l = true → laneActive64 m2 l = true)
     (h : MaskedAmdDualLdsConflictFree arch kind w m2 addr0 addr1) :
-    MaskedAmdDualLdsConflictFree arch kind w m1 addr0 addr1 := by
-  have hjoint :
-      (∀ p : Fin (w.dualWidth.numPhases arch),
-        MaskedAmdDualPhaseConflictFree arch kind w m2 addr0 addr1 p) →
-      ∀ p : Fin (w.dualWidth.numPhases arch),
-        MaskedAmdDualPhaseConflictFree arch kind w m1 addr0 addr1 p := by
-    intro hj p
-    have hp := hj p
-    unfold MaskedAmdDualPhaseConflictFree at hp ⊢
-    by_cases hbc : w.dualWidth.baselineCycles arch = 1
-    · simp only [hbc, ite_true] at hp ⊢
-      intro k1 k2 s1 s2 j1 j2 ha1 ha2 hb
-      exact hp k1 k2 s1 s2 j1 j2 (hsub _ ha1) (hsub _ ha2) hb
-    · simp only [hbc, ite_false] at hp ⊢
-      intro k1 k2 k3 s1 s2 s3 j1 j2 j3 ha1 ha2 ha3 hb12 hb23
-      exact hp k1 k2 k3 s1 s2 s3 j1 j2 j3 (hsub _ ha1) (hsub _ ha2) (hsub _ ha3) hb12 hb23
-  cases arch <;> cases w <;>
-    unfold MaskedAmdDualLdsConflictFree at h ⊢
-  all_goals first
-    | exact ⟨maskedAmdLdsConflictFree_mono .cdna4 kind _ m1 m2 addr0 hsub h.1,
-             maskedAmdLdsConflictFree_mono .cdna4 kind _ m1 m2 addr1 hsub h.2⟩
-    | exact hjoint h
+    MaskedAmdDualLdsConflictFree arch kind w m1 addr0 addr1 :=
+  ⟨maskedAmdLdsConflictFree_mono .cdna3 kind w m1 m2 addr0 hsub h.1,
+   maskedAmdLdsConflictFree_mono .cdna3 kind w m1 m2 addr1 hsub h.2⟩
 
 /-- Empty `EXEC` (`mask = 0`) is always conflict-free for dual-offset `ds_read2*`/`ds_write2*`. -/
 theorem maskedAmdDualLdsConflictFree_empty (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (addr0 addr1 : Fin 64 → Nat) :
-    MaskedAmdDualLdsConflictFree arch kind w 0 addr0 addr1 := by
-  have hjoint : ∀ p : Fin (w.dualWidth.numPhases arch),
-      MaskedAmdDualPhaseConflictFree arch kind w 0 addr0 addr1 p := by
-    intro p
-    unfold MaskedAmdDualPhaseConflictFree
-    split
-    · intro k1 _ _ _ _ _ ha1; simp [laneActive64] at ha1
-    · intro k1 _ _ _ _ _ _ _ _ ha1; simp [laneActive64] at ha1
-  cases arch <;> cases w <;> unfold MaskedAmdDualLdsConflictFree
-  all_goals first
-    | exact ⟨maskedAmdLdsConflictFree_empty .cdna4 kind _ addr0,
-             maskedAmdLdsConflictFree_empty .cdna4 kind _ addr1⟩
-    | exact hjoint
+    MaskedAmdDualLdsConflictFree arch kind w 0 addr0 addr1 :=
+  ⟨maskedAmdLdsConflictFree_empty .cdna3 kind w addr0,
+   maskedAmdLdsConflictFree_empty .cdna3 kind w addr1⟩
 
 /-- Unified 256B shift invariance for dual-offset `ds_read2*`/`ds_write2*` on CDNA3 & CDNA4. -/
 theorem maskedAmdDualLdsConflictFree_add_const_mul_256 (arch : AmdGpuArch) (kind : AccessKind)
@@ -568,63 +580,8 @@ theorem maskedAmdDualLdsConflictFree_add_const_mul_256 (arch : AmdGpuArch) (kind
     MaskedAmdDualLdsConflictFree arch kind w mask
       (fun l => addr0 l + 256 * c) (fun l => addr1 l + 256 * c) ↔
       MaskedAmdDualLdsConflictFree arch kind w mask addr0 addr1 := by
-  have hdualShift : ∀ s l,
-      amdDualAddr (fun i => addr0 i + 256 * c) (fun i => addr1 i + 256 * c) s l =
-        amdDualAddr addr0 addr1 s l + 256 * c := by
-    intro s l; cases s <;> rfl
-  have hbankEq : ∀ a j,
-      amdBankOfW arch w.dualWidth (a + 256 * c) j = amdBankOfW arch w.dualWidth a j := by
-    intro a j
-    unfold amdBankOfW amdWordAddr
-    cases arch <;> cases w <;>
-      dsimp [AmdLdsWidth.dualWidth, AmdLdsWidth.effectiveBanks] <;> omega
-  have hwordEq : ∀ a1 a2 j1 j2,
-      amdWordAddr (a1 + 256 * c) j1 = amdWordAddr (a2 + 256 * c) j2 ↔
-        amdWordAddr a1 j1 = amdWordAddr a2 j2 := by
-    intro a1 a2 j1 j2
-    unfold amdWordAddr
-    omega
-  have hphase : ∀ p : Fin (w.dualWidth.numPhases arch),
-      MaskedAmdDualPhaseConflictFree arch kind w mask
-        (fun l => addr0 l + 256 * c) (fun l => addr1 l + 256 * c) p ↔
-      MaskedAmdDualPhaseConflictFree arch kind w mask addr0 addr1 p := by
-    intro p
-    unfold MaskedAmdDualPhaseConflictFree
-    by_cases hbc : w.dualWidth.baselineCycles arch = 1
-    · simp only [hbc, ite_true]
-      constructor
-      · intro h k1 k2 s1 s2 j1 j2 ha1 ha2 hb
-        have hb' := hb
-        rw [← hbankEq _ j1.val, ← hbankEq _ j2.val, ← hdualShift, ← hdualShift] at hb'
-        have hw := h k1 k2 s1 s2 j1 j2 ha1 ha2 hb'
-        rw [hdualShift, hdualShift] at hw
-        exact (hwordEq _ _ _ _).mp hw
-      · intro h k1 k2 s1 s2 j1 j2 ha1 ha2 hb
-        rw [hdualShift, hdualShift, hbankEq, hbankEq] at hb
-        rw [hdualShift, hdualShift]
-        exact (hwordEq _ _ _ _).mpr (h k1 k2 s1 s2 j1 j2 ha1 ha2 hb)
-    · simp only [hbc, ite_false]
-      constructor
-      · intro h k1 k2 k3 s1 s2 s3 j1 j2 j3 ha1 ha2 ha3 hb12 hb23
-        have hb12' := hb12
-        have hb23' := hb23
-        rw [← hbankEq _ j1.val, ← hbankEq _ j2.val, ← hdualShift, ← hdualShift] at hb12'
-        rw [← hbankEq _ j2.val, ← hbankEq _ j3.val, ← hdualShift, ← hdualShift] at hb23'
-        rcases h k1 k2 k3 s1 s2 s3 j1 j2 j3 ha1 ha2 ha3 hb12' hb23' with h12 | h13 | h23
-        · rw [hdualShift, hdualShift] at h12; exact Or.inl ((hwordEq _ _ _ _).mp h12)
-        · rw [hdualShift, hdualShift] at h13; exact Or.inr (Or.inl ((hwordEq _ _ _ _).mp h13))
-        · rw [hdualShift, hdualShift] at h23; exact Or.inr (Or.inr ((hwordEq _ _ _ _).mp h23))
-      · intro h k1 k2 k3 s1 s2 s3 j1 j2 j3 ha1 ha2 ha3 hb12 hb23
-        rw [hdualShift, hdualShift, hbankEq, hbankEq] at hb12 hb23
-        rw [hdualShift, hdualShift, hdualShift]
-        rcases h k1 k2 k3 s1 s2 s3 j1 j2 j3 ha1 ha2 ha3 hb12 hb23 with h12 | h13 | h23
-        · exact Or.inl ((hwordEq _ _ _ _).mpr h12)
-        · exact Or.inr (Or.inl ((hwordEq _ _ _ _).mpr h13))
-        · exact Or.inr (Or.inr ((hwordEq _ _ _ _).mpr h23))
-  cases arch <;> cases w <;> unfold MaskedAmdDualLdsConflictFree <;> dsimp only
-  all_goals first
-    | (rw [maskedAmdLdsConflictFree_add_const_mul_256, maskedAmdLdsConflictFree_add_const_mul_256])
-    | (exact forall_congr' hphase)
+  unfold MaskedAmdDualLdsConflictFree
+  rw [maskedAmdLdsConflictFree_add_const_mul_256, maskedAmdLdsConflictFree_add_const_mul_256]
 
 theorem maskedAmdDualLdsConflictFree_add_aligned256 (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (addr0 addr1 : Fin 64 → Nat) (baseOff : Nat)

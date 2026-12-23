@@ -375,7 +375,8 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
             if ps.verdict == .alwaysBcf && ps.kind != .atomic && ps.bvCertExpr?.isSome then
               match k.arch, ps.width with
               | .cdna3, .b8 | .cdna3, .b16 | .cdna3, .b32 => true
-              | .cdna4, .b8 | .cdna4, .b16 | .cdna4, .b32 | .cdna4, .b64 => true
+              | .cdna4, .b8 | .cdna4, .b16 | .cdna4, .b32 => true
+              | .cdna4, .b64 => ps.kind == .load
               | _, _ => false
             else false
           if emittedBv then
@@ -401,7 +402,7 @@ def emitAmdLeanCert (ks : Array AmdKernelResult) (maxCertSites : Nat := 32) : St
                 lines := lines.push "  intro i j hph hi hj"
                 lines := lines.push "  bv_decide"
             | .cdna4, .b64 =>
-                lines := lines.push s!"  apply maskedAmdLdsConflictFree_of_bv32_cdna4_b64 {kindCtor} (by decide) {ps.activeMask} {bvFn}"
+                lines := lines.push s!"  apply maskedAmdLdsConflictFree_of_bv32_cdna4_b64 {ps.activeMask} {bvFn}"
                 lines := lines.push "  intro i j wi wj hph hi hj"
                 lines := lines.push "  bv_decide"
             | _, _ => pure ()

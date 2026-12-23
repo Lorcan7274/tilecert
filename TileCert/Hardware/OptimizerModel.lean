@@ -716,12 +716,13 @@ theorem amdPadRewrite_preserves_injectivity {rows rowBytes padBytes alignBytes :
 
 /-- Check whether a 64-lane AMD wavefront access pattern is bank-conflict-free (0 stall cycles)
     on the targeted CDNA architecture(s), backed by the verified `fastMaskedAmdLdsStats` evaluator. -/
-def checkAmdWaveClean (target : AmdOptTarget) (w : AmdLdsWidth) (addrs : Fin 64 → Nat) : Bool :=
+def checkAmdWaveClean (target : AmdOptTarget) (w : AmdLdsWidth) (addrs : Fin 64 → Nat)
+    (kind : AccessKind := .load) : Bool :=
   match target with
-  | .cdna3     => (fastMaskedAmdLdsStats .cdna3 .load w fullWaveMask64 addrs).1
-  | .cdna4     => (fastMaskedAmdLdsStats .cdna4 .load w fullWaveMask64 addrs).1
-  | .cdna3And4 => (fastMaskedAmdLdsStats .cdna3 .load w fullWaveMask64 addrs).1 &&
-                  (fastMaskedAmdLdsStats .cdna4 .load w fullWaveMask64 addrs).1
+  | .cdna3     => (fastMaskedAmdLdsStats .cdna3 kind w fullWaveMask64 addrs).1
+  | .cdna4     => (fastMaskedAmdLdsStats .cdna4 kind w fullWaveMask64 addrs).1
+  | .cdna3And4 => (fastMaskedAmdLdsStats .cdna3 kind w fullWaveMask64 addrs).1 &&
+                  (fastMaskedAmdLdsStats .cdna4 kind w fullWaveMask64 addrs).1
 
 /-- Declarative specification corresponding to `AmdOptTarget`:
     full-wavefront (`fullWaveMask64`) LDS bank-conflict freedom on `cdna3`, `cdna4`, or BOTH. -/
@@ -739,37 +740,23 @@ def AmdOptTargetClean (target : AmdOptTarget) (kind : AccessKind) (w : AmdLdsWid
     stores, via `fastMaskedAmdLdsStats_bcf_iff`. -/
 theorem amdOptTargetClean_sound (target : AmdOptTarget) (kind : AccessKind) (w : AmdLdsWidth)
     (addrs : Fin 64 → Nat)
-    (h : checkAmdWaveClean target w addrs = true)
-    (hkind : kind ≠ .atomic := by decide) :
+    (h : checkAmdWaveClean target w addrs kind = true) :
     AmdOptTargetClean target kind w addrs := by
   cases target with
   | cdna3 =>
       unfold checkAmdWaveClean at h; dsimp only at h
       unfold AmdOptTargetClean; dsimp only
-      have hload := (fastMaskedAmdLdsStats_bcf_iff .cdna3 .load w fullWaveMask64 addrs).mp h
-      cases kind with
-      | load => exact hload
-      | store => exact (maskedAmdLdsConflictFree_load_iff_store .cdna3 w fullWaveMask64 addrs).mp hload
-      | atomic => exact absurd rfl hkind
+      exact (fastMaskedAmdLdsStats_bcf_iff .cdna3 kind w fullWaveMask64 addrs).mp h
   | cdna4 =>
       unfold checkAmdWaveClean at h; dsimp only at h
       unfold AmdOptTargetClean; dsimp only
-      have hload := (fastMaskedAmdLdsStats_bcf_iff .cdna4 .load w fullWaveMask64 addrs).mp h
-      cases kind with
-      | load => exact hload
-      | store => exact (maskedAmdLdsConflictFree_load_iff_store .cdna4 w fullWaveMask64 addrs).mp hload
-      | atomic => exact absurd rfl hkind
+      exact (fastMaskedAmdLdsStats_bcf_iff .cdna4 kind w fullWaveMask64 addrs).mp h
   | cdna3And4 =>
       unfold checkAmdWaveClean at h; dsimp only at h
-      unfold AmdOptTargetClean; dsimp only
       rw [Bool.and_eq_true] at h
-      have h3 := (fastMaskedAmdLdsStats_bcf_iff .cdna3 .load w fullWaveMask64 addrs).mp h.1
-      have h4 := (fastMaskedAmdLdsStats_bcf_iff .cdna4 .load w fullWaveMask64 addrs).mp h.2
-      cases kind with
-      | load => exact ⟨h3, h4⟩
-      | store => exact ⟨(maskedAmdLdsConflictFree_load_iff_store .cdna3 w fullWaveMask64 addrs).mp h3,
-                        (maskedAmdLdsConflictFree_load_iff_store .cdna4 w fullWaveMask64 addrs).mp h4⟩
-      | atomic => exact absurd rfl hkind
+      unfold AmdOptTargetClean; dsimp only
+      exact ⟨(fastMaskedAmdLdsStats_bcf_iff .cdna3 kind w fullWaveMask64 addrs).mp h.1,
+             (fastMaskedAmdLdsStats_bcf_iff .cdna4 kind w fullWaveMask64 addrs).mp h.2⟩
 
 /-! #### Executable CDNA3/CDNA4 LDS Layout Synthesizer -/
 

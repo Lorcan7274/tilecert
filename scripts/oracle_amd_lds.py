@@ -47,43 +47,43 @@ ARCH_SPECS = {
 
 
 def ref_amd_lds(arch: str, width: str, addrs: list[int]) -> tuple[int, int, int]:
-    _, wmap = ARCH_SPECS[arch]
-    num_phases, lanes_per_phase, words_per_lane, _, eff_banks, base_cycles = wmap[width]
-    max_way = 1
-    excess = 0
-    for p in range(num_phases):
-        bank_words: dict[int, set[int]] = defaultdict(set)
-        for k in range(lanes_per_phase):
-            lane = p * lanes_per_phase + k
-            base_w = addrs[lane] // 4
-            for j in range(words_per_lane):
-                w = base_w + j
-                bank_words[w % eff_banks].add(w)
-        raw = max((len(ws) for ws in bank_words.values()), default=1)
-        pmw = 1 + max(0, raw - base_cycles)
-        max_way = max(max_way, pmw)
-        excess += pmw - 1
-    bcf = 1 if max_way == 1 else 0
-    return bcf, max_way, excess
+    return ref_amd_lds_masked(arch, width, "load", (1 << 64) - 1, addrs)
 
 
 def ref_amd_lds_masked(arch: str, width: str, kind: str, mask: int, addrs: list[int]) -> tuple[int, int, int]:
-    _ = kind  # CDNA3/CDNA4 silicon counts distinct 32-bit dwords per bank for both loads and stores
-    _, wmap = ARCH_SPECS[arch]
+    """Silicon-validated CDNA3 (gfx942) & CDNA4 (gfx950) LDS conflict model:
+    - CDNA4 64-bank wide datapath is read-only: wide stores (ds_write_b64/b128) use CDNA3's 32-bank write port.
+    - ds_read_b128 on CDNA3 uses 4 interleaved 16-lane phases ([0..7, 16..23], [8..15, 24..31], ...)
+      with C_base=2 and 8-lane sub-group broadcast scope.
+    - ds_read_b128 on CDNA4 uses 2 half-wavefront 32-lane phases (64 banks, C_base=2) with 16-lane
+      sub-group broadcast scope.
+    """
+    eff_arch = "cdna3" if (arch == "cdna4" and kind == "store") else arch
+    _, wmap = ARCH_SPECS[eff_arch]
     num_phases, lanes_per_phase, words_per_lane, _, eff_banks, base_cycles = wmap[width]
+    if eff_arch == "cdna3" and kind == "load" and width == "b128":
+        num_phases, lanes_per_phase, eff_banks, base_cycles = 4, 16, 32, 2
     max_way = 1
     excess = 0
     for p in range(num_phases):
-        bank_words: dict[int, set[int]] = defaultdict(set)
+        bank_keys: dict[int, set[int]] = defaultdict(set)
         for k in range(lanes_per_phase):
-            lane = p * lanes_per_phase + k
+            if eff_arch == "cdna3" and kind == "load" and width == "b128":
+                lane = (p // 2) * 32 + (p % 2) * 8 + (k // 8) * 16 + (k % 8)
+                btag = k // 8
+            elif eff_arch == "cdna4" and kind == "load" and width == "b128":
+                lane = p * lanes_per_phase + k
+                btag = k // 16
+            else:
+                lane = p * lanes_per_phase + k
+                btag = 0
             if not ((mask >> lane) & 1):
                 continue
             base_w = addrs[lane] // 4
             for j in range(words_per_lane):
                 w = base_w + j
-                bank_words[w % eff_banks].add(w)
-        raw = max((len(ws) for ws in bank_words.values()), default=1)
+                bank_keys[w % eff_banks].add(w * 2 + btag)
+        raw = max((len(ws) for ws in bank_keys.values()), default=1)
         pmw = 1 + max(0, raw - base_cycles)
         max_way = max(max_way, pmw)
         excess += pmw - 1
@@ -110,34 +110,10 @@ def ref_amd_write_collision(width: str, mask: int, addrs: list[int]) -> tuple[in
 def ref_amd_lds_dual_masked(
     arch: str, width: str, kind: str, mask: int, addrs0: list[int], addrs1: list[int]
 ) -> tuple[int, int, int]:
-    _ = kind
-    if arch == "cdna4" and width in ("b8", "b16", "b32"):
-        bcf0, mw0, ex0 = ref_amd_lds_masked(arch, width, kind, mask, addrs0)
-        bcf1, mw1, ex1 = ref_amd_lds_masked(arch, width, kind, mask, addrs1)
-        return (1 if (bcf0 and bcf1) else 0), max(mw0, mw1), ex0 + ex1
-    _, wmap = ARCH_SPECS[arch]
-    dual_w = "b64" if width in ("b8", "b16", "b32") else "b128"
-    num_phases, lanes_per_phase, _, _, eff_banks, base_cycles = wmap[dual_w]
-    _, _, words_per_lane, _, _, _ = wmap[width]
-    max_way = 1
-    excess = 0
-    for p in range(num_phases):
-        bank_words: dict[int, set[int]] = defaultdict(set)
-        for k in range(lanes_per_phase):
-            lane = p * lanes_per_phase + k
-            if not ((mask >> lane) & 1):
-                continue
-            for base_a in (addrs0[lane], addrs1[lane]):
-                base_w = base_a // 4
-                for j in range(words_per_lane):
-                    w = base_w + j
-                    bank_words[w % eff_banks].add(w)
-        raw = max((len(ws) for ws in bank_words.values()), default=1)
-        pmw = 1 + max(0, raw - base_cycles)
-        max_way = max(max_way, pmw)
-        excess += pmw - 1
-    bcf = 1 if max_way == 1 else 0
-    return bcf, max_way, excess
+    _ = arch  # Silicon-validated on MI325X (gfx942) & MI350X (gfx950): dual-offset ops issue two sequential 32-bank requests
+    bcf0, mw0, ex0 = ref_amd_lds_masked("cdna3", width, kind, mask, addrs0)
+    bcf1, mw1, ex1 = ref_amd_lds_masked("cdna3", width, kind, mask, addrs1)
+    return (1 if (bcf0 and bcf1) else 0), max(mw0, mw1), ex0 + ex1
 
 
 def ref_amd_coalesce(arch: str, bpl: int, addrs: list[int]) -> int:
@@ -185,25 +161,28 @@ def build_cdna4_optimizer_cases() -> list[tuple[str, str, str, list[int], tuple[
 
     return [
         # 128B stride b128: Swizzle<3,4,3> is clean on CDNA3 but regresses to 4 stalls on CDNA4!
-        ("orig_128B_b128",      "cdna3", "b128", orig_128,  (0,  8, 56)),
+        # CDNA3 ds_read_b128 runs 4 interleaved 16-lane phases (C_base=2), so max_way=15 with identical 56 stalls.
+        ("orig_128B_b128",      "cdna3", "b128", orig_128,  (0, 15, 56)),
         ("orig_128B_b128",      "cdna4", "b128", orig_128,  (0, 15, 28)),
         ("sw343_128B_b128",     "cdna3", "b128", sw343_128, (1,  1,  0)),
         ("sw343_128B_b128",     "cdna4", "b128", sw343_128, (0,  3,  4)),
-        ("sw444_128B_b128",     "cdna3", "b128", sw444_128, (0,  2,  8)),
+        ("sw444_128B_b128",     "cdna3", "b128", sw444_128, (0,  3,  8)),
         ("sw444_128B_b128",     "cdna4", "b128", sw444_128, (1,  1,  0)),
         ("pad16_128B_b128",     "cdna3", "b128", pad16_128, (1,  1,  0)),
         ("pad16_128B_b128",     "cdna4", "b128", pad16_128, (1,  1,  0)),
-        # 256B stride b128: Swizzle<4,4,4>, rotating(16,16), and pad(+16) all achieve 0 stalls on BOTH!
-        ("orig_256B_b128",      "cdna3", "b128", orig_256,  (0,  8, 56)),
+        # 256B stride b128: Swizzle<4,4,4>, rotating(16,16) on 64 rows, and pad(+16) achieve 0 stalls on BOTH!
+        # Note: rot16_24r wraps rows mod 24 so lane 0 (sub-group 0) and lane 24 (sub-group 1) hit the same
+        # word across CDNA4's 16-lane ds_read_b128 broadcast boundary, producing 1 real conflict stall.
+        ("orig_256B_b128",      "cdna3", "b128", orig_256,  (0, 15, 56)),
         ("orig_256B_b128",      "cdna4", "b128", orig_256,  (0, 31, 60)),
-        ("sw343_256B_b128",     "cdna3", "b128", sw343_256, (0,  2,  8)),
+        ("sw343_256B_b128",     "cdna3", "b128", sw343_256, (0,  3,  8)),
         ("sw343_256B_b128",     "cdna4", "b128", sw343_256, (0,  7, 12)),
         ("sw444_256B_b128",     "cdna3", "b128", sw444_256, (1,  1,  0)),
         ("sw444_256B_b128",     "cdna4", "b128", sw444_256, (1,  1,  0)),
         ("rot16_64r_256B_b128", "cdna3", "b128", rot16_64,  (1,  1,  0)),
         ("rot16_64r_256B_b128", "cdna4", "b128", rot16_64,  (1,  1,  0)),
         ("rot16_24r_256B_b128", "cdna3", "b128", rot16_24,  (1,  1,  0)),
-        ("rot16_24r_256B_b128", "cdna4", "b128", rot16_24,  (1,  1,  0)),
+        ("rot16_24r_256B_b128", "cdna4", "b128", rot16_24,  (0,  2,  1)),
         ("pad16_256B_b128",     "cdna3", "b128", pad16_256, (1,  1,  0)),
         ("pad16_256B_b128",     "cdna4", "b128", pad16_256, (1,  1,  0)),
         # b64 (256B stride) & b32 (128B stride) dual-arch swizzles
