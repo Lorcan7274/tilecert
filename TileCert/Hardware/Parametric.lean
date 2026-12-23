@@ -809,7 +809,7 @@ theorem amd_cdna4_swizzle_b128_forall_logRowB (logRowB : Nat) (hge : logRowB ≥
     sw.Valid ∧
     2 ^ sw.M ≥ 16 ∧
     AmdLdsConflictFree .cdna4 .b128 (fun l : Fin 64 => sw.applyNat (l.val * 2 ^ logRowB)) ∧
-    AmdLdsConflictFree .cdna4 .b128 (fun l : Fin 64 => sw.applyNat (l.val * 16)) := by
+    MaskedAmdLdsConflictFree .cdna4 .store .b128 fullWaveMask64 (fun l : Fin 64 => sw.applyNat (l.val * 16)) := by
   dsimp only
   refine ⟨?_, by decide, ?_, ?_⟩
   · dsimp only [Swizzle.Valid]
@@ -869,10 +869,10 @@ theorem amd_cdna4_swizzle_b128_forall_logRowB (logRowB : Nat) (hge : logRowB ≥
         exact Or.inr (Or.inr (by rw [h_23, hj23]))
   · by_cases h8 : logRowB = 8
     · subst h8
-      exact (fastMaskedAmdLdsStats_bcf_iff .cdna4 .load .b128 fullWaveMask64 _).mp (by decide)
+      exact (fastMaskedAmdLdsStats_bcf_iff .cdna4 .store .b128 fullWaveMask64 _).mp (by decide)
     · by_cases h9 : logRowB = 9
       · subst h9
-        exact (fastMaskedAmdLdsStats_bcf_iff .cdna4 .load .b128 fullWaveMask64 _).mp (by decide)
+        exact (fastMaskedAmdLdsStats_bcf_iff .cdna4 .store .b128 fullWaveMask64 _).mp (by decide)
       · have h10 : logRowB ≥ 10 := by omega
         have hfn : (fun l : Fin 64 => ({ B := 4, M := 4, S := Int.ofNat (logRowB - 4) } : Swizzle).applyNat (l.val * 16)) =
             (fun l : Fin 64 => l.val * 16) := by
@@ -882,7 +882,7 @@ theorem amd_cdna4_swizzle_b128_forall_logRowB (logRowB : Nat) (hge : logRowB ≥
               (Nat.pow_le_pow_right (by decide) h10)
           exact swizzle_applyNat_lt_yShift 4 4 logRowB (l.val * 16) (by omega) hlt
         rw [hfn]
-        exact (fastMaskedAmdLdsStats_bcf_iff .cdna4 .load .b128 fullWaveMask64 _).mp (by decide)
+        exact (fastMaskedAmdLdsStats_bcf_iff .cdna4 .store .b128 fullWaveMask64 _).mp (by decide)
 
 /-- Executable check verifying whether an AMD column stride residue `r < 256` (multiple of 4)
     achieves 0 bank conflicts on `(arch, w)` across a full 64-lane wavefront. -/
@@ -912,6 +912,10 @@ inductive ParamArch where
   | cdna4
   | cdna3And4
   deriving Repr, BEq, DecidableEq
+
+def ParamArch.numLanes : ParamArch → Nat
+  | .sm90 | .sm100 => 32
+  | .cdna3 | .cdna4 | .cdna3And4 => 64
 
 def ParamArch.ofString? (s : String) : Option ParamArch :=
   match s.toLower with
@@ -991,6 +995,7 @@ inductive ParamFailureKind where
   | nonBijectiveSwizzle    -- |S| < B (violates Swizzle.Valid)
   | vectorAlignmentBroken  -- 2^M < vecBytes (breaks LDS.64 / LDS.128 vectorization!)
   | bufferSpanMismatch     -- bufBytes = 0 or bufBytes % spanSize ≠ 0
+  | outOfBoundsAccess      -- some lane's swizzled access [sw(addr l), sw(addr l) + vecBytes) exceeds bufBytes
   | loadBankConflict (way : Nat)
   | storeBankConflict (way : Nat)
   deriving Repr, BEq, DecidableEq
@@ -1530,42 +1535,68 @@ theorem fastAmdBcf_sound (arch : AmdGpuArch) (w : AmdLdsWidth) (addr : Nat → N
     · right; left; unfold amdWordKey amdWordAddr; rw [hbg0, hbg0, hl1, hl3]; omega
     · right; right; unfold amdWordKey amdWordAddr; rw [hbg0, hbg0, hl2, hl3]; omega
 
-/-- Check whether a swizzled address map `sw.applyNat (addr l)` is conflict-free on `arch`/`w`.
-    Uses the soundness-proved `fastNvBcf`/`fastAmdBcf` fast path (~20× faster under `decide`),
-    falling back to `fastMaskedBankStats`/`fastMaskedAmdLdsStats` only on conflicts or broadcasts. -/
-def checkSwizzledAddrClean (arch : ParamArch) (w : AccessWidth) (sw : Swizzle)
+/-- Check that every lane's swizzled access `[sw(addr l), sw(addr l) + vecBytes)` fits inside
+    `[0, bufBytes)` for the architecture's native warp/wavefront width (`Fin 32` on NVIDIA,
+    `Fin 64` on AMD CDNA3/CDNA4). -/
+def swizzledAccessesInBounds (arch : ParamArch) (sw : Swizzle) (vecBytes bufBytes : Nat)
+    (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) : Bool :=
+  match arch with
+  | .sm90 | .sm100 =>
+      (List.finRange 32).all fun l => decide (sw.applyNat (addr32 l) + vecBytes ≤ bufBytes)
+  | .cdna3 | .cdna4 | .cdna3And4 =>
+      (List.finRange 64).all fun l => decide (sw.applyNat (addr64 l) + vecBytes ≤ bufBytes)
+
+theorem swizzledAccessesInBounds_nv_iff (arch : ParamArch) (hnv : arch = .sm90 ∨ arch = .sm100)
+    (sw : Swizzle) (vecBytes bufBytes : Nat) (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) :
+    swizzledAccessesInBounds arch sw vecBytes bufBytes addr32 addr64 = true ↔
+      ∀ l : Fin 32, sw.applyNat (addr32 l) + vecBytes ≤ bufBytes := by
+  rcases hnv with rfl | rfl <;> simp [swizzledAccessesInBounds, List.mem_finRange]
+
+theorem swizzledAccessesInBounds_amd_iff (arch : ParamArch)
+    (hamd : arch = .cdna3 ∨ arch = .cdna4 ∨ arch = .cdna3And4)
+    (sw : Swizzle) (vecBytes bufBytes : Nat) (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) :
+    swizzledAccessesInBounds arch sw vecBytes bufBytes addr32 addr64 = true ↔
+      ∀ l : Fin 64, sw.applyNat (addr64 l) + vecBytes ≤ bufBytes := by
+  rcases hamd with rfl | rfl | rfl <;> simp [swizzledAccessesInBounds, List.mem_finRange]
+
+/-- Check whether a swizzled address map `sw.applyNat (addr l)` is conflict-free on `arch`/`kind`/`w`.
+    Uses the soundness-proved `fastNvBcf`/`fastAmdBcf` fast path for `.load` (~20× faster under
+    `decide`), and dispatches directly to `fastMaskedBankStats`/`fastMaskedAmdLdsStats` with the
+    explicit `AccessKind` for `.store` and any conflict/broadcast fallback so AMD CDNA4's
+    asymmetric 32-bank store semantics are strictly enforced. -/
+def checkSwizzledAddrClean (arch : ParamArch) (kind : AccessKind) (w : AccessWidth) (sw : Swizzle)
     (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) : Bool × Nat :=
   let eval32 : Nat → Nat := fun l => if h : l < 32 then sw.applyNat (addr32 ⟨l, h⟩) else 0
   let eval64 : Nat → Nat := fun l => if h : l < 64 then sw.applyNat (addr64 ⟨l, h⟩) else 0
   match arch with
   | .sm90 | .sm100 =>
-      if fastNvBcf w eval32 then (true, 1)
+      if kind == .load && fastNvBcf w eval32 then (true, 1)
       else
-        let (ok, mw, _) := fastMaskedBankStats .load w fullWarpMask32 (fun l => sw.applyNat (addr32 l))
+        let (ok, mw, _) := fastMaskedBankStats kind w fullWarpMask32 (fun l => sw.applyNat (addr32 l))
         (ok, mw)
   | .cdna3 =>
       let aw := accessWidthToAmd w
-      if fastAmdBcf .cdna3 aw eval64 then (true, 1)
+      if kind == .load && fastAmdBcf .cdna3 aw eval64 then (true, 1)
       else
-        let (ok, mw, _) := fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
+        let (ok, mw, _) := fastMaskedAmdLdsStats .cdna3 kind aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
         (ok, mw)
   | .cdna4 =>
       let aw := accessWidthToAmd w
-      if fastAmdBcf .cdna4 aw eval64 then (true, 1)
+      if kind == .load && fastAmdBcf .cdna4 aw eval64 then (true, 1)
       else
-        let (ok, mw, _) := fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
+        let (ok, mw, _) := fastMaskedAmdLdsStats .cdna4 kind aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
         (ok, mw)
   | .cdna3And4 =>
       let aw := accessWidthToAmd w
       let (ok3, mw3) :=
-        if fastAmdBcf .cdna3 aw eval64 then (true, 1)
+        if kind == .load && fastAmdBcf .cdna3 aw eval64 then (true, 1)
         else
-          let (ok, mw, _) := fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
+          let (ok, mw, _) := fastMaskedAmdLdsStats .cdna3 kind aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
           (ok, mw)
       let (ok4, mw4) :=
-        if fastAmdBcf .cdna4 aw eval64 then (true, 1)
+        if kind == .load && fastAmdBcf .cdna4 aw eval64 then (true, 1)
         else
-          let (ok, mw, _) := fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
+          let (ok, mw, _) := fastMaskedAmdLdsStats .cdna4 kind aw fullWaveMask64 (fun l => sw.applyNat (addr64 l))
           (ok, mw)
       (ok3 && ok4, max mw3 mw4)
 
@@ -1573,7 +1604,8 @@ def checkSwizzledAddrClean (arch : ParamArch) (w : AccessWidth) (sw : Swizzle)
     1. Bijectivity (`|S| ≥ B`),
     2. Vector-alignment preservation (`2^M ≥ vecBytes`),
     3. Buffer span safety (`bufBytes > 0 ∧ bufBytes % spanSize = 0`),
-    4. 0 bank conflicts on BOTH column-strided loads (`l * rowBytes`) AND row-strided stores (`l * vecBytes`). -/
+    4. Allocation in-bounds safety for all warp/wavefront lanes on BOTH loads and stores,
+    5. 0 bank conflicts on BOTH column-strided loads (`.load`) AND row-strided stores (`.store`). -/
 def checkParamSwizzlePoint (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizzlePoint) :
     Option ParamFailureKind :=
   if !(pt.swizzle.B ≤ pt.swizzle.S.natAbs) then
@@ -1582,14 +1614,20 @@ def checkParamSwizzlePoint (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizz
     some .vectorAlignmentBroken
   else if !(pt.bufBytes > 0 && pt.bufBytes % pt.swizzle.spanSize == 0) then
     some .bufferSpanMismatch
+  else if !(swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
+              (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+              (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) &&
+            swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
+              (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes)) then
+    some .outOfBoundsAccess
   else
-    let (rdOk, rdWay) := checkSwizzledAddrClean arch w pt.swizzle
+    let (rdOk, rdWay) := checkSwizzledAddrClean arch .load w pt.swizzle
       (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
       (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes)
     if !rdOk then
       some (.loadBankConflict rdWay)
     else
-      let (wrOk, wrWay) := checkSwizzledAddrClean arch w pt.swizzle
+      let (wrOk, wrWay) := checkSwizzledAddrClean arch .store w pt.swizzle
         (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes)
       if !wrOk then
         some (.storeBankConflict wrWay)
@@ -1597,17 +1635,23 @@ def checkParamSwizzlePoint (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizz
         none
 
 /-- Declarative soundness predicate for a `ParamSwizzlePoint`:
-    bijective (`Swizzle.Valid`), vector-alignment preserving, buffer-span safe, and
-    bank-conflict-free on both reads and writes. -/
+    bijective (`Swizzle.Valid`), vector-alignment preserving, buffer-span safe,
+    in-bounds across all active lanes (`Fin 32` / `Fin 64`) on both reads and writes, and
+    bank-conflict-free under `.load` semantics for reads and `.store` semantics for writes. -/
 def ParamSwizzlePointValid (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizzlePoint) : Prop :=
   pt.swizzle.Valid ∧
   2 ^ pt.swizzle.M ≥ pt.vecBytes ∧
   pt.bufBytes > 0 ∧
   pt.bufBytes % pt.swizzle.spanSize = 0 ∧
-  (checkSwizzledAddrClean arch w pt.swizzle
+  swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
+    (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+    (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) = true ∧
+  swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
+    (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) = true ∧
+  (checkSwizzledAddrClean arch .load w pt.swizzle
     (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
     (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes)).1 = true ∧
-  (checkSwizzledAddrClean arch w pt.swizzle
+  (checkSwizzledAddrClean arch .store w pt.swizzle
     (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes)).1 = true
 
 theorem checkParamSwizzlePoint_none_sound (arch : ParamArch) (w : AccessWidth) (pt : ParamSwizzlePoint)
@@ -1623,21 +1667,31 @@ theorem checkParamSwizzlePoint_none_sound (arch : ParamArch) (w : AccessWidth) (
       · have h3b : (decide (pt.bufBytes > 0) && (pt.bufBytes % pt.swizzle.spanSize == 0)) = true := by
           simp [h3.1, h3.2]
         simp only [h3b, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-        cases hrd : checkSwizzledAddrClean arch w pt.swizzle
+        cases hbdRd : swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
             (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
             (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) with
-        | mk rdOk rdWay =>
-          rw [hrd] at h
-          cases rdOk
-          · simp at h
-          · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-            cases hwr : checkSwizzledAddrClean arch w pt.swizzle
-                (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
-            | mk wrOk wrWay =>
-              rw [hwr] at h
-              cases wrOk
+        | false => simp [hbdRd] at h
+        | true =>
+          cases hbdWr : swizzledAccessesInBounds arch pt.swizzle pt.vecBytes pt.bufBytes
+              (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
+          | false => simp [hbdRd, hbdWr] at h
+          | true =>
+            simp only [hbdRd, hbdWr, Bool.and_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+            cases hrd : checkSwizzledAddrClean arch .load w pt.swizzle
+                (pt.accessPattern.loadAddr32 pt.rowBytes pt.vecBytes)
+                (pt.accessPattern.loadAddr64 pt.rowBytes pt.vecBytes) with
+            | mk rdOk rdWay =>
+              rw [hrd] at h
+              cases rdOk
               · simp at h
-              · exact ⟨h1, h2, h3.1, h3.2, by simp, by simp⟩
+              · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                cases hwr : checkSwizzledAddrClean arch .store w pt.swizzle
+                    (fun l => l.val * pt.vecBytes) (fun l => l.val * pt.vecBytes) with
+                | mk wrOk wrWay =>
+                  rw [hwr] at h
+                  cases wrOk
+                  · simp at h
+                  · exact ⟨h1, h2, h3.1, h3.2, rfl, rfl, by simp, by simp⟩
       · have h3b : (decide (pt.bufBytes > 0) && (pt.bufBytes % pt.swizzle.spanSize == 0)) = false := by
           by_cases ha : pt.bufBytes > 0
           · have hb : pt.bufBytes % pt.swizzle.spanSize ≠ 0 := fun heq => h3 ⟨ha, heq⟩
@@ -2150,9 +2204,9 @@ structure ParamPadRule where
 def rowStrideBothSidesClean (arch : ParamArch) (w : AccessWidth) (rowBytes : Nat) : Bool :=
   let eff := if rowBytes == 0 then arch.bankCycleBytes else rowBytes
   let vec := w.bytesPerAccess
-  let (rdOk, _) := checkSwizzledAddrClean arch w { B := 0, M := 0, S := 0 }
+  let (rdOk, _) := checkSwizzledAddrClean arch .load w { B := 0, M := 0, S := 0 }
     (fun l => l.val * eff) (fun l => l.val * eff)
-  let (wrOk, _) := checkSwizzledAddrClean arch w { B := 0, M := 0, S := 0 }
+  let (wrOk, _) := checkSwizzledAddrClean arch .store w { B := 0, M := 0, S := 0 }
     (fun l => l.val * vec) (fun l => l.val * vec)
   rdOk && wrOk
 
@@ -2221,11 +2275,13 @@ def ParamSwizzleRule.swizzleForLogRow (rule : ParamSwizzleRule) (logRowB : Nat) 
 
 def ParamSwizzleRule.instantiateGrid (rule : ParamSwizzleRule) : List ParamSwizzlePoint :=
   let count := if rule.maxLogRowB ≥ rule.minLogRowB then rule.maxLogRowB - rule.minLogRowB + 1 else 0
+  let lanes := rule.arch.numLanes
   (List.range count).map fun i =>
     let lb := rule.minLogRowB + i
     let rowB := 2 ^ lb
     let sw := rule.swizzleForLogRow lb
-    let bufB := max (rowB * 32) sw.spanSize
+    let minFootprint := max (rowB * lanes) (rule.vecBytes * lanes)
+    let bufB := max minFootprint sw.spanSize
     let alignedBuf := ((bufB + sw.spanSize - 1) / sw.spanSize) * sw.spanSize
     { paramN := rowB
       paramSub := lb
@@ -2278,26 +2334,26 @@ def ParamGf2Rule.forLogRow (rule : ParamGf2Rule) (logRowB : Nat) : AmdGf2Xor :=
   { rowShift := logRowB, vecShift := rule.vecShift, mask1 := rule.mask1,
     shift2 := rule.shift2, mask2 := rule.mask2, outShift := rule.outShift }
 
-def checkGf2AddrClean (arch : ParamArch) (w : AccessWidth) (g : AmdGf2Xor)
+def checkGf2AddrClean (arch : ParamArch) (kind : AccessKind) (w : AccessWidth) (g : AmdGf2Xor)
     (addr32 : Fin 32 → Nat) (addr64 : Fin 64 → Nat) : Bool :=
   let aw := accessWidthToAmd w
   let eval32 : Nat → Nat := fun l => if h : l < 32 then g.apply (addr32 ⟨l, h⟩) else 0
   let eval64 : Nat → Nat := fun l => if h : l < 64 then g.apply (addr64 ⟨l, h⟩) else 0
   match arch with
   | .sm90 | .sm100 =>
-      fastNvBcf w eval32 ||
-      (fastMaskedBankStats .load w fullWarpMask32 (fun l => g.apply (addr32 l))).1
+      (kind == .load && fastNvBcf w eval32) ||
+      (fastMaskedBankStats kind w fullWarpMask32 (fun l => g.apply (addr32 l))).1
   | .cdna3 =>
-      fastAmdBcf .cdna3 aw eval64 ||
-      (fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => g.apply (addr64 l))).1
+      (kind == .load && fastAmdBcf .cdna3 aw eval64) ||
+      (fastMaskedAmdLdsStats .cdna3 kind aw fullWaveMask64 (fun l => g.apply (addr64 l))).1
   | .cdna4 =>
-      fastAmdBcf .cdna4 aw eval64 ||
-      (fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => g.apply (addr64 l))).1
+      (kind == .load && fastAmdBcf .cdna4 aw eval64) ||
+      (fastMaskedAmdLdsStats .cdna4 kind aw fullWaveMask64 (fun l => g.apply (addr64 l))).1
   | .cdna3And4 =>
-      (fastAmdBcf .cdna3 aw eval64 ||
-       (fastMaskedAmdLdsStats .cdna3 .load aw fullWaveMask64 (fun l => g.apply (addr64 l))).1) &&
-      (fastAmdBcf .cdna4 aw eval64 ||
-       (fastMaskedAmdLdsStats .cdna4 .load aw fullWaveMask64 (fun l => g.apply (addr64 l))).1)
+      ((kind == .load && fastAmdBcf .cdna3 aw eval64) ||
+       (fastMaskedAmdLdsStats .cdna3 kind aw fullWaveMask64 (fun l => g.apply (addr64 l))).1) &&
+      ((kind == .load && fastAmdBcf .cdna4 aw eval64) ||
+       (fastMaskedAmdLdsStats .cdna4 kind aw fullWaveMask64 (fun l => g.apply (addr64 l))).1)
 
 def checkParamGf2Rule (rule : ParamGf2Rule) : Bool :=
   let count := if rule.maxLogRowB ≥ rule.minLogRowB then rule.maxLogRowB - rule.minLogRowB + 1 else 0
@@ -2308,9 +2364,9 @@ def checkParamGf2Rule (rule : ParamGf2Rule) : Bool :=
     let rowB := 2 ^ lb
     let g := rule.forLogRow lb
     g.vecShift < g.rowShift &&
-    checkGf2AddrClean rule.arch rule.width g
+    checkGf2AddrClean rule.arch .load rule.width g
       (rule.accessPattern.loadAddr32 rowB vecB) (rule.accessPattern.loadAddr64 rowB vecB) &&
-    checkGf2AddrClean rule.arch rule.width g
+    checkGf2AddrClean rule.arch .store rule.width g
       (fun l => l.val * vecB) (fun l => l.val * vecB)
 
 /-- Synthesize a verified parametric GF(2) XOR swizzle family (`AmdGf2Xor`) simultaneously
@@ -2484,7 +2540,7 @@ def emitParametricSwizzleLeanCert (thmName : String) (rule : ParamSwizzleRule) :
         "    let sw : Swizzle := { B := 4, M := 4, S := Int.ofNat (logRowB - 4) }",
         "    sw.Valid ∧ 2 ^ sw.M ≥ 16 ∧",
         "    AmdLdsConflictFree .cdna4 .b128 (fun l : Fin 64 => sw.applyNat (l.val * 2 ^ logRowB)) ∧",
-        "    AmdLdsConflictFree .cdna4 .b128 (fun l : Fin 64 => sw.applyNat (l.val * 16)) :=",
+        "    MaskedAmdLdsConflictFree .cdna4 .store .b128 fullWaveMask64 (fun l : Fin 64 => sw.applyNat (l.val * 16)) :=",
         "  amd_cdna4_swizzle_b128_forall_logRowB logRowB hge" ]
     else []
   String.intercalate "\n" ([
