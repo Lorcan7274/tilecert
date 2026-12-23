@@ -613,3 +613,26 @@ $L_JOIN:
         timeout=120,
     )
     assert chk2.returncode == 0, chk2.stdout + chk2.stderr
+
+    # Fail-closed CFG lowering regression: overwriting an address register via ld.shared must
+    # invalidate the register rather than emitting a stale ptx_cfg_cert_theorem.
+    stale_ptx = tmp_path / "stale_ld_overwrite.ptx"
+    stale_ptx.write_text(
+        """.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry k_stale_ld() {
+    .reg .b32 %r<4>;
+    .shared .align 128 .b8 smem[1024];
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    ld.shared.u32 %r2, [%r2];
+    ld.shared.u32 %r3, [%r2];
+    ret;
+}
+"""
+    )
+    cert_stale = tmp_path / "stale_cert.lean"
+    _run_lean(["audit-ptx", str(stale_ptx), "--arch", "sm_90a", "--emit-cert", str(cert_stale)])
+    txt_stale = cert_stale.read_text() if cert_stale.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in txt_stale, txt_stale

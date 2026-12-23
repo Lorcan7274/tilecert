@@ -1108,17 +1108,18 @@ def hasUnresolvedPtxGuard (k : ParsedPtxKernel) (cfg : PtxCfg)
   else if pcI < cfg.pcToBb.size then !(dominatingCondBranches k cfg cfg.pcToBb[pcI]!).isEmpty
   else false
 
-/-- True when a PTX register/operand slice is provably warp-uniform (independent of `%tid.x`,
-    `%laneid`, and non-uniform loads), so a branch `@p bra` guarded by it is all-or-nothing
-    (`0xFFFFFFFF` or `0`) and can never create a sparse `allQuadsLe2` active-lane mask. -/
+/-- True when a PTX register/operand slice is provably CTA/warp-uniform (independent of `%tid.*`,
+    `%laneid`, and non-uniform loads), so a guard built from it is all-or-nothing (`0xFFFFFFFF`
+    or `0`) and can never create a sparse `allQuadsLe2` active-lane mask. -/
 private partial def ptxOperandIsWarpUniform (k : ParsedPtxKernel) (cfg : PtxCfg)
     (allDefs : Std.HashMap String (Array Nat)) (tok : String) (usePc depth : Nat) : Bool :=
   if depth > 12 then false
   else
     let t := trimS tok
-    if t == "%tid.x" || t == "%laneid" then false
-    else if t == "%tid.y" || t == "%tid.z" || t == "%ctaid.x" || t == "%ctaid.y" || t == "%ctaid.z" ||
-            t == "%ntid.x" || t == "%ntid.y" || t == "%ntid.z" || t == "%nctaid.x" || t == "%nctaid.y" || t == "%nctaid.z" then true
+    if t == "%tid.x" || t == "%tid.y" || t == "%tid.z" || t == "%laneid" then false
+    else if t == "%ctaid.x" || t == "%ctaid.y" || t == "%ctaid.z" ||
+            t == "%ntid.x" || t == "%ntid.y" || t == "%ntid.z" ||
+            t == "%nctaid.x" || t == "%nctaid.y" || t == "%nctaid.z" then true
     else if (parseIntConst? t).isSome then true
     else if !t.startsWith "%" then true
     else
@@ -1130,7 +1131,12 @@ private partial def ptxOperandIsWarpUniform (k : ParsedPtxKernel) (cfg : PtxCfg)
         else
           let ins := k.insts[dPc]!
           let op := ins.opcode
-          if op.startsWith "ld.param" || op.startsWith "ld.const" then true
+          if op.startsWith "ld.param" then true
+          else if op.startsWith "ld.const" then
+            ins.srcs.all fun s =>
+              let (baseTok, _) := parseAddrBracket s
+              if trimS baseTok == t then true
+              else ptxOperandIsWarpUniform k cfg allDefs baseTok dPc (depth + 1)
           else if op.startsWith "mov." || op.startsWith "cvt." || op.startsWith "add." ||
                   op.startsWith "sub." || op.startsWith "mul." || op.startsWith "mad." ||
                   op.startsWith "shl." || op.startsWith "shr." || op.startsWith "and." ||
