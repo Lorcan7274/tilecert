@@ -1108,5 +1108,55 @@ def hasUnresolvedPtxGuard (k : ParsedPtxKernel) (cfg : PtxCfg)
   else if pcI < cfg.pcToBb.size then !(dominatingCondBranches k cfg cfg.pcToBb[pcI]!).isEmpty
   else false
 
+/-- True when a PTX register/operand slice is provably warp-uniform (independent of `%tid.x`,
+    `%laneid`, and non-uniform loads), so a branch `@p bra` guarded by it is all-or-nothing
+    (`0xFFFFFFFF` or `0`) and can never create a sparse `allQuadsLe2` active-lane mask. -/
+private partial def ptxOperandIsWarpUniform (k : ParsedPtxKernel) (cfg : PtxCfg)
+    (allDefs : Std.HashMap String (Array Nat)) (tok : String) (usePc depth : Nat) : Bool :=
+  if depth > 12 then false
+  else
+    let t := trimS tok
+    if t == "%tid.x" || t == "%laneid" then false
+    else if t == "%tid.y" || t == "%tid.z" || t == "%ctaid.x" || t == "%ctaid.y" || t == "%ctaid.z" ||
+            t == "%ntid.x" || t == "%ntid.y" || t == "%ntid.z" || t == "%nctaid.x" || t == "%nctaid.y" || t == "%nctaid.z" then true
+    else if (parseIntConst? t).isSome then true
+    else if !t.startsWith "%" then true
+    else
+      let rdefs := reachingDefs allDefs cfg t usePc
+      if rdefs.isEmpty then false
+      else rdefs.all fun dPc =>
+        if dPc ≥ k.insts.size then false
+        else if dPc == usePc then true
+        else
+          let ins := k.insts[dPc]!
+          let op := ins.opcode
+          if op.startsWith "ld.param" || op.startsWith "ld.const" then true
+          else if op.startsWith "mov." || op.startsWith "cvt." || op.startsWith "add." ||
+                  op.startsWith "sub." || op.startsWith "mul." || op.startsWith "mad." ||
+                  op.startsWith "shl." || op.startsWith "shr." || op.startsWith "and." ||
+                  op.startsWith "or." || op.startsWith "xor." || op.startsWith "setp." ||
+                  op.startsWith "not." || op.startsWith "selp." then
+            ins.srcs.all fun s =>
+              if trimS s == t then true
+              else ptxOperandIsWarpUniform k cfg allDefs s dPc (depth + 1)
+          else false
+
+/-- True whenever the instruction-level predicate guard `@p`/`@!p` at `pcI` failed static
+    predicate resolution (`evalPtxPredMask = none`) and is not provably warp-uniform,
+    meaning the active mask at `pcI` is a conservative superset of an unknown dynamic subset
+    mask that can trigger Hopper `allQuadsLe2` sparse-mask phase compaction. -/
+def hasAnyUnresolvedPtxGuard (k : ParsedPtxKernel) (cfg : PtxCfg)
+    (allDefs : Std.HashMap String (Array Nat)) (pcI : Nat)
+    (constArgs : List (String × Nat) := []) (warpIdx : Nat := 0) : Bool := Id.run do
+  if pcI < k.insts.size then
+    if let some p0 := k.insts[pcI]!.pred then
+      let p := trimS p0
+      let neg := p.startsWith "@!"
+      let preg := if neg then fastSlice p 2 p.utf8ByteSize else fastSlice p 1 p.utf8ByteSize
+      if (evalPtxPredMask k cfg allDefs preg pcI 0 constArgs warpIdx).isNone then
+        if !ptxOperandIsWarpUniform k cfg allDefs preg pcI 0 then
+          return true
+  return false
+
 
 end TileCert.Isa

@@ -1866,13 +1866,12 @@ def fastCompactedBankConflictFree (kind : AccessKind) (w : AccessWidth) (mask : 
     (addr : Fin 32 → Nat) : Bool :=
   (fastMaskedBankStatsC kind w (w.canCompact kind) mask addr).1
 
-/-- Zero-`List` imperative runtime equivalent of `fastMaskedBankStats` taking a pre-evaluated
-    32-lane byte-address array `addrs`. Avoids `List.finRange`/`flatMap`/`Vector` heap churn
-    inside hot loop-IV and parametric sweeps. -/
-def fastMaskedBankStatsArr (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+/-- Zero-`List` imperative runtime equivalent of `fastMaskedBankStatsC` under explicit
+    compaction flag `compacts` taking a pre-evaluated 32-lane byte-address array `addrs`. -/
+def fastMaskedBankStatsArrC (kind : AccessKind) (w : AccessWidth) (compacts : Bool) (mask : Nat)
     (addrs : Array Nat) : Bool × Nat × Nat := Id.run do
-  let nPh := w.effNumPhases kind mask
-  let lpp := w.effLanesPerPhase kind mask
+  let nPh := w.phaseCount compacts
+  let lpp := w.phaseLanes compacts
   let wpl := w.wordsPerLane
   let mut accMw : Nat := 1
   let mut accEx : Nat := 0
@@ -1922,6 +1921,13 @@ def fastMaskedBankStatsArr (kind : AccessKind) (w : AccessWidth) (mask : Nat)
     if pm > accMw then accMw := pm
     accEx := accEx + (pm - 1)
   return (accMw == 1, accMw, accEx)
+
+/-- Zero-`List` imperative runtime equivalent of `fastMaskedBankStats` taking a pre-evaluated
+    32-lane byte-address array `addrs`. Avoids `List.finRange`/`flatMap`/`Vector` heap churn
+    inside hot loop-IV and parametric sweeps. -/
+@[inline] def fastMaskedBankStatsArr (kind : AccessKind) (w : AccessWidth) (mask : Nat)
+    (addrs : Array Nat) : Bool × Nat × Nat :=
+  fastMaskedBankStatsArrC kind w (w.loadCompacts kind mask) mask addrs
 
 theorem nodup_map_of_inj {α β : Type} {f : α → β} {xs : List α}
     (hnd : xs.Nodup) :

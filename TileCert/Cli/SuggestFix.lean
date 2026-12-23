@@ -129,11 +129,27 @@ def appendNvidiaSuggestedFixCerts (certTxt : String) (endMarker label : String)
           let addrList := (List.finRange 32).map (fun l => toString (sampleAddrs[l.val]?.getD 0))
           let arrStr := "#[" ++ String.intercalate ", " addrList ++ "]"
           let nm := s!"k{kIdx}_pc{pc}_suggested_swizzle"
+          let kLog : Nat := min sw.M (match effW with
+            | .b8 => 0 | .b16 => 1 | .b32 => 2 | .b64 => 3 | .b256 => 5 | _ => 4)
           thms := thms.push s!"/-- Verified suggested {label}fix for `{kDoc}` pc={pc} (`{opDoc}`): `Swizzle<{sw.B},{sw.M},{sw.S}>`. -/"
           thms := thms.push s!"theorem {nm}_valid : (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).Valid := by decide"
           thms := thms.push s!"theorem {nm}_bcf :"
           thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) := by"
           thms := thms.push "  decide"
+          thms := thms.push s!"/-- Certified rewrite soundness (BCF + coordinated RAW semantics + 2^{kLog}-byte alignment + window-aligned footprint). -/"
+          let swLit := s!"(⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle)"
+          let addrFn := s!"(fun l : Fin 32 => BitVec.ofNat 32 ({arrStr}[l.val]!))"
+          thms := thms.push ("theorem " ++ nm ++ "_rewrite_sound {Val : Type} :")
+          thms := thms.push s!"    BankConflictFree .{wStr} (fun l : Fin 32 => ({swLit}.apply ({addrFn} l)).toNat) ∧"
+          thms := thms.push s!"    (∀ (writes : List (BitVec 32 × Val)) (mem mem' : TileCert.Hardware.SmemState (BitVec 32) Val),"
+          thms := thms.push s!"      (∀ a, mem' ({swLit}.apply a) = mem a) →"
+          thms := thms.push s!"      ∀ b, TileCert.Hardware.writeBatch mem' (TileCert.Hardware.mapWrites {swLit}.apply writes) ({swLit}.apply b) = TileCert.Hardware.writeBatch mem writes b) ∧"
+          thms := thms.push s!"    (∀ l : Fin 32, 2 ^ {kLog} ∣ ({swLit}.apply ({addrFn} l)).toNat ↔ 2 ^ {kLog} ∣ ({addrFn} l).toNat) ∧"
+          thms := thms.push s!"    (∀ (m : Nat) (l : Fin 32), ({addrFn} l).toNat < m * 2 ^ {swLit}.windowBits →"
+          thms := thms.push s!"      ({swLit}.apply ({addrFn} l)).toNat < m * 2 ^ {swLit}.windowBits) :="
+          thms := thms.push s!"  TileCert.Hardware.certified_swizzle_rewrite_sound (w := 32) (k := {kLog}) (Val := Val)"
+          thms := thms.push s!"    ⟨{sw.B}, {sw.M}, {sw.S}⟩ (by decide) (by decide) .{wStr}"
+          thms := thms.push s!"    {addrFn} (by decide)"
           thms := thms.push ""
       | .padRowStride base stride pad _ =>
           let nm := s!"k{kIdx}_pc{pc}_suggested_pad"
@@ -143,7 +159,7 @@ def appendNvidiaSuggestedFixCerts (certTxt : String) (endMarker label : String)
           thms := thms.push "  decide"
           thms := thms.push ""
   if thms.isEmpty then return certTxt
-  let withImport := certTxt.replace "import TileCert.Hardware.BankModel\n" "import TileCert.Hardware.BankModel\nimport TileCert.Hardware.OptimizerModel\n"
+  let withImport := certTxt.replace "import TileCert.Hardware.BankModel\n" "import TileCert.Hardware.BankModel\nimport TileCert.Hardware.OptimizerModel\nimport TileCert.Hardware.RewritePreservation\n"
   let body := String.intercalate "\n" thms.toList
   withImport.replace endMarker (body ++ endMarker)
 

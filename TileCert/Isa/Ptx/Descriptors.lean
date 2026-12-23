@@ -67,6 +67,7 @@ structure PtxSiteResult where
   kind                  : AccessKind := .load
   ptxasFusedWidth?      : Option AccessWidth := none
   ptxasFusedMaxWay?     : Option Nat := none
+  hasUnresolvedGuard    : Bool := false
   deriving Repr
 
 instance : Inhabited PtxSiteResult where

@@ -372,8 +372,9 @@ def evalSmemSiteConcrete (st : SassState) (ins : SassInstr)
   let aval := evalMemAddr st addrTok
   let some (addrsU32, isUnifAddr) := resolveConcreteAddr? mask aval | return none
   let addrsNat := addrsU32.map UInt32.toNat
-  let (bcf0, mw0, ex0) := fastMaskedBankStatsArr kind width mask addrsNat
   let hasUnknownGuard := ins.guard.isSome && (st.evalGuardMask ins.guard).isNone
+  let useCompacted := width.loadCompacts kind mask || (hasUnknownGuard && width.canCompact kind)
+  let (bcf0, mw0, ex0) := fastMaskedBankStatsArrC kind width useCompacted mask addrsNat
   let electedUnif := isUnifAddr && (st.seenCondBranch || ins.guard.isSome)
   let (bcf, mw, ex) :=
     if kind == .atomic && (electedUnif || hasUnknownGuard) then (true, 1, 0)

@@ -15,4 +15,5 @@
 import TileCert.Isa.Soundness.Core
 import TileCert.Isa.Soundness.CertAst
 import TileCert.Isa.Soundness.CfgAndSafety
+import TileCert.Isa.Soundness.CfgEmit
 import TileCert.Isa.Soundness.Sass

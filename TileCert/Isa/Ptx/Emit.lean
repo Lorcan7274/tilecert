@@ -325,11 +325,18 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
                 lines := lines.push ""
           | _ => pure ()
         else
-          lines := lines.push s!"/-- Verified NVPTX `{s.opcode}` at pc={s.pc} (active_lanes={s.activeLanes}). -/"
-          lines := lines.push s!"theorem {thmName}{userAssumeBinders} :"
-          lines := lines.push s!"    MaskedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
-          lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide)"
-          lines := lines.push ""
+          if s.hasUnresolvedGuard && w.canCompact kind then
+            lines := lines.push s!"/-- Verified NVPTX `{s.opcode}` at pc={s.pc} (unresolved dynamic guard: compacted-phase soundness for all dynamic subset masks). -/"
+            lines := lines.push s!"theorem {thmName}{userAssumeBinders} :"
+            lines := lines.push s!"    CompactedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+            lines := lines.push s!"  (fastCompactedBankConflictFree_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide)"
+            lines := lines.push ""
+          else
+            lines := lines.push s!"/-- Verified NVPTX `{s.opcode}` at pc={s.pc} (active_lanes={s.activeLanes}). -/"
+            lines := lines.push s!"theorem {thmName}{userAssumeBinders} :"
+            lines := lines.push s!"    MaskedBankConflictFree {kindCtor} {wCtor} {s.activeMask} (fun l => (#[{arrStr}] : Array Nat)[l.val]!) :="
+            lines := lines.push s!"  (fastMaskedBankStats_bcf_iff {kindCtor} {wCtor} {s.activeMask} _).mp (by decide)"
+            lines := lines.push ""
         -- Emit AST-linked string-free `PtxCertInstr` soundness theorem via `ptx_ast_cert_theorem`
         let useShifted := s.hasAlignedBase && s.sampleAddrs.all (fun a => a < 2 ^ 31)
         let compiled? := match s.certExpr? with
@@ -342,7 +349,8 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
                 if useShifted then "(PtxCertAbsState.init 7).withBaseReg 0"
                 else "PtxCertAbsState.init 7"
               let (stE, gStr) :=
-                if s.activeMask == fullWarpMask32 then (baseSt, ".none")
+                if s.hasUnresolvedGuard && w.canCompact kind then (baseSt, "(.pos 0)")
+                else if s.activeMask == fullWarpMask32 then (baseSt, ".none")
                 else (s!"({baseSt}).setPred 0 (some {s.activeMask})", "(.pos 0)")
               let (allIns, finalOp) :=
                 if useShifted then
@@ -354,7 +362,8 @@ def emitPtxLeanCert (ks : Array PtxKernelResult) (maxCertSites : Nat := 32) : St
               let valCtor := if useShifted then ".shifted" else ".exact"
               let baseSt := s!"(PtxCertAbsState.init 7).setReg 1 ({valCtor} (fun l => UInt32.ofNat ((#[{arrStr}] : Array Nat)[l.val]!)))"
               let (stE, gStr) :=
-                if s.activeMask == fullWarpMask32 then (baseSt, ".none")
+                if s.hasUnresolvedGuard && w.canCompact kind then (baseSt, "(.pos 0)")
+                else if s.activeMask == fullWarpMask32 then (baseSt, ".none")
                 else (s!"({baseSt}).setPred 0 (some {s.activeMask})", "(.pos 0)")
               (stE, [s!".smemMem {wCtor} {kindCtor} {gStr} (.reg 1) 0"])
         lines := lines.push s!"/-- End-to-end AST soundness certificate (`PtxCertInstr` → `AllPtxSitesBcf`) for `{s.opcode}` at pc={s.pc}. -/"

@@ -767,6 +767,10 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       if isCpAsync then cpAsyncAccessInfo op ins.srcs
       else (ptxAccessBytes op, ptxAccessWidth op)
     let activeLanes := popcount32 activeMask
+    let unresolvedGuard :=
+      hasAnyUnresolvedPtxGuard k cfg allDefs pcI constArgs siteWarpIdx
+    let useCompacted :=
+      w.loadCompacts kind activeMask || (unresolvedGuard && w.canCompact kind)
     let laneLimit := min 32 (w.numPhases * w.lanesPerPhase)
     let inLp := if pcI < cfg.loopPcs.size then cfg.loopPcs[pcI]! else false
     let bbId := if pcI < cfg.pcToBb.size then cfg.pcToBb[pcI]! else 0
@@ -836,7 +840,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                   addrs := addrs.set! li a
                   if ab > 1 && !misaligned && (a % ab != 0) then
                     misaligned := true
-              let (_, mw, ex) := fastMaskedBankStatsArr kind w activeMask addrs
+              let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
               if mw > worstWay then worstWay := mw
               if ex > worstExcess then worstExcess := ex
               if isSt && !writeRace then
@@ -876,7 +880,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
                 addrs := addrs.set! li a
                 if ab > 1 && !misaligned && (a % ab != 0) then
                   misaligned := true
-            let (_, mw, ex) := fastMaskedBankStatsArr kind w activeMask addrs
+            let (_, mw, ex) := fastMaskedBankStatsArrC kind w useCompacted activeMask addrs
             if mw > worstWay then worstWay := mw
             if ex > worstExcess then worstExcess := ex
             if isSt && !writeRace then
@@ -1167,7 +1171,8 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
         priorityScore := priorityScore,
         hasAlignedBase := hadAlignedBase,
         certExpr? := some expr,
-        kind := kind
+        kind := kind,
+        hasUnresolvedGuard := unresolvedGuard
       }
       break
     if !didSlice && parametricSites.size < 64 then
