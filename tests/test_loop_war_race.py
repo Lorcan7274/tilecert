@@ -293,7 +293,9 @@ def test_ptx_loop_war_race_detected_json_sarif_and_lean_cert(tmp_path: Path, ver
     lws = k["loop_war_findings"]
     assert len(lws) == 1
     assert lws[0]["base_sym"] == "sh_buf"
-    assert lws[0]["lean_verified"] is True
+    assert lws[0]["evaluator"] == "tilecert_lean_native"
+    assert lws[0]["cert_replayed"] is False
+    assert "lean_verified" not in lws[0]
     assert lws[0]["overlap_lo"] < lws[0]["overlap_hi"]
 
     sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
@@ -607,7 +609,9 @@ def test_amdgpu_loop_war_race_detected_json_sarif_and_lean_cert(tmp_path: Path, 
     lws = k["loop_war_findings"]
     assert len(lws) == 1
     assert lws[0]["base_sym"] == "lds"
-    assert lws[0]["lean_verified"] is True
+    assert lws[0]["evaluator"] == "tilecert_lean_native"
+    assert lws[0]["cert_replayed"] is False
+    assert "lean_verified" not in lws[0]
     assert lws[0]["overlap_lo"] < lws[0]["overlap_hi"]
 
     sarif = json.loads(sarif_path.read_text(encoding="utf-8"))

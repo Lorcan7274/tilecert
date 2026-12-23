@@ -61,6 +61,8 @@ structure SassParamSiteResult where
   badResidues       : List Nat
   worstWay          : Nat
   worstWitness      : Option Nat
+  periodicityProved : Bool := false
+  proofMethod       : String := "bounded_sample"
   sourceFile        : Option String := none
   sourceLine        : Option Nat := none
   deriving Repr

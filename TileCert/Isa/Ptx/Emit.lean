@@ -54,7 +54,8 @@ private def ptxSiteToJson (s : PtxSiteResult) : String :=
     s!"\"stage_mod\":{jsonOptNat s.stageMod}",
     s!"\"has_unresolved_guard\":{s.hasUnresolvedGuard}",
     s!"\"compaction_triggered\":{s.compactionTriggered}",
-    "\"lean_verified\":true"
+    "\"evaluator\":\"tilecert_lean_native\"",
+    "\"cert_replayed\":false"
   ] ++ "}"
 
 private def ptxGlobalSiteToJson (g : PtxGlobalSiteResult) : String :=

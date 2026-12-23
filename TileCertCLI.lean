@@ -1715,18 +1715,34 @@ private def parseJsonStrAfter (chunk key : String) : Option String :=
   | _ => none
 
 /-- Parse a user-supplied JSON parameter grid file (either `[{...}, ...]` or
-    `{"arch": "sm90", "width": "b128", "points": [{...}, ...]}`) into `(arch?, width?, points)`. -/
-private def parseParamGridJson (txt : String) (defaultPat : ParamAccessPattern) :
+    `{"arch": "sm90", "width": "b128", "points": [{...}, ...]}`) into `(arch?, width?, points)`.
+    Strictly rejects unknown `arch`/`width`/`access_pattern` values and malformed point objects
+    missing required fields (`B`, `M`, `S`, `row_bytes`) rather than silently dropping points. -/
+private def parseParamGridJson (txt : String) (defaultArch : ParamArch) (defaultPat : ParamAccessPattern) :
     Except String (Option ParamArch × Option AccessWidth × List ParamSwizzlePoint) := do
-  let arch? := (parseJsonStrAfter txt "arch").bind parseParamArchOpt
-  let width? := (parseJsonStrAfter txt "width").bind parseWidthOpt
+  let arch? ← match parseJsonStrAfter txt "arch" with
+    | none => pure none
+    | some s =>
+        match parseParamArchOpt s with
+        | some a => pure (some a)
+        | none => throw s!"unknown arch '{s}' in grid JSON"
+  let width? ← match parseJsonStrAfter txt "width" with
+    | none => pure none
+    | some s =>
+        match parseWidthOpt s with
+        | some w => pure (some w)
+        | none => throw s!"unknown width '{s}' in grid JSON"
+  let effLanes := (arch?.getD defaultArch).numLanes
   let body :=
     match txt.splitOn "\"points\"" with
     | _ :: rest :: _ => rest
     | _ => txt
   -- Extract `{ ... }` object blocks
   let rawObjs := (body.splitOn "{").drop 1
+  if rawObjs.isEmpty then
+    throw "no swizzle grid point objects found (each point requires B, M, S, row_bytes)"
   let mut pts : List ParamSwizzlePoint := []
+  let mut idx : Nat := 0
   for raw in rawObjs do
     let obj := match raw.splitOn "}" with | h :: _ => h | [] => raw
     let b? := parseJsonNatAfter obj "B"
@@ -1740,19 +1756,23 @@ private def parseParamGridJson (txt : String) (defaultPat : ParamAccessPattern) 
         let paramN := (parseJsonNatAfter obj "param_n").getD rowB
         let paramSub := (parseJsonNatAfter obj "param_sub").getD 0
         let defBuf :=
-          let rawBuf := max (rowB * 32) sw.spanSize
+          let rawBuf := max (max (rowB * effLanes) (vecB * effLanes)) sw.spanSize
           ((rawBuf + sw.spanSize - 1) / sw.spanSize) * sw.spanSize
         let bufB := (parseJsonNatAfter obj "buf_bytes").getD defBuf
-        let pat := ((parseJsonStrAfter obj "access_pattern").bind ParamAccessPattern.ofString?).getD defaultPat
+        let pat ← match parseJsonStrAfter obj "access_pattern" with
+          | none => pure defaultPat
+          | some ps =>
+              match ParamAccessPattern.ofString? ps with
+              | some p => pure p
+              | none => throw s!"point {idx}: unknown access_pattern '{ps}'"
         pts := pts ++ [{
           paramN := paramN, paramSub := paramSub, swizzle := sw,
           vecBytes := vecB, rowBytes := rowB, bufBytes := bufB, accessPattern := pat
         }]
-    | _, _, _, _ => pure ()
-  if pts.isEmpty then
-    .error "no valid swizzle grid points found (each point requires B, M, S, row_bytes)"
-  else
-    .ok (arch?, width?, pts)
+    | _, _, _, _ =>
+        throw s!"malformed swizzle grid point at index {idx} (each point requires integer B, M, S, row_bytes)"
+    idx := idx + 1
+  return (arch?, width?, pts)
 
 private def cmdCheckParametric (args : List String) : IO UInt32 := do
   let mut preset? : Option String := none
@@ -1824,6 +1844,9 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
     | [] => break
 
   if let some pName := strideParam? then
+    if certOut?.isSome then
+      IO.eprintln "ERROR: --emit-cert is not supported with --stride-param (use synth-pad --emit-cert or --swizzle-grid / --preset / --grid-file)"
+      return 2
     let alignReq := max 1 width.bytesPerAccess
     let step := match alignOverride? with
       | some s => s
@@ -1875,7 +1898,7 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
     let txt ← match ← readTextFileSafe gf with
       | .ok s => pure s
       | .error e => IO.eprintln s!"ERROR: {e}"; return 2
-    match parseParamGridJson txt accessPat with
+    match parseParamGridJson txt arch accessPat with
     | .error e => IO.eprintln s!"ERROR: {gf}: {e}"; return 2
     | .ok (fa?, fw?, fpts) =>
         if let some fa := fa? then gridArch := fa

@@ -198,7 +198,8 @@ def jsonLoopWarFinding (lw : LoopWarFinding) : String :=
     s!"\"write_op\":{jsonStr lw.writeOp}",
     s!"\"overlap_lo\":{lw.overlapLo}",
     s!"\"overlap_hi\":{lw.overlapHi}",
-    "\"lean_verified\":true"
+    "\"evaluator\":\"tilecert_lean_native\"",
+    "\"cert_replayed\":false"
   ] ++ "}"
 
 /-- Emit kernel-checkable Lean 4 counterexample theorems (`checkLoopWarRaceFree_false_implies_race`)

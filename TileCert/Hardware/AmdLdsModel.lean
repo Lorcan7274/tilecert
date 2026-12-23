@@ -449,6 +449,39 @@ def fastMaskedAmdLdsStatsArr (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLds
     accEx := accEx + (pm - 1)
   return (accMw == 1, accMw, accEx)
 
+/-- Strict no-broadcast bank-load check for AMD CDNA3/CDNA4 LDS: returns `true` iff in every
+    phase, every bank receives at most `baselineCyclesK arch kind` raw `(lane, word)` hits
+    WITHOUT relying on word-level broadcast deduplication. Because bank indices depend only on
+    `addr % (4 * effectiveBanks)`, passing this check guarantees conflict-freedom for every
+    address vector congruent modulo `4 * effectiveBanks` regardless of upper address bits. -/
+def fastMaskedAmdLdsNoBroadcastOk (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
+    (mask : Nat) (addrs : Array Nat) : Bool := Id.run do
+  let nb := w.effectiveBanksK arch kind
+  let bankMask := nb - 1
+  let bc := if kind == .atomic then 1 else w.baselineCyclesK arch kind
+  let nPh := w.numPhasesK arch kind
+  let lpp := w.lanesPerPhaseK arch kind
+  let wpl := w.wordsPerLane
+  let isCdna3B128Ld := arch == .cdna3 && kind == .load && w == .b128
+  let mut bankCnt : Array Nat := Array.replicate nb 0
+  for p in [0:nPh] do
+    if p > 0 then
+      for b in [0:nb] do
+        bankCnt := bankCnt.set! b 0
+    for k in [0:lpp] do
+      let lane :=
+        if isCdna3B128Ld then (p / 2) * 32 + (p % 2) * 8 + (k / 8) * 16 + (k % 8)
+        else p * lpp + k
+      if mask.testBit lane then
+        let a0 := if lane < addrs.size then addrs[lane]! else 0
+        let w0 := a0 >>> 2
+        for j in [0:wpl] do
+          let bk := (w0 + j) &&& bankMask
+          let c' := bankCnt[bk]! + 1
+          if c' > bc then return false
+          bankCnt := bankCnt.set! bk c'
+  return true
+
 /-- Unmasked fast runtime evaluator (`EXEC = 0xFFFFFFFFFFFFFFFF`). -/
 def fastAmdLdsStats (arch : AmdGpuArch) (w : AmdLdsWidth) (addr : Fin 64 → Nat) :
     Bool × Nat × Nat :=

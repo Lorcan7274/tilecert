@@ -493,6 +493,110 @@ def AmdSymExpr.additiveUniformInfo (pv : String) : AmdSymExpr → Bool × Bool �
 def AmdSymExpr.isAdditiveUniformInParam (pv : String) (e : AmdSymExpr) : Bool :=
   (e.additiveUniformInfo pv).2.2
 
+/-- Exact structural bilinear polynomial `(c0, cL, cP, cLP)` over `Nat` representing
+    `c0 + cL * lane + cP * p + cLP * lane * p` for AMDGPU symbolic expressions. Rejects
+    every bitwise, shift-right, clamp, or nonlinear op so affine certificates can never be
+    inferred from finite sample points. -/
+private def AmdSymExpr.matchBilinLP (pv : String) : AmdSymExpr → Option (Nat × Nat × Nat × Nat)
+  | .const c => some (c, 0, 0, 0)
+  | .lane wOff => some (wOff, 1, 0, 0)
+  | .concrete arr =>
+      if arr.size == 64 then
+        let a0 := arr[0]!.toNat
+        let a1 := arr[1]!.toNat
+        if a1 ≥ a0 then
+          let st := a1 - a0
+          if (List.range 64).all (fun i => arr[i]!.toNat == a0 + i * st) then
+            some (a0, st, 0, 0)
+          else none
+        else none
+      else none
+  | .param nm => if nm == pv then some (0, 0, 1, 0) else none
+  | .bin .add a b => do
+      let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+      let (b0, bL, bP, bLP) ← b.matchBilinLP pv
+      some (a0 + b0, aL + bL, aP + bP, aLP + bLP)
+  | .bin .lshl a b =>
+      match b.constValOpt with
+      | some s =>
+          if s ≤ 20 then do
+            let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+            let f := 1 <<< s
+            some (a0 * f, aL * f, aP * f, aLP * f)
+          else none
+      | none => none
+  | .bin .lshlrev a b =>
+      match a.constValOpt with
+      | some s =>
+          if s ≤ 20 then do
+            let (b0, bL, bP, bLP) ← b.matchBilinLP pv
+            let f := 1 <<< s
+            some (b0 * f, bL * f, bP * f, bLP * f)
+          else none
+      | none => none
+  | .bin .mul a b => do
+      let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+      let (b0, bL, bP, bLP) ← b.matchBilinLP pv
+      if aL == 0 && aP == 0 && aLP == 0 then
+        some (a0 * b0, a0 * bL, a0 * bP, a0 * bLP)
+      else if bL == 0 && bP == 0 && bLP == 0 then
+        some (a0 * b0, aL * b0, aP * b0, aLP * b0)
+      else if aP == 0 && aLP == 0 && bL == 0 && bLP == 0 then
+        some (a0 * b0, aL * b0, a0 * bP, aL * bP)
+      else if aL == 0 && aLP == 0 && bP == 0 && bLP == 0 then
+        some (a0 * b0, a0 * bL, aP * b0, aP * bL)
+      else none
+  | .tri .lshlAdd a b c =>
+      match b.constValOpt with
+      | some s =>
+          if s ≤ 20 then do
+            let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+            let (c0, cL, cP, cLP) ← c.matchBilinLP pv
+            let f := 1 <<< s
+            some (a0 * f + c0, aL * f + cL, aP * f + cP, aLP * f + cLP)
+          else none
+      | none => none
+  | .tri .addLshl a b c =>
+      match c.constValOpt with
+      | some s =>
+          if s ≤ 20 then do
+            let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+            let (b0, bL, bP, bLP) ← b.matchBilinLP pv
+            let f := 1 <<< s
+            some ((a0 + b0) * f, (aL + bL) * f, (aP + bP) * f, (aLP + bLP) * f)
+          else none
+      | none => none
+  | .tri .add3 a b c => do
+      let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+      let (b0, bL, bP, bLP) ← b.matchBilinLP pv
+      let (c0, cL, cP, cLP) ← c.matchBilinLP pv
+      some (a0 + b0 + c0, aL + bL + cL, aP + bP + cP, aLP + bLP + cLP)
+  | .tri .mad a b c => do
+      let (a0, aL, aP, aLP) ← a.matchBilinLP pv
+      let (b0, bL, bP, bLP) ← b.matchBilinLP pv
+      let (c0, cL, cP, cLP) ← c.matchBilinLP pv
+      let (p0, pL, pP, pLP) ←
+        if aL == 0 && aP == 0 && aLP == 0 then
+          some (a0 * b0, a0 * bL, a0 * bP, a0 * bLP)
+        else if bL == 0 && bP == 0 && bLP == 0 then
+          some (a0 * b0, aL * b0, aP * b0, aLP * b0)
+        else if aP == 0 && aLP == 0 && bL == 0 && bLP == 0 then
+          some (a0 * b0, aL * b0, a0 * bP, aL * bP)
+        else if aL == 0 && aLP == 0 && bP == 0 && bLP == 0 then
+          some (a0 * b0, a0 * bL, aP * b0, aP * bL)
+        else none
+      some (p0 + c0, pL + cL, pP + cP, pLP + cLP)
+  | _ => none
+
+/-- Structurally recognize an exact affine column-stride expression `(base + o0) + lane * (pv * sc)`
+    (`sc > 0`, `cL = 0`, `cP = 0`) without finite sampling. -/
+def AmdSymExpr.matchExactAffineCol? (pv : String) (o0 : Nat) (e : AmdSymExpr) : Option (Nat × Nat) :=
+  match e.matchBilinLP pv with
+  | some (c0, 0, 0, cLP) =>
+      let base := c0 + o0
+      if cLP > 0 && base < 0x80000000 && cLP < 0x100000 then some (base, cLP) else none
+  | _ => none
+
 def AmdSymExpr.paramVars? (e : AmdSymExpr) : Option (List String) :=
   let rec go (x : AmdSymExpr) (acc : List String) : Option (List String) :=
     match x with

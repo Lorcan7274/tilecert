@@ -236,7 +236,7 @@ private def sassParamSiteToJson (p : SassParamSiteResult) : String :=
   jsonParamSite p.pc p.opcode kindStr
     [ s!"\"access_bytes\":{p.accessBytes}", s!"\"is_store\":{p.isStore}" ]
     p.activeMask p.activeLanes p.inLoop p.paramName none
-    p.modulus p.alignStep true "periodic_exact" p.verdict.toStr p.precondition
+    p.modulus p.alignStep p.periodicityProved p.proofMethod p.verdict.toStr p.precondition
     p.goodResidues p.badResidues p.worstWay p.worstWitness p.sourceFile p.sourceLine
 
 def sassKernelToJson (k : SassKernelResult) : String := Id.run do

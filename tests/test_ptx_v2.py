@@ -72,7 +72,9 @@ def test_cli_audit_ptx_audit_binary_and_wrap_nvcc(tmp_path: Path):
     assert r1.returncode == 0, r1.stdout + r1.stderr
     jdata = json.loads(json_out.read_text())["files"][0]["kernels"]
     assert len(jdata) == 1 and jdata[0]["ok"] and jdata[0]["smem_sites_verified_bcf"] == 1
-    assert jdata[0]["smem_site_reports"][0]["lean_verified"] is True
+    assert jdata[0]["smem_site_reports"][0]["evaluator"] == "tilecert_lean_native"
+    assert jdata[0]["smem_site_reports"][0]["cert_replayed"] is False
+    assert "lean_verified" not in jdata[0]["smem_site_reports"][0]
     sdata = json.loads(sarif_out.read_text())
     assert sdata["version"] == "2.1.0" and sdata["runs"][0]["results"] == []
 

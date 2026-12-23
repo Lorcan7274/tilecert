@@ -230,17 +230,35 @@ def auditSassFunction (arch name : String) (lines : Array String) (checkGlobal :
                         for li in [0:32] do
                           if mask.testBit li then g := Nat.gcd g coeffA[li]!.toNat
                         return max 1 g
-                      let effPeriod := max paramStep (128 / coeffGcd)
+                      let allCoeffUniform : Bool := Id.run do
+                        let mut first? : Option UInt32 := none
+                        for li in [0:32] do
+                          if mask.testBit li then
+                            match first? with
+                            | none => first? := some coeffA[li]!
+                            | some c0 => if coeffA[li]! != c0 then return false
+                        return true
+                      let effPeriod :=
+                        if allCoeffUniform then max paramStep (128 / coeffGcd)
+                        else max paramStep (128 / coeffGcd)
                       let analysis := analyzeNvidiaSymbolicParam pname kind width mask evalAt paramStep effPeriod
+                      let isPer :=
+                        allCoeffUniform ||
+                        (analysis.verdict != .alwaysConflict && analysis.allGoodBankDistinct)
+                      let proofMeth := if isPer then "periodic_exact" else "bounded_sample"
+                      let preStr :=
+                        if isPer then analysis.precondition
+                        else analysis.precondition ++ " (bounded sample: broadcast-dependent op on param)"
                       parametricSites := parametricSites.push {
                         pc := ins.pc, opcode := op, kind, accessWidth := width,
                         accessBytes := alignReq, isStore := kind == .store,
                         activeMask := mask, activeLanes := actLanes, inLoop,
                         paramName := analysis.paramName, modulus := analysis.modulus,
                         alignStep := analysis.alignStep, verdict := analysis.verdict,
-                        precondition := analysis.precondition,
+                        precondition := preStr,
                         goodResidues := analysis.goodResidues, badResidues := analysis.badResidues,
                         worstWay := analysis.worstWay, worstWitness := analysis.worstWitness,
+                        periodicityProved := isPer, proofMethod := proofMeth,
                         sourceFile := ins.sourceFile, sourceLine := ins.sourceLine
                       }
                     else

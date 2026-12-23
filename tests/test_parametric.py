@@ -1029,3 +1029,189 @@ amd_b64_aligned:
     assert "maskedAmdLdsConflictFree_of_bv32_cdna4_b64" in c3, c3
     assert "(halign_p : (p &&& 7#32) = 0#32)" in c3, c3
     verify_lean_cert(cert_amd_b64, allow_bv_decide=True)
+
+
+def test_parametric_soundness_counterexamples_rejected(tmp_path: Path):
+    """Permanent negative regressions for broadcast-dependent periodicity, sampled affine
+    recognition, custom-grid access-width/alignment/bounds checks, malformed grid JSON,
+    and truthful native JSON provenance (no hardcoded `lean_verified: true`)."""
+    # 1a. Broadcast-dependent low-7-bit counterexample: a(l, p) = l * (p & 256)
+    # Low 7 bits are always 0, so naive mod-128 checks p in [128..255] (broadcast, 0 conflicts)
+    # and misses p = 256 (32-way conflict!). Full-32-bit periodicity (period 512) MUST catch it!
+    p1a = tmp_path / "bcast_p256.ptx"
+    p1a.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry bcast_p256_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    and.b32 %r3, %r2, 256;
+    mul.lo.u32 %r4, %r1, %r3;
+    ld.shared.u32 %r5, [%r4];
+    ret;
+}
+""")
+    r1a = _run_lean(["audit-ptx", str(p1a), "--arch", "sm_90a", "--strict", "--json"])
+    assert r1a.returncode == 1, r1a.stdout + r1a.stderr
+    ps1a = json.loads(r1a.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps1a["verdict"] == "CONDITIONAL_BCF", ps1a
+    assert ps1a["worst_way"] == 32, ps1a
+    assert ps1a["modulus"] == 512, ps1a
+
+    # 1b. High-bit broadcast counterexample above 2^10 window: a(l, p) = l * (p & 65536)
+    # Must NOT mark periodicity_proved=True or pass --strict!
+    p1b = tmp_path / "bcast_p65536.ptx"
+    p1b.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry bcast_p65536_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    and.b32 %r3, %r2, 65536;
+    mul.lo.u32 %r4, %r1, %r3;
+    ld.shared.u32 %r5, [%r4];
+    ret;
+}
+""")
+    r1b = _run_lean(["audit-ptx", str(p1b), "--arch", "sm_90a", "--strict", "--json"])
+    assert r1b.returncode == 1, r1b.stdout + r1b.stderr
+    ps1b = json.loads(r1b.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps1b["periodicity_proved"] is False, ps1b
+    assert ps1b["proof_method"] == "bounded_sample", ps1b
+
+    # 1c. Full-word periodic with high mulG: a(l, p) = l * ((p & 127) * 128)
+    # paramMulPow2 must NOT shrink full-word period 128 down to 1 and miss p=129 (32-way conflict)!
+    p1c = tmp_path / "bcast_mul128.ptx"
+    p1c.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry bcast_mul128_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[32768];
+    .reg .b32 %r<8>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    and.b32 %r3, %r2, 127;
+    shl.b32 %r4, %r3, 7;
+    mul.lo.u32 %r5, %r1, %r4;
+    ld.shared.u32 %r6, [%r5];
+    ret;
+}
+""")
+    r1c = _run_lean(["audit-ptx", str(p1c), "--arch", "sm_90a", "--strict", "--json"])
+    assert r1c.returncode == 1, r1c.stdout + r1c.stderr
+    ps1c = json.loads(r1c.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps1c["verdict"] == "CONDITIONAL_BCF", ps1c
+    assert ps1c["worst_way"] == 32, ps1c
+
+    # 2. Sampled affine recognition counterexample: a(l, p) = 4 * l * (p + ((p & 2) >> 1))
+    # Matches 4*l*p at p in {128, 129, 132, 136}, but at p = 3 actual stride is 16 (4-way conflict!).
+    # Structural matcher MUST refuse to emit an affine theorem for 4*l*p!
+    p2 = tmp_path / "affine_trap.ptx"
+    cert2 = tmp_path / "affine_trap_cert.lean"
+    p2.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry affine_trap_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<10>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    and.b32 %r3, %r2, 2;
+    shr.u32 %r4, %r3, 1;
+    add.u32 %r5, %r2, %r4;
+    mul.lo.u32 %r6, %r1, %r5;
+    shl.b32 %r7, %r6, 2;
+    ld.shared.u32 %r8, [%r7];
+    ret;
+}
+""")
+    r2 = _run_lean(["audit-ptx", str(p2), "--arch", "sm_90a", "--json", "--emit-cert", str(cert2)])
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    ps2 = json.loads(r2.stdout)["kernels"][0]["parametric_sites"][0]
+    assert 3 not in ps2["good_residues"], ps2
+    assert 3 in ps2["bad_residues"], ps2
+    c2_txt = cert2.read_text()
+    assert "nvidia_col_stride_b32_bcf_iff" not in c2_txt, c2_txt
+
+    # 3a. Custom grid counterexample: w=b128 (16B) with vec_bytes=4, buf_bytes=500 -> MUST FAIL!
+    g_mismatch = tmp_path / "grid_vec_mismatch.json"
+    g_mismatch.write_text(json.dumps({
+        "arch": "sm90",
+        "width": "b128",
+        "points": [{"B": 0, "M": 2, "S": 0, "row_bytes": 16, "vec_bytes": 4, "buf_bytes": 500}],
+    }))
+    r3a = _run_lean(["check-parametric", "--grid-file", str(g_mismatch), "--json"])
+    assert r3a.returncode == 1, r3a.stdout + r3a.stderr
+    d3a = json.loads(r3a.stdout)
+    assert d3a["verified"] is False
+    assert d3a["counterexample"]["reason"] == "vector_alignment_broken", d3a
+
+    # 3b. Custom grid OOB counterexample: w=b128, vec_bytes=16, row_bytes=16, buf_bytes=500 -> lane 31 reaches 512!
+    g_oob = tmp_path / "grid_oob.json"
+    g_oob.write_text(json.dumps({
+        "arch": "sm90",
+        "width": "b128",
+        "points": [{"B": 0, "M": 4, "S": 0, "row_bytes": 16, "vec_bytes": 16, "buf_bytes": 500}],
+    }))
+    r3b = _run_lean(["check-parametric", "--grid-file", str(g_oob), "--json"])
+    assert r3b.returncode == 1, r3b.stdout + r3b.stderr
+    d3b = json.loads(r3b.stdout)
+    assert d3b["verified"] is False
+    assert d3b["counterexample"]["reason"] in ("buffer_span_mismatch", "out_of_bounds_access"), d3b
+
+    # 3c. Custom grid misaligned row_bytes=12 for b128 -> MUST FAIL alignment check!
+    g_misalign = tmp_path / "grid_misalign.json"
+    g_misalign.write_text(json.dumps({
+        "arch": "sm90",
+        "width": "b128",
+        "points": [{"B": 0, "M": 4, "S": 0, "row_bytes": 12, "vec_bytes": 16, "buf_bytes": 1024}],
+    }))
+    r3c = _run_lean(["check-parametric", "--grid-file", str(g_misalign), "--json"])
+    assert r3c.returncode == 1, r3c.stdout + r3c.stderr
+    d3c = json.loads(r3c.stdout)
+    assert d3c["verified"] is False
+    assert d3c["counterexample"]["reason"] == "vector_alignment_broken", d3c
+
+    # 3d. Malformed grid point MUST return exit 2 instead of silently dropping!
+    g_bad = tmp_path / "grid_malformed.json"
+    g_bad.write_text(json.dumps({
+        "arch": "sm90",
+        "width": "b128",
+        "points": [
+            {"B": 3, "M": 4, "S": 3, "row_bytes": 128},
+            {"B": 3, "M": 4},
+        ],
+    }))
+    r3d = _run_lean(["check-parametric", "--grid-file", str(g_bad), "--json"])
+    assert r3d.returncode == 2, r3d.stdout + r3d.stderr
+    assert "malformed" in r3d.stderr.lower(), r3d.stderr
+
+    # 3e. --stride-param with --emit-cert MUST fail loudly (exit 2) instead of silently skipping cert!
+    r3e = _run_lean(["check-parametric", "--stride-param", "N", "--emit-cert", str(tmp_path / "sp.lean")])
+    assert r3e.returncode == 2, r3e.stdout + r3e.stderr
+
+    # 4. Conflicting PTX site MUST NOT emit `"lean_verified": true`!
+    p_conf = tmp_path / "conf_prov.ptx"
+    p_conf.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry conf_prov_k() {
+    .shared .align 16 .b8 smem[8192];
+    .reg .b32 %r<4>;
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 7;
+    ld.shared.u32 %r3, [%r2];
+    ret;
+}
+""")
+    r4 = _run_lean(["audit-ptx", str(p_conf), "--arch", "sm_90a", "--json"])
+    assert r4.returncode == 0
+    s4 = json.loads(r4.stdout)["kernels"][0]["smem_site_reports"][0]
+    assert s4["bank_conflict_free"] is False
+    assert s4["evaluator"] == "tilecert_lean_native"
+    assert s4["cert_replayed"] is False
+    assert "lean_verified" not in s4

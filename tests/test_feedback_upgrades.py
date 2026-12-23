@@ -248,7 +248,9 @@ def test_ptx_16bit_signed_ops_and_vector_mov_for_hopper_stmatrix(tmp_path: Path)
     # Exact signed 16-bit arithmetic puts all 32 lanes in [0, 496] (+16B <= 512B);
     # unsigned 32-bit shift/multiply would blow past smem[512] and fail bounds_ok!
     assert s0["bounds_ok"] is True
-    assert s0["lean_verified"] is True
+    assert s0["evaluator"] == "tilecert_lean_native"
+    assert s0["cert_replayed"] is False
+    assert "lean_verified" not in s0
     s1 = k["smem_site_reports"][1]
     assert s1["bounds_ok"] is True
     assert s1["bank_conflict_free"] is True
