@@ -642,10 +642,11 @@ theorem maskedAmdDualLdsConflictFree_amdSite_shifted (arch : AmdGpuArch) (kind :
 /-! ### 2. Abstract Value Domain & Single-Lane Mask Predicates -/
 
 /-- Abstract lane-vector domain tracking exact concrete values, lane-uniform `base`-shifted
-    values (`v l + base`), or `top` (unknown). -/
+    values (`v l + base`), arbitrary lane-uniform values (`∃ u, ∀ l, d l = u`), or `top` (unknown). -/
 inductive AbsLaneVal (n : Nat) where
   | exact (v : Fin n → UInt32)
   | shifted (v : Fin n → UInt32)
+  | uniform
   | top
 
 /-- Concretization of an abstract lane vector against an arbitrary runtime base `base : UInt32`. -/
@@ -653,8 +654,44 @@ def AbsLaneVal.Concretizes {n : Nat} (base : UInt32) :
     AbsLaneVal n → Option (Fin n → UInt32) → Prop
   | .exact v,   some d => ∀ l : Fin n, d l = v l
   | .shifted v, some d => ∀ l : Fin n, d l = v l + base
+  | .uniform,   some d => ∃ u : UInt32, ∀ l : Fin n, d l = u
   | .top,       _      => True
   | _,          none   => False
+
+/-- Check whether every lane of `v` holds the same constant `UInt32`. -/
+def isConstLaneVec {n : Nat} (v : Fin n → UInt32) : Bool :=
+  match n with
+  | 0 => true
+  | _ + 1 => (List.finRange _).all fun l => v l == v ⟨0, Nat.zero_lt_succ _⟩
+
+theorem isConstLaneVec_sound {n : Nat} (v : Fin n → UInt32) (h : isConstLaneVec v = true) :
+    ∃ u : UInt32, ∀ l : Fin n, v l = u := by
+  cases n with
+  | zero => exact ⟨0, fun l => Fin.elim0 l⟩
+  | succ m =>
+      unfold isConstLaneVec at h
+      simp only [List.all_eq_true, List.mem_finRange, beq_iff_eq, forall_const] at h
+      exact ⟨v ⟨0, Nat.zero_lt_succ m⟩, h⟩
+
+theorem maskedBankConflictFreeC_const (kind : AccessKind) (w : AccessWidth) (compacts : Bool)
+    (hkind : kind ≠ .atomic) (mask : Nat) (u : Nat) :
+    MaskedBankConflictFreeC kind w compacts mask (fun _ => u) := by
+  unfold MaskedBankConflictFreeC MaskedPhaseConflictFreeC
+  intro p
+  cases kind with
+  | atomic => exact absurd rfl hkind
+  | load | store =>
+      intro k1 k2 j1 j2 _ _ hbank
+      have hwpl : w.wordsPerLane ≤ 8 := by cases w <;> decide
+      have hj1 : j1.val < 8 := Nat.lt_of_lt_of_le j1.isLt hwpl
+      have hj2 : j2.val < 8 := Nat.lt_of_lt_of_le j2.isLt hwpl
+      dsimp only [bankOf, wordAddr, bankWidthBytes, numBanks] at hbank ⊢
+      omega
+
+private theorem AbsLaneVal.concretizes_uniform_indep {n : Nat} (b1 b2 : UInt32)
+    (d : Option (Fin n → UInt32)) :
+    (AbsLaneVal.uniform (n := n)).Concretizes b1 d → (AbsLaneVal.uniform (n := n)).Concretizes b2 d := by
+  cases d <;> exact id
 
 private theorem AbsLaneVal.concretizes_exact_indep {n : Nat} (b1 b2 : UInt32)
     (v : Fin n → UInt32) (d : Option (Fin n → UInt32)) :
@@ -850,6 +887,11 @@ def evalAbsPtxBinOp (alignBits : Nat) (op : PtxBinOp) (a b : AbsLaneVal 32) : Ab
       match op with
       | .sub => .exact (fun l => va l - vb l)
       | _ => .top
+  | .uniform, .uniform => .uniform
+  | .uniform, .exact vb => if isConstLaneVec vb then .uniform else .top
+  | .exact va, .uniform => if isConstLaneVec va then .uniform else .top
+  | .uniform, .shifted vb => if isConstLaneVec vb then .uniform else .top
+  | .shifted va, .uniform => if isConstLaneVec va then .uniform else .top
   | _, _ => .top
 
 theorem evalAbsPtxBinOp_sound (alignBits : Nat) (op : PtxBinOp)
@@ -863,10 +905,47 @@ theorem evalAbsPtxBinOp_sound (alignBits : Nat) (op : PtxBinOp)
        | _, _ => none) := by
   cases a with
   | top => cases b <;> simp [evalAbsPtxBinOp, AbsLaneVal.Concretizes]
+  | uniform =>
+      cases da with
+      | none => exact False.elim ha
+      | some fda =>
+          rcases ha with ⟨ua, hua⟩
+          cases b with
+          | top => simp [evalAbsPtxBinOp, AbsLaneVal.Concretizes]
+          | uniform =>
+              cases db with
+              | none => exact False.elim hb
+              | some fdb =>
+                  rcases hb with ⟨ub, hub⟩
+                  exact ⟨evalPtxBinOp op ua ub, fun l => by dsimp only; rw [hua l, hub l]⟩
+          | exact vb =>
+              rcases abs_exact_eq hb with rfl
+              by_cases hc : isConstLaneVec vb = true
+              · simp only [evalAbsPtxBinOp, hc, ite_true]
+                rcases isConstLaneVec_sound vb hc with ⟨ub, hub⟩
+                exact ⟨evalPtxBinOp op ua ub, fun l => by dsimp only; rw [hua l, hub l]⟩
+              · simp [evalAbsPtxBinOp, hc, AbsLaneVal.Concretizes]
+          | shifted vb =>
+              rcases abs_shifted_eq hb with rfl
+              by_cases hc : isConstLaneVec vb = true
+              · simp only [evalAbsPtxBinOp, hc, ite_true]
+                rcases isConstLaneVec_sound vb hc with ⟨ub, hub⟩
+                exact ⟨evalPtxBinOp op ua (ub + base), fun l => by dsimp only; rw [hua l, hub l]⟩
+              · simp [evalAbsPtxBinOp, hc, AbsLaneVal.Concretizes]
   | exact va =>
       rcases abs_exact_eq ha with rfl
       cases b with
       | top => simp [evalAbsPtxBinOp, AbsLaneVal.Concretizes]
+      | uniform =>
+          cases db with
+          | none => exact False.elim hb
+          | some fdb =>
+              rcases hb with ⟨ub, hub⟩
+              by_cases hc : isConstLaneVec va = true
+              · simp only [evalAbsPtxBinOp, hc, ite_true]
+                rcases isConstLaneVec_sound va hc with ⟨ua, hua⟩
+                exact ⟨evalPtxBinOp op ua ub, fun l => by dsimp only; rw [hua l, hub l]⟩
+              · simp [evalAbsPtxBinOp, hc, AbsLaneVal.Concretizes]
       | exact vb => rcases abs_exact_eq hb with rfl; exact fun _ => rfl
       | shifted vb =>
           rcases abs_shifted_eq hb with rfl
@@ -880,6 +959,16 @@ theorem evalAbsPtxBinOp_sound (alignBits : Nat) (op : PtxBinOp)
       rcases abs_shifted_eq ha with rfl
       cases b with
       | top => simp [evalAbsPtxBinOp, AbsLaneVal.Concretizes]
+      | uniform =>
+          cases db with
+          | none => exact False.elim hb
+          | some fdb =>
+              rcases hb with ⟨ub, hub⟩
+              by_cases hc : isConstLaneVec va = true
+              · simp only [evalAbsPtxBinOp, hc, ite_true]
+                rcases isConstLaneVec_sound va hc with ⟨ua, hua⟩
+                exact ⟨evalPtxBinOp op (ua + base) ub, fun l => by dsimp only; rw [hua l, hub l]⟩
+              · simp [evalAbsPtxBinOp, hc, AbsLaneVal.Concretizes]
       | exact vb =>
           rcases abs_exact_eq hb with rfl
           cases op with
@@ -1241,6 +1330,7 @@ def checkPtxSiteOk (kind : AccessKind) (w : AccessWidth) (off : Int)
         | .shifted va =>
             (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1 &&
             (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
+        | .uniform => kind != .atomic
         | .top => false
   | none =>
       match absAddr with
@@ -1248,6 +1338,7 @@ def checkPtxSiteOk (kind : AccessKind) (w : AccessWidth) (off : Int)
       | .shifted va =>
           fastCompactedBankConflictFree kind w fullWarpMask32 (ptxSiteAddrFn va off) &&
           (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
+      | .uniform => kind != .atomic
       | .top => false
 
 def checkPtxAstBcf : AbsPtxState → List PtxInstr → Bool
@@ -1286,6 +1377,17 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
           · simp only [hone, Bool.false_eq_true, ite_false] at hhere
             cases absAddr with
             | top => cases hhere
+            | uniform =>
+                rcases hop with ⟨u, hu⟩
+                dsimp only at hhere
+                have hkind : kind ≠ .atomic := by
+                  cases kind with
+                  | atomic => cases hhere
+                  | load | store => intro h; cases h
+                have hfun : ptxSiteAddrFn d off = fun _ => ptxSiteAddrFn (fun _ => u) off ⟨0, by decide⟩ := by
+                  funext l; simp [ptxSiteAddrFn, hu l]
+                rw [hfun]
+                exact maskedBankConflictFreeC_const kind w _ hkind absMask _
             | exact va =>
                 rw [funext hop]
                 exact (fastMaskedBankStats_bcf_iff kind w _ _).mp hhere
@@ -1303,6 +1405,17 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
           apply maskedBankConflictFree_of_compacted kind w dynMask fullWarpMask32 _ (fun l _ => laneActive32_full l)
           cases absAddr with
           | top => cases hhere
+          | uniform =>
+              rcases hop with ⟨u, hu⟩
+              dsimp only at hhere
+              have hkind : kind ≠ .atomic := by
+                cases kind with
+                | atomic => cases hhere
+                | load | store => intro h; cases h
+              have hfun : ptxSiteAddrFn d off = fun _ => ptxSiteAddrFn (fun _ => u) off ⟨0, by decide⟩ := by
+                funext l; simp [ptxSiteAddrFn, hu l]
+              rw [hfun]
+              exact maskedBankConflictFreeC_const kind w _ hkind fullWarpMask32 _
           | exact va =>
               rw [funext hop]
               exact (fastCompactedBankConflictFree_iff kind w fullWarpMask32 _).mp hhere
@@ -1413,11 +1526,11 @@ theorem evalAbsAmdBinOp_sound (alignBits : Nat) (op : AmdBinOp)
        | some va, some vb => some (fun l => evalAmdBinOp op (va l) (vb l))
        | _, _ => none) := by
   cases a with
-  | top => cases b <;> simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
+  | top | uniform => cases b <;> simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
   | exact va =>
       rcases abs_exact_eq ha with rfl
       cases b with
-      | top => simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
+      | top | uniform => simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
       | exact vb => rcases abs_exact_eq hb with rfl; exact fun _ => rfl
       | shifted vb =>
           rcases abs_shifted_eq hb with rfl
@@ -1431,7 +1544,7 @@ theorem evalAbsAmdBinOp_sound (alignBits : Nat) (op : AmdBinOp)
   | shifted va =>
       rcases abs_shifted_eq ha with rfl
       cases b with
-      | top => simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
+      | top | uniform => simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
       | exact vb =>
           rcases abs_exact_eq hb with rfl
           cases op with
@@ -1730,14 +1843,14 @@ def stepAbsAmdInstr (st : AbsAmdState) (ins : AmdInstr) : AbsAmdState :=
       match st.evalOperand src2 with
       | .exact v2   => st.setReg dst (.exact fun l => v2 l + UInt32.ofNat (l.val - 32))
       | .shifted v2 => st.setReg dst (.shifted fun l => v2 l + UInt32.ofNat (l.val - 32))
-      | .top        => st.setReg dst .top
+      | .uniform | .top => st.setReg dst .top
   | .mov dst src =>
       st.setReg dst (st.evalOperand src)
   | .readfirstlane dst src =>
       match st.evalOperand src with
       | .exact v   => st.setReg dst (.exact (laneVecConst (v ⟨0, by decide⟩)))
       | .shifted v => st.setReg dst (.shifted (laneVecConst (v ⟨0, by decide⟩)))
-      | .top       => st.setReg dst .top
+      | .uniform | .top => st.setReg dst .top
   | .binOp op dst a b =>
       st.setReg dst (evalAbsAmdBinOp st.alignBits op (st.evalOperand a) (st.evalOperand b))
   | .triOp op dst a b c =>
@@ -1872,7 +1985,7 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
       have hs := abs.evalOperand_sound dyn base src2 hrel
       dsimp only [stepAbsAmdInstr, stepAmdInstr]
       cases hea : abs.evalOperand src2 with
-      | top => cases dyn.evalOperand src2 <;> exact AbsAmdState.concretizes_setReg hrel dst .top _ trivial
+      | top | uniform => cases dyn.evalOperand src2 <;> exact AbsAmdState.concretizes_setReg hrel dst .top _ trivial
       | exact v2 => rw [hea] at hs; rw [abs_exact_eq hs]; exact AbsAmdState.concretizes_setReg hrel dst _ _ (fun _ => rfl)
       | shifted v2 =>
           rw [hea] at hs; rw [abs_shifted_eq hs]
@@ -1883,7 +1996,7 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
       have hs := abs.evalOperand_sound dyn base src hrel
       dsimp only [stepAbsAmdInstr, stepAmdInstr]
       cases hea : abs.evalOperand src with
-      | top => cases dyn.evalOperand src <;> exact AbsAmdState.concretizes_setReg hrel dst .top _ trivial
+      | top | uniform => cases dyn.evalOperand src <;> exact AbsAmdState.concretizes_setReg hrel dst .top _ trivial
       | exact v => rw [hea] at hs; rw [abs_exact_eq hs]; exact AbsAmdState.concretizes_setReg hrel dst _ _ (fun _ => rfl)
       | shifted v => rw [hea] at hs; rw [abs_shifted_eq hs]; exact AbsAmdState.concretizes_setReg hrel dst _ _ (fun _ => rfl)
   | binOp op dst a b =>
@@ -1972,14 +2085,12 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
           apply AbsAmdState.concretizes_setReg hrel dst
           cases has : abs.evalOperand src with
           | exact _ => rw [has] at hs; simp [AbsLaneVal.Concretizes] at hs
-          | shifted _ => simp [AbsLaneVal.Concretizes]
-          | top => simp [AbsLaneVal.Concretizes]
+          | shifted _ | uniform | top => simp [AbsLaneVal.Concretizes]
       | some ds =>
           rw [hds] at hs
           apply AbsAmdState.concretizes_setReg hrel dst
           cases has : abs.evalOperand src with
-          | top => simp [AbsLaneVal.Concretizes]
-          | shifted _ => simp [AbsLaneVal.Concretizes]
+          | top | uniform | shifted _ => simp [AbsLaneVal.Concretizes]
           | exact vs =>
               rw [has] at hs
               simp only [AbsLaneVal.Concretizes] at hs
@@ -2009,15 +2120,15 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
                               cases hres : evalAmdShuffle op ds (some di) (some di2) with
                               | none => simp [AbsLaneVal.Concretizes]
                               | some res => intro l; rfl
-                      | shifted _ | top =>
+                      | shifted _ | uniform | top =>
                           cases op <;> simp [evalAmdShuffle, AbsLaneVal.Concretizes]
                           · rename_i li?; cases li? <;> simp
-              | shifted _ | top =>
+              | shifted _ | uniform | top =>
                   cases hai2 : abs.evalOperand idx2 with
                   | exact vi2 =>
                       cases op <;> simp [evalAmdShuffle, AbsLaneVal.Concretizes]
                       · rename_i li?; cases li? <;> simp
-                  | shifted _ | top =>
+                  | shifted _ | uniform | top =>
                       cases op <;> simp [evalAmdShuffle, AbsLaneVal.Concretizes]
                       · rename_i li?; cases li? <;> simp
   | permlaneSwap is32 dst src =>
@@ -2043,12 +2154,12 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
                       refine AbsAmdState.concretizes_setReg
                         (AbsAmdState.concretizes_setReg hrel dst _ _ (by simp [AbsLaneVal.Concretizes]))
                         src _ _ (by simp [AbsLaneVal.Concretizes])
-          | shifted _ | top =>
+          | shifted _ | uniform | top =>
               cases dyn.evalOperand (.reg dst) <;> cases dyn.evalOperand (.reg src) <;>
                 exact AbsAmdState.concretizes_setReg
                   (AbsAmdState.concretizes_setReg hrel dst _ _ (by simp [AbsLaneVal.Concretizes]))
                   src _ _ (by simp [AbsLaneVal.Concretizes])
-      | shifted _ | top =>
+      | shifted _ | uniform | top =>
           cases dyn.evalOperand (.reg dst) <;> cases dyn.evalOperand (.reg src) <;>
             exact AbsAmdState.concretizes_setReg
               (AbsAmdState.concretizes_setReg hrel dst _ _ (by simp [AbsLaneVal.Concretizes]))
@@ -2078,7 +2189,7 @@ def checkAmdAstBcf (arch : AmdGpuArch) : AbsAmdState → List AmdInstr → Bool
                       (List.finRange 64).all (fun l =>
                         decide (amdSiteAddrFn va o0 l < 2 ^ 31) &&
                         decide (amdSiteAddrFn va o1 l < 2 ^ 31))
-                  | .top => false
+                  | .uniform | .top => false
             | _ =>
                 if isAtMostOneLane64 mask then true
                 else
@@ -2090,7 +2201,7 @@ def checkAmdAstBcf (arch : AmdGpuArch) : AbsAmdState → List AmdInstr → Bool
                       offs.all fun off =>
                         (fastMaskedAmdLdsStats arch kind w mask (amdSiteAddrFn va off)).1 &&
                         (List.finRange 64).all (fun l => decide (amdSiteAddrFn va off l < 2 ^ 31))
-                  | .top => false
+                  | .uniform | .top => false
         | _ => true
       okHere && checkAmdAstBcf arch (stepAbsAmdInstr st ins) rest
 
@@ -2102,7 +2213,7 @@ private def checkAmdSingleOffsOk (arch : AmdGpuArch) (kind : AccessKind) (w : Am
     | .shifted va => offsL.all fun off =>
         (fastMaskedAmdLdsStats arch kind w absMask (amdSiteAddrFn va off)).1 &&
         (List.finRange 64).all (fun l => decide (amdSiteAddrFn va off l < 2 ^ 31))
-    | .top => false
+    | .uniform | .top => false
 
 def checkAmdDsSiteOk (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
     (offs : List Nat) (absMask : Nat) (absAddr : AbsLaneVal 64) : Bool :=
@@ -2114,7 +2225,7 @@ def checkAmdDsSiteOk (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
         | .shifted va =>
             (fastMaskedAmdDualLdsStats arch kind w absMask (amdSiteAddrFn va o0) (amdSiteAddrFn va o1)).1 &&
             (List.finRange 64).all (fun l => decide (amdSiteAddrFn va o0 l < 2 ^ 31) && decide (amdSiteAddrFn va o1 l < 2 ^ 31))
-        | .top => false
+        | .uniform | .top => false
   | _ => checkAmdSingleOffsOk arch kind w offs absMask absAddr
 
 private def amdDsSiteGoal (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
@@ -2148,7 +2259,7 @@ theorem checkAmdDsSiteBcf_sound (arch : AmdGpuArch) (kind : AccessKind) (w : Amd
         · exact maskedAmdLdsConflictFree_of_isAtMostOneLane64 arch kind w _ _ hone
         · simp only [hone, Bool.false_eq_true, ite_false] at hok
           cases absAddr with
-          | top => cases hok
+          | top | uniform => cases hok
           | exact va =>
               rw [List.all_eq_true] at hok; rw [funext hop]
               exact (fastMaskedAmdLdsStats_bcf_iff arch kind w _ _).mp (hok off hoff)
@@ -2177,7 +2288,7 @@ theorem checkAmdDsSiteBcf_sound (arch : AmdGpuArch) (kind : AccessKind) (w : Amd
                   · exact maskedAmdDualLdsConflictFree_of_emptyMask64 arch kind w _ _ _ hemp
                   · simp only [hemp, Bool.false_eq_true, ite_false] at hhere
                     cases absAddr with
-                    | top => cases hhere
+                    | top | uniform => cases hhere
                     | exact va =>
                         rw [funext hop]
                         exact (fastMaskedAmdDualLdsStats_bcf_iff arch kind w _ _ _).mp hhere
@@ -2415,6 +2526,9 @@ theorem checkPtxAffineLoopAstBcf_sound (absInit : AbsPtxState) (ivReg : String)
       have hreg := hrel0.1 reg
       cases hab : absInit.regs reg with
       | top => trivial
+      | uniform =>
+          rw [hab] at hreg
+          exact AbsLaneVal.concretizes_uniform_indep base base' _ hreg
       | exact v =>
           rw [hab] at hreg
           exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg
@@ -2514,6 +2628,9 @@ theorem checkAmdAffineLoopAstBcf_sound (arch : AmdGpuArch) (absInit : AbsAmdStat
                 have hreg := hrel0.1 i
                 cases hab : absInit.vregs i with
                 | top => trivial
+                | uniform =>
+                    rw [hab] at hreg
+                    exact AbsLaneVal.concretizes_uniform_indep base base' _ hreg
                 | exact v =>
                     rw [hab] at hreg
                     exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg
@@ -2523,6 +2640,9 @@ theorem checkAmdAffineLoopAstBcf_sound (arch : AmdGpuArch) (absInit : AbsAmdStat
               have hreg := hrel0.2.1 i
               cases hab : absInit.sregs i with
               | top => trivial
+              | uniform =>
+                  rw [hab] at hreg
+                  exact AbsLaneVal.concretizes_uniform_indep base base' _ hreg
               | exact v =>
                   rw [hab] at hreg
                   exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg
@@ -2540,6 +2660,9 @@ theorem checkAmdAffineLoopAstBcf_sound (arch : AmdGpuArch) (absInit : AbsAmdStat
               have hreg := hrel0.1 i
               cases hab : absInit.vregs i with
               | top => trivial
+              | uniform =>
+                  rw [hab] at hreg
+                  exact AbsLaneVal.concretizes_uniform_indep base base' _ hreg
               | exact v =>
                   rw [hab] at hreg
                   exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg
@@ -2554,6 +2677,9 @@ theorem checkAmdAffineLoopAstBcf_sound (arch : AmdGpuArch) (absInit : AbsAmdStat
                 have hreg := hrel0.2.1 i
                 cases hab : absInit.sregs i with
                 | top => trivial
+                | uniform =>
+                    rw [hab] at hreg
+                    exact AbsLaneVal.concretizes_uniform_indep base base' _ hreg
                 | exact v =>
                     rw [hab] at hreg
                     exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg

@@ -1449,3 +1449,91 @@ cdna4_dual_sym_k:
     assert r9.returncode == 0
     d9 = json.loads(r9.stdout)
     assert d9["evaluator"] == "tilecert_lean_native" and d9["cert_replayed"] is False, d9
+
+
+def test_cfg_emit_uniform_multisym_movpred_bfe_and_pruning(tmp_path: Path, verify_lean_cert):
+    """Regression & soundness tests for multi-repo whole-CFG lowering upgrades:
+    1. Loop-carried uniform address (FlashMLA pattern) emits & replays ptx_cfg_cert_theorem.
+    2. Multi-symbol .shared (PyTorch pattern) binds secondary scalar to .uniform & replays.
+    3. Negative soundness: secondary .shared symbol with atomic or lane-dependent offset MUST NOT emit CFG cert.
+    4. mov.pred %p, -1 and bfe.u32 lowering + float cvt invalidation soundness.
+    """
+    # 1. Uniform loop-carried broadcast load (FlashMLA pattern) + multi-symbol scalar (PyTorch pattern) + mov.pred -1 + bfe.u32
+    p_ok = tmp_path / "cfg_uniform_ok.ptx"
+    c_ok = tmp_path / "cfg_uniform_ok_cert.lean"
+    p_ok.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_uniform_ok_k(.param .u32 p_n) {
+    .shared .align 16 .b8 buf[1024];
+    .shared .align 4 .u32 scalar_flag;
+    .reg .b32 %r<16>;
+    .reg .pred %p<4>;
+    mov.u32 %r0, %tid.x;
+    mov.pred %p1, -1;
+    bfe.u32 %r1, %r0, 0, 5;
+    shl.b32 %r2, %r1, 2;
+    mov.u32 %r3, buf;
+    add.s32 %r4, %r3, %r2;
+    @%p1 st.shared.u32 [%r4], %r0;
+    st.shared.u32 [scalar_flag], %r0;
+    ld.shared.u32 %r9, [scalar_flag];
+    mov.u32 %r5, buf;
+$L_LOOP:
+    ld.shared.u32 %r6, [%r5];
+    add.s32 %r5, %r5, 4;
+    ld.param.u32 %r7, [p_n];
+    setp.lt.u32 %p2, %r5, %r7;
+    @%p2 bra $L_LOOP;
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_ok), "--arch", "sm_90a", "--emit-cert", str(c_ok)])
+    txt_ok = c_ok.read_text()
+    assert "ptx_cfg_cert_theorem" in txt_ok, txt_ok
+    assert ".withUniformReg" in txt_ok, txt_ok
+    assert ".uniform" in txt_ok, txt_ok
+    verify_lean_cert(c_ok)
+
+    # 2. Negative soundness: atomic access on secondary .uniform .shared symbol MUST NOT emit CFG cert
+    p_atom = tmp_path / "cfg_uniform_atomic_bad.ptx"
+    c_atom = tmp_path / "cfg_uniform_atomic_bad_cert.lean"
+    p_atom.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_uniform_atomic_bad_k() {
+    .shared .align 16 .b8 buf[1024];
+    .shared .align 4 .u32 scalar_cnt;
+    .reg .b32 %r<8>;
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 2;
+    mov.u32 %r2, buf;
+    add.s32 %r3, %r2, %r1;
+    st.shared.u32 [%r3], %r0;
+    atom.shared.add.u32 %r4, [scalar_cnt], 1;
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_atom), "--arch", "sm_90a", "--emit-cert", str(c_atom)])
+    assert "ptx_cfg_cert_theorem" not in c_atom.read_text(), c_atom.read_text()
+
+    # 3. Negative soundness: float cvt.rn.f32.s32 MUST invalidate destination (not be lowered as integer .mov!)
+    p_fcvt = tmp_path / "cfg_fcvt_bad.ptx"
+    c_fcvt = tmp_path / "cfg_fcvt_bad_cert.lean"
+    p_fcvt.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_fcvt_bad_k() {
+    .shared .align 16 .b8 buf[4096];
+    .reg .b32 %r<8>;
+    .reg .f32 %f<4>;
+    mov.u32 %r0, %tid.x;
+    shl.b32 %r1, %r0, 2;
+    cvt.rn.f32.s32 %f0, %r1;
+    mov.b32 %r2, %f0;
+    ld.shared.u32 %r3, [%r2];
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_fcvt), "--arch", "sm_90a", "--emit-cert", str(c_fcvt)])
+    assert "ptx_cfg_cert_theorem" not in c_fcvt.read_text(), c_fcvt.read_text()
