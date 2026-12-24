@@ -363,6 +363,7 @@ structure ParsedPtxKernel where
   ntidX?            : Option Nat := none
   ntidY?            : Option Nat := none
   maxThreadsPerCta? : Option Nat := none
+  predDecls         : Array String := #[]
 
 /-- Parse `.reqntid X[, Y[, Z]]` or `.maxntid X[, Y[, Z]]` directive into `(isReq, x, y, z)`.
     Note: per NVIDIA PTX ISA, `.reqntid` fixes exact per-dimension CTA extents `(x, y, z)`,
@@ -426,6 +427,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   let mut ntidX? : Option Nat := none
   let mut ntidY? : Option Nat := none
   let mut maxThreadsPerCta? : Option Nat := none
+  let mut predDecls : Array String := #[]
   let mut fileTable := fileTable0
   let mut isLibCache : Std.HashMap Nat Bool := {}
   for (fid, fpath) in fileTable0.toList do
@@ -450,6 +452,17 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
          b1 != 114 && b1 != 109 then
         continue
     if fastByteAt stripped 0 == 46 then
+      if stripped.startsWith ".reg" && fastHasSub stripped ".pred" then
+        let cleaned := stripped.replace ";" " " |>.replace "," " "
+        for tok in cleaned.splitOn " " do
+          let t := trimS tok
+          if t.startsWith "%" then
+            let base :=
+              match t.splitOn "<" with
+              | h :: _ => match h.splitOn "[" with | hb :: _ => hb | [] => h
+              | [] => t
+            if !base.isEmpty && !predDecls.contains base then
+              predDecls := predDecls.push base
       if stripped.startsWith ".reg" || stripped.startsWith ".param" ||
          stripped.startsWith ".local" || stripped.startsWith ".pragma" then
         if !fastHasSub stripped "{" && !fastHasSub stripped "}" then
@@ -575,7 +588,8 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     name := name, rawLines := rawLines, insts := insts, labels := labels,
     scopedLabels := scopedLabels,
     smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign,
-    ntidX? := ntidX?, ntidY? := ntidY?, maxThreadsPerCta? := maxThreadsPerCta?
+    ntidX? := ntidX?, ntidY? := ntidY?, maxThreadsPerCta? := maxThreadsPerCta?,
+    predDecls := predDecls
   }
 
 /-- Fast single-pass scan extracting raw `(kernelName, bodyLines)` spans plus module-level

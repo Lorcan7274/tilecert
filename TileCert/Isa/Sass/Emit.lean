@@ -257,7 +257,9 @@ def sassKernelToJson (k : SassKernelResult) : String := Id.run do
     s!"\"misaligned\":{s.misaligned}," ++
     s!"\"write_race\":{s.writeRace}," ++
     s!"\"source_file\":{jsonOptStr s.sourceFile}," ++
-    s!"\"source_line\":{jsonOptNat s.sourceLine}" ++
+    s!"\"source_line\":{jsonOptNat s.sourceLine}," ++
+    "\"evaluator\":\"tilecert_lean_native\"," ++
+    "\"cert_replayed\":false" ++
     "}"
   let paramJsons := k.parametricSites.toList.map sassParamSiteToJson
   let mut errArr : Array String := #[]

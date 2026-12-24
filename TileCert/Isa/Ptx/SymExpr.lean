@@ -64,7 +64,8 @@ def buildPtxCfg (k : ParsedPtxKernel) : PtxCfg := Id.run do
       let last := k.insts[lastPc]!
       let mut succs : Array Nat := #[]
       if last.opcode == "ret" || last.opcode == "exit" then
-        pure ()
+        if last.pred.isSome && idx + 1 < blocks.size then
+          succs := succs.push (idx + 1)
       else if last.opcode.startsWith "bra" then
         if last.srcs.size > 0 then
           if let some tpc := resolvePtxLabel? k lastPc (trimS last.srcs[0]!) then

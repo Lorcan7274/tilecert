@@ -1,3 +1,4 @@
+import Lean.Data.Json
 import TileCert.Core
 import TileCert.Swizzle
 import TileCert.Hardware.BankModel
@@ -1037,7 +1038,7 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
         if !s.bankConflictFree && (!o.hotOnly || s.inLoop) then
           let fixSuffix :=
             if o.suggestFix && s.kind != .atomic then
-              match suggestAmdFixStr k.arch s.width s.sampleAddrs k.staticLdsBytes with
+              match suggestAmdFixStr k.arch s.width s.sampleAddrs k.staticLdsBytes s.kind with
               | some f => s!" | suggested fix: {f}"
               | none => ""
             else ""
@@ -1082,7 +1083,7 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
       for k in kernels do
         for s in k.sites do
           if !s.bankConflictFree && s.kind != .atomic && (!o.hotOnly || s.inLoop) then
-            if let some f := suggestAmdFixStr k.arch s.width s.sampleAddrs k.staticLdsBytes then
+            if let some f := suggestAmdFixStr k.arch s.width s.sampleAddrs k.staticLdsBytes s.kind then
               fixes := fixes.push (k.name, s.pc, s.opcode, f)
       IO.println (injectJsonFixes baseJson fixes.toList)
     else
@@ -1125,7 +1126,7 @@ private def cmdAuditAmdGpu (args : List String) : IO UInt32 := do
         let mut fixEntries : Array (Option String × Option Nat × Nat × String × String) := #[]
         for s in k.sites do
           if !s.bankConflictFree && s.kind != .atomic && (!o.hotOnly || s.inLoop) then
-            match suggestAmdFixStr k.arch s.width s.sampleAddrs k.staticLdsBytes with
+            match suggestAmdFixStr k.arch s.width s.sampleAddrs k.staticLdsBytes s.kind with
             | some f => fixEntries := fixEntries.push (s.sourceFile, s.sourceLine, s.pc, s.opcode, f)
             | none => pure ()
         printGroupedFixes fixEntries
@@ -1356,7 +1357,7 @@ private def cmdAuditSass (args : List String) : IO UInt32 := do
       IO.eprintln s!"ERROR: {e}"; return 2
   let hasErrors := kernels.any fun k =>
     k.errorSites > 0 ||
-    (o.strictMode && (k.unresolvedSites > 0 || k.parametricSites.any (fun ps => ps.verdict != .alwaysBcf)))
+    (o.strictMode && (k.unresolvedSites > 0 || k.parametricSites.any (fun ps => !ps.periodicityProved || ps.verdict != .alwaysBcf)))
   if o.sarifMode || o.sarifOut.isSome then
     let mut findings : Array SarifFinding := #[]
     for k in kernels do
@@ -1688,78 +1689,97 @@ private def paramFailReasonName : ParamFailureKind → String
   | .loadBankConflict w => s!"load_bank_conflict_{w}_way"
   | .storeBankConflict w => s!"store_bank_conflict_{w}_way"
 
-private def parseJsonIntAfter (chunk key : String) : Option Int :=
-  match chunk.splitOn ("\"" ++ key ++ "\":") with
-  | _ :: rest :: _ =>
-      let trimmed := rest.trimAsciiStart.toString
-      let chars := trimmed.toList
-      match chars with
-      | '-' :: ds =>
-          let numStr := String.ofList (ds.takeWhile Char.isDigit)
-          numStr.toNat?.map fun n => -(Int.ofNat n)
-      | _ =>
-          let numStr := String.ofList (chars.takeWhile Char.isDigit)
-          numStr.toNat?.map Int.ofNat
-  | _ => none
+private def jsonOptField (j : Lean.Json) (key : String) : Option Lean.Json :=
+  match j.getObjVal? key with
+  | .ok v => some v
+  | .error _ => none
 
-private def parseJsonStrAfter (chunk key : String) : Option String :=
-  match chunk.splitOn ("\"" ++ key ++ "\":") with
-  | _ :: rest :: _ =>
-      let trimmed := rest.trimAsciiStart.toString
-      if trimmed.startsWith "\"" then
-        let inner := (trimmed.drop 1).toString
-        match inner.splitOn "\"" with
-        | h :: _ => some h
-        | [] => none
-      else none
-  | _ => none
+private def jsonReqNat (j : Lean.Json) (key : String) (ctx : String) : Except String Nat :=
+  match j.getObjValAs? Nat key with
+  | .ok n => .ok n
+  | .error _ => .error s!"{ctx}: missing or non-natural integer field '{key}'"
+
+private def jsonReqInt (j : Lean.Json) (key : String) (ctx : String) : Except String Int :=
+  match j.getObjValAs? Int key with
+  | .ok n => .ok n
+  | .error _ => .error s!"{ctx}: missing or non-integer field '{key}'"
+
+private def jsonOptNatField (j : Lean.Json) (key : String) (ctx : String) : Except String (Option Nat) :=
+  match jsonOptField j key with
+  | none => .ok none
+  | some v =>
+      match v.getNat? with
+      | .ok n => .ok (some n)
+      | .error _ => .error s!"{ctx}: field '{key}' must be a natural integer"
+
+private def jsonOptStrField (j : Lean.Json) (key : String) (ctx : String) : Except String (Option String) :=
+  match jsonOptField j key with
+  | none => .ok none
+  | some v =>
+      match v.getStr? with
+      | .ok s => .ok (some s)
+      | .error _ => .error s!"{ctx}: field '{key}' must be a string"
+
+private def validateParamArchWidth (arch : ParamArch) (w : AccessWidth) : Except String Unit :=
+  match arch, w with
+  | .cdna3, .b256 | .cdna4, .b256 | .cdna3And4, .b256 =>
+      .error s!"width 'b256' is NVIDIA SM100-only and unsupported on AMD arch '{arch.toName}'"
+  | _, _ => .ok ()
 
 /-- Parse a user-supplied JSON parameter grid file (either `[{...}, ...]` or
-    `{"arch": "sm90", "width": "b128", "points": [{...}, ...]}`) into `(arch?, width?, points)`.
-    Strictly rejects unknown `arch`/`width`/`access_pattern` values and malformed point objects
-    missing required fields (`B`, `M`, `S`, `row_bytes`) rather than silently dropping points. -/
+    `{"arch": "sm90", "width": "b128", "points": [{...}, ...]}`) using RFC 8259
+    `Lean.Json.parse`. Strictly handles arbitrary whitespace around `:` and rejects
+    malformed JSON, wrong types, unknown `arch`/`width`/`access_pattern`, and missing
+    required fields (`B`, `M`, `S`, `row_bytes`). -/
 private def parseParamGridJson (txt : String) (defaultArch : ParamArch) (defaultPat : ParamAccessPattern) :
     Except String (Option ParamArch × Option AccessWidth × List ParamSwizzlePoint) := do
-  let arch? ← match parseJsonStrAfter txt "arch" with
-    | none => pure none
-    | some s =>
-        match parseParamArchOpt s with
-        | some a => pure (some a)
-        | none => throw s!"unknown arch '{s}' in grid JSON"
-  let width? ← match parseJsonStrAfter txt "width" with
-    | none => pure none
-    | some s =>
-        match parseWidthOpt s with
-        | some w => pure (some w)
-        | none => throw s!"unknown width '{s}' in grid JSON"
-  let effLanes := (arch?.getD defaultArch).numLanes
-  let body :=
-    match txt.splitOn "\"points\"" with
-    | _ :: rest :: _ => rest
-    | _ => txt
-  -- Extract `{ ... }` object blocks
-  let rawObjs := (body.splitOn "{").drop 1
-  if rawObjs.isEmpty then
+  let root ← Lean.Json.parse txt
+  let (arch?, width?, ptsArr) ←
+    match root with
+    | .arr arr => pure (none, none, arr)
+    | .obj _ =>
+        let arch? ← match ← jsonOptStrField root "arch" "grid root" with
+          | none => pure none
+          | some s =>
+              match parseParamArchOpt s with
+              | some a => pure (some a)
+              | none => throw s!"unknown arch '{s}' in grid JSON"
+        let width? ← match ← jsonOptStrField root "width" "grid root" with
+          | none => pure none
+          | some s =>
+              match parseWidthOpt s with
+              | some w => pure (some w)
+              | none => throw s!"unknown width '{s}' in grid JSON"
+        let ptsVal ← match jsonOptField root "points" with
+          | some v => pure v
+          | none => throw "grid JSON object must contain a 'points' array"
+        let arr ← match ptsVal with
+          | .arr a => pure a
+          | _ => throw "grid JSON field 'points' must be a JSON array"
+        pure (arch?, width?, arr)
+    | _ => throw "grid JSON must be a JSON object or array of point objects"
+  if ptsArr.isEmpty then
     throw "no swizzle grid point objects found (each point requires B, M, S, row_bytes)"
+  let effLanes := (arch?.getD defaultArch).numLanes
   let mut pts : List ParamSwizzlePoint := []
   let mut idx : Nat := 0
-  for raw in rawObjs do
-    let obj := match raw.splitOn "}" with | h :: _ => h | [] => raw
-    let b? := parseJsonNatAfter obj "B"
-    let m? := parseJsonNatAfter obj "M"
-    let s? := parseJsonIntAfter obj "S"
-    let rowB? := parseJsonNatAfter obj "row_bytes"
-    match b?, m?, s?, rowB? with
-    | some b, some m, some s, some rowB =>
+  for ptJson in ptsArr do
+    let ctx := s!"malformed swizzle grid point at index {idx}"
+    match ptJson with
+    | .obj _ =>
+        let b ← jsonReqNat ptJson "B" ctx
+        let m ← jsonReqNat ptJson "M" ctx
+        let s ← jsonReqInt ptJson "S" ctx
+        let rowB ← jsonReqNat ptJson "row_bytes" ctx
         let sw : Swizzle := { B := b, M := m, S := s }
-        let vecB := (parseJsonNatAfter obj "vec_bytes").getD (1 <<< m)
-        let paramN := (parseJsonNatAfter obj "param_n").getD rowB
-        let paramSub := (parseJsonNatAfter obj "param_sub").getD 0
+        let vecB := (← jsonOptNatField ptJson "vec_bytes" ctx).getD (1 <<< m)
+        let paramN := (← jsonOptNatField ptJson "param_n" ctx).getD rowB
+        let paramSub := (← jsonOptNatField ptJson "param_sub" ctx).getD 0
         let defBuf :=
           let rawBuf := max (max (rowB * effLanes) (vecB * effLanes)) sw.spanSize
           ((rawBuf + sw.spanSize - 1) / sw.spanSize) * sw.spanSize
-        let bufB := (parseJsonNatAfter obj "buf_bytes").getD defBuf
-        let pat ← match parseJsonStrAfter obj "access_pattern" with
+        let bufB := (← jsonOptNatField ptJson "buf_bytes" ctx).getD defBuf
+        let pat ← match ← jsonOptStrField ptJson "access_pattern" ctx with
           | none => pure defaultPat
           | some ps =>
               match ParamAccessPattern.ofString? ps with
@@ -1769,8 +1789,7 @@ private def parseParamGridJson (txt : String) (defaultArch : ParamArch) (default
           paramN := paramN, paramSub := paramSub, swizzle := sw,
           vecBytes := vecB, rowBytes := rowB, bufBytes := bufB, accessPattern := pat
         }]
-    | _, _, _, _ =>
-        throw s!"malformed swizzle grid point at index {idx} (each point requires integer B, M, S, row_bytes)"
+    | _ => throw s!"{ctx}: expected JSON object"
     idx := idx + 1
   return (arch?, width?, pts)
 
@@ -1844,6 +1863,8 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
     | [] => break
 
   if let some pName := strideParam? then
+    if let .error e := validateParamArchWidth arch width then
+      IO.eprintln s!"ERROR: {e}"; return 2
     if certOut?.isSome then
       IO.eprintln "ERROR: --emit-cert is not supported with --stride-param (use synth-pad --emit-cert or --swizzle-grid / --preset / --grid-file)"
       return 2
@@ -1879,7 +1900,9 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
         s!"\"good_residues\":{jsonNatList analysis.goodResidues}",
         s!"\"bad_residues\":{jsonNatList analysis.badResidues}",
         s!"\"worst_way\":{analysis.worstWay}",
-        s!"\"worst_witness\":{jsonOptNat analysis.worstWitness}"
+        s!"\"worst_witness\":{jsonOptNat analysis.worstWitness}",
+        "\"evaluator\":\"tilecert_lean_native\"",
+        "\"cert_replayed\":false"
       ] ++ "}")
     else
       IO.println s!"MODE=stride_param ARCH={arch.toName} WIDTH={widthName width} PARAM={analysis.paramName}"
@@ -1931,6 +1954,9 @@ private def cmdCheckParametric (args : List String) : IO UInt32 := do
           accessPattern := accessPat
         }
         gridArch := arch; gridW := width; gridPts := r.instantiateGrid; ruleOpt? := some r
+
+  if let .error e := validateParamArchWidth gridArch gridW then
+    IO.eprintln s!"ERROR: {e}"; return 2
 
   let res := checkParamSwizzleGrid gridArch gridW gridPts
   match res with
@@ -2068,6 +2094,9 @@ private def cmdOptimizeParametric (args : List String) : IO UInt32 := do
           IO.eprintln s!"ERROR: unknown flag '{tok}'"; return 2
     | tok :: _ => IO.eprintln s!"ERROR: unknown flag '{tok}'"; return 2
     | [] => break
+
+  if let .error e := validateParamArchWidth arch width then
+    IO.eprintln s!"ERROR: {e}"; return 2
 
   if (kind == "swizzle" || kind == "gf2") && (minLogRow > maxLogRow || maxLogRow > 32) then
     IO.eprintln s!"ERROR: invalid log-row bounds ({minLogRow}..{maxLogRow}; require min <= max <= 32)"

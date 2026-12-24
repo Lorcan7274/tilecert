@@ -288,7 +288,9 @@ def jsonParamSite (pc : Nat) (opcode kindStr : String) (extraFields : List Strin
       s!"\"worst_way\":{worstWay}",
       s!"\"worst_witness\":{jsonOptNat worstWitness}",
       s!"\"source_file\":{jsonOptStr sourceFile}",
-      s!"\"source_line\":{jsonOptNat sourceLine}" ]
+      s!"\"source_line\":{jsonOptNat sourceLine}",
+      "\"evaluator\":\"tilecert_lean_native\"",
+      "\"cert_replayed\":false" ]
   ) ++ "}"
 
 /-- Detect maximal contiguous same-base narrow memory-access runs from `(offset, inLoop)` entries

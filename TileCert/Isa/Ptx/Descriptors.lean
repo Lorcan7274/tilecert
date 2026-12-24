@@ -78,9 +78,16 @@ instance : Inhabited PtxSiteResult where
     activeLanes := 0, inLoop := false, hasLoopIv := false
   }
 
-/-- Total shared-memory wavefronts for one warp execution of this site (`base phases + excess conflict wavefronts`). -/
+/-- Total shared-memory wavefronts for one warp execution of this site (`active base phases + excess conflict wavefronts`),
+    accounting for both sparse-mask empty-phase skipping and Hopper/Ada/Blackwell quad compaction. -/
 def PtxSiteResult.totalWavefronts (s : PtxSiteResult) : Nat :=
-  s.accessWidth.numPhases + s.excessWavefronts
+  let compacts := s.accessWidth.loadCompacts s.kind s.activeMask
+  let nPh := s.accessWidth.phaseCount compacts
+  let lpp := s.accessWidth.phaseLanes compacts
+  let basePh := (List.range nPh).foldl (fun acc p =>
+    let hasActive := (List.range lpp).any (fun k => s.activeMask.testBit (p * lpp + k))
+    if hasActive then acc + 1 else acc) 0
+  basePh + s.excessWavefronts
 
 /-- Effective vector width after accounting for `ptxas` contiguous scalar fusion (`LDS.64`/`STS.128`). -/
 def PtxSiteResult.effectiveWidth (s : PtxSiteResult) : AccessWidth :=

@@ -839,9 +839,10 @@ def amdCandidateGf2Xors (rowBytes vecBytes : Nat) : List AmdGf2Xor :=
     (c) involutive GF(2) row-to-column XOR (`AmdGf2Xor`) when `rowBytes > 0` (or inferred
     from power-of-two `bufBytes` / stride). -/
 def optimizeAmdWave (target : AmdOptTarget) (width : AmdLdsWidth)
-    (addrs : Fin 64 → Nat) (bufBytes : Nat) (rowBytesHint : Nat := 0) : Option AmdOptResult :=
-  let (ok3Before, _, s3Before) := fastMaskedAmdLdsStats .cdna3 .load width fullWaveMask64 addrs
-  let (ok4Before, _, s4Before) := fastMaskedAmdLdsStats .cdna4 .load width fullWaveMask64 addrs
+    (addrs : Fin 64 → Nat) (bufBytes : Nat) (rowBytesHint : Nat := 0)
+    (kind : AccessKind := .load) : Option AmdOptResult :=
+  let (ok3Before, _, s3Before) := fastMaskedAmdLdsStats .cdna3 kind width fullWaveMask64 addrs
+  let (ok4Before, _, s4Before) := fastMaskedAmdLdsStats .cdna4 kind width fullWaveMask64 addrs
   if amdTargetOk target ok3Before ok4Before then
     some { rewrite := .identity, target := target,
            beforeStallsCdna3 := s3Before, beforeStallsCdna4 := s4Before,
@@ -852,8 +853,8 @@ def optimizeAmdWave (target : AmdOptTarget) (width : AmdLdsWidth)
       if decide sw.Valid && (sw.maxAlignment % alignB == 0) &&
          (bufBytes == 0 || bufBytes % sw.spanSize == 0) then
         let newAddrs : Fin 64 → Nat := fun l => sw.applyNat (addrs l)
-        let (ok3After, _, s3After) := fastMaskedAmdLdsStats .cdna3 .load width fullWaveMask64 newAddrs
-        let (ok4After, _, s4After) := fastMaskedAmdLdsStats .cdna4 .load width fullWaveMask64 newAddrs
+        let (ok3After, _, s3After) := fastMaskedAmdLdsStats .cdna3 kind width fullWaveMask64 newAddrs
+        let (ok4After, _, s4After) := fastMaskedAmdLdsStats .cdna4 kind width fullWaveMask64 newAddrs
         if amdTargetOk target ok3After ok4After then
           some { rewrite := .swizzle sw, target := target,
                  beforeStallsCdna3 := s3Before, beforeStallsCdna4 := s4Before,
@@ -870,8 +871,8 @@ def optimizeAmdWave (target : AmdOptTarget) (width : AmdLdsWidth)
           if bufBytes == 0 || bufBytes % rb == 0 then
             (amdCandidateGf2Xors rb vecB).findSome? fun g =>
               let newAddrs : Fin 64 → Nat := fun l => g.apply (addrs l)
-              let (ok3After, _, s3After) := fastMaskedAmdLdsStats .cdna3 .load width fullWaveMask64 newAddrs
-              let (ok4After, _, s4After) := fastMaskedAmdLdsStats .cdna4 .load width fullWaveMask64 newAddrs
+              let (ok3After, _, s3After) := fastMaskedAmdLdsStats .cdna3 kind width fullWaveMask64 newAddrs
+              let (ok4After, _, s4After) := fastMaskedAmdLdsStats .cdna4 kind width fullWaveMask64 newAddrs
               if amdTargetOk target ok3After ok4After then
                 some { rewrite := .gf2Xor g, target := target,
                        beforeStallsCdna3 := s3Before, beforeStallsCdna4 := s4Before,

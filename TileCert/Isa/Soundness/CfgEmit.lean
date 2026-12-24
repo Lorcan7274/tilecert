@@ -74,8 +74,8 @@ private def parseAllDstRegs (d0 : String) : List String :=
     let t := trimS tok
     if t.startsWith "%" then some t else none
 
-private def isPredRegName (r : String) : Bool :=
-  r.startsWith "%p"
+private def isPredRegName (predDecls : Array String) (r : String) : Bool :=
+  r.startsWith "%p" || predDecls.any fun d => r == d || r.startsWith d
 
 private def isPureControlOrSyncOp (op : String) : Bool :=
   op.startsWith "bra" || op == "ret" || op == "exit" ||
@@ -96,8 +96,11 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
   if k.smemDecls.size > 1 then
     return none
   let smemSyms := k.smemDecls
+  let predDecls := k.predDecls
   let hasCondBranch := k.insts.any fun ins =>
-    !ins.isLabel && ins.opcode.startsWith "bra" && !ins.opcode.startsWith "bra.uni" && ins.pred.isSome
+    !ins.isLabel && ins.pred.isSome &&
+    ((ins.opcode.startsWith "bra" && !ins.opcode.startsWith "bra.uni") ||
+     ins.opcode == "exit" || ins.opcode == "ret")
   let mut regIds : Std.HashMap String Nat := {}
   let mut predIds : Std.HashMap String Nat := {}
   let mut unknownBranchPredId? : Option Nat := none
@@ -144,7 +147,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
         -- Soundly invalidate every destination register/predicate written by shared loads/atomics/ldmatrix.
         if let some d0 := ins.dst then
           for r in parseAllDstRegs d0 do
-            if isPredRegName r then
+            if isPredRegName predDecls r then
               let (pid, pm') := internId predIds r
               predIds := pm'
               insOut := insOut.push (.setp .eq false pid none .unknown .unknown)
@@ -159,7 +162,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
         -- Never lower a predicated non-SMEM, non-branch instruction as an unconditional write.
         if let some d0 := ins.dst then
           for r in parseAllDstRegs d0 do
-            if isPredRegName r then
+            if isPredRegName predDecls r then
               let (pid, pm') := internId predIds r
               predIds := pm'
               insOut := insOut.push (.setp .eq false pid none .unknown .unknown)
@@ -177,7 +180,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
           -- Also invalidate any data-register lane-mask output in `%r|%p` form.
           if parts.length == 2 then
             for r in parseAllDstRegs parts[0]! do
-              if !isPredRegName r then
+              if !isPredRegName predDecls r then
                 let (dstId, r1) := internId regIds r
                 regIds := r1
                 insOut := insOut.push (.invalidate dstId)
@@ -201,18 +204,17 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
             predIds := pm2
             insOut := insOut.push (.setp cmpOp sg p1 dn? aOp bOp)
           else
-            -- Unmodeled `setp` (e.g., float comparison or 3-source compound setp): soundly clear destination predicate(s).
+            -- Unmodeled `setp` (e.g., float comparison or 3-source compound setp): EVERY destination of `setp.*`
+            -- is a PTX predicate register regardless of register spelling (e.g. `%q`), so soundly clear all of them.
             for r in parseAllDstRegs d0 do
-              if isPredRegName r then
-                let (pid, pm') := internId predIds r
-                predIds := pm'
-                insOut := insOut.push (.setp .eq false pid none .unknown .unknown)
-        else if let some d0 := ins.dst then
-          for r in parseAllDstRegs d0 do
-            if isPredRegName r then
               let (pid, pm') := internId predIds r
               predIds := pm'
               insOut := insOut.push (.setp .eq false pid none .unknown .unknown)
+        else if let some d0 := ins.dst then
+          for r in parseAllDstRegs d0 do
+            let (pid, pm') := internId predIds r
+            predIds := pm'
+            insOut := insOut.push (.setp .eq false pid none .unknown .unknown)
       else if op == "not.pred" && ins.srcs.size ≥ 1 then
         if let some d0 := ins.dst then
           let (pd, pm1) := internId predIds (trimS d0)
@@ -251,7 +253,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       else if (op.startsWith "mov." || op.startsWith "cvt.") && ins.srcs.size ≥ 1 then
         if let some d0 := ins.dst then
           let dst := trimS d0
-          if isPredRegName dst then return none
+          if isPredRegName predDecls dst then return none
           if dst.startsWith "%" then
             let (dstId, r1) := internId regIds dst
             let (sOp, r2) := lowerPtxOperand ins.srcs[0]! r1 smemSyms
@@ -260,7 +262,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       else if op.startsWith "mad.lo." && ins.srcs.size ≥ 3 then
         if let some d0 := ins.dst then
           let dst := trimS d0
-          if isPredRegName dst then return none
+          if isPredRegName predDecls dst then return none
           if dst.startsWith "%" then
             let (dstId, r0) := internId regIds dst
             let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 smemSyms
@@ -271,7 +273,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       else if op.startsWith "lop3." && ins.srcs.size ≥ 4 then
         if let some d0 := ins.dst then
           let dst := trimS d0
-          if isPredRegName dst then return none
+          if isPredRegName predDecls dst then return none
           if dst.startsWith "%" then
             let (dstId, r0) := internId regIds dst
             let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 smemSyms
@@ -284,7 +286,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       else if let some bop := ptxBinOpOf? op then
         if let some d0 := ins.dst then
           let dst := trimS d0
-          if isPredRegName dst then return none
+          if isPredRegName predDecls dst then return none
           if dst.startsWith "%" && ins.srcs.size ≥ 2 then
             let (dstId, r0) := internId regIds dst
             let (aOp, r1) := lowerPtxOperand ins.srcs[0]! r0 smemSyms
@@ -294,7 +296,7 @@ private def lowerPtxKernelToCertCfg (k : ParsedPtxKernel) (cfg : PtxCfg) :
       else
         if let some d0 := ins.dst then
           for r in parseAllDstRegs d0 do
-            if isPredRegName r then
+            if isPredRegName predDecls r then
               let (pid, pm') := internId predIds r
               predIds := pm'
               insOut := insOut.push (.setp .eq false pid none .unknown .unknown)

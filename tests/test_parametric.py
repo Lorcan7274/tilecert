@@ -1215,3 +1215,237 @@ def test_parametric_soundness_counterexamples_rejected(tmp_path: Path):
     assert s4["evaluator"] == "tilecert_lean_native"
     assert s4["cert_replayed"] is False
     assert "lean_verified" not in s4
+
+
+def test_p0_v3_soundness_and_frontend_counterexamples(tmp_path: Path, verify_lean_cert):
+    """Permanent negative regressions for every P0.1-P0.9 counterexample:
+    right-shift period shrinking, uniform-abstraction alignment sampling,
+    parametric unresolved-guard compaction & total_wavefronts, AMD CDNA4 store
+    repair, AMD symbolic dual-request ds_read2_b64, whitespace JSON parsing,
+    AMD b256 rejection, vacuous elem_bytes>=period padding, CFG %q / @%p exit,
+    and uniform JSON provenance."""
+    # P0.1: a(l, p) = 4*l*(1 + 2*p + ((p >> 5) & 1)) -> conflicts at p=32 (word stride 66, 2-way)!
+    p_shr5 = tmp_path / "shr5_mul4.ptx"
+    p_shr5.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry shr5_mul4_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<12>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    shl.b32 %r3, %r2, 1;
+    shr.u32 %r4, %r2, 5;
+    and.b32 %r5, %r4, 1;
+    add.u32 %r6, %r3, %r5;
+    add.u32 %r7, %r6, 1;
+    mul.lo.u32 %r8, %r1, %r7;
+    shl.b32 %r9, %r8, 2;
+    ld.shared.u32 %r10, [%r9];
+    ret;
+}
+""")
+    r1 = _run_lean(["audit-ptx", str(p_shr5), "--arch", "sm_90a", "--strict", "--json"])
+    assert r1.returncode == 1, r1.stdout + r1.stderr
+    ps1 = json.loads(r1.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps1["verdict"] == "CONDITIONAL_BCF", ps1
+    assert ps1["worst_way"] >= 2, ps1
+    assert ps1["evaluator"] == "tilecert_lean_native" and ps1["cert_replayed"] is False
+
+    # P0.2: u = p / 5, a(l, p) = 4*l*(1 + (u & 1)) + ((u + 1) & 2) -> aligned 2-way conflict at u=3 (p=16)!
+    p_div5 = tmp_path / "unif_div5.ptx"
+    p_div5.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry unif_div5_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<14>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    div.u32 %r3, %r2, 5;
+    and.b32 %r4, %r3, 1;
+    add.u32 %r5, %r4, 1;
+    mul.lo.u32 %r6, %r1, %r5;
+    shl.b32 %r7, %r6, 2;
+    add.u32 %r8, %r3, 1;
+    and.b32 %r9, %r8, 2;
+    add.u32 %r10, %r7, %r9;
+    ld.shared.u32 %r11, [%r10];
+    ret;
+}
+""")
+    r2 = _run_lean(["audit-ptx", str(p_div5), "--arch", "sm_90a", "--strict", "--json"])
+    assert r2.returncode == 1, r2.stdout + r2.stderr
+    ps2 = json.loads(r2.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps2["verdict"] != "ALWAYS_BCF", ps2
+
+    # P0.3a: Parametric b128 load a(l, p) = 16*(l + (p & 1)) under unresolved lane-dependent FP predicate -> MUST detect compacted conflict!
+    p_comp = tmp_path / "param_comp_guard.ptx"
+    p_comp.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry param_comp_k(.param .u32 p_n) {
+    .shared .align 16 .b8 smem[16384];
+    .reg .b32 %r<12>;
+    .reg .f32 %f<4>;
+    .reg .pred %p<2>;
+    mov.u32 %r1, %tid.x;
+    ld.param.u32 %r2, [p_n];
+    cvt.rn.f32.u32 %f1, %r1;
+    setp.gt.f32 %p1, %f1, 0f00000000;
+    and.b32 %r3, %r2, 1;
+    add.u32 %r4, %r1, %r3;
+    shl.b32 %r5, %r4, 4;
+    @%p1 ld.shared.v4.u32 {%r6, %r7, %r8, %r9}, [%r5];
+    ret;
+}
+""")
+    r3a = _run_lean(["audit-ptx", str(p_comp), "--arch", "sm_90a", "--strict", "--json"])
+    assert r3a.returncode == 1, r3a.stdout + r3a.stderr
+    ps3a = json.loads(r3a.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps3a["verdict"] != "ALWAYS_BCF", ps3a
+
+    # P0.3b: Concrete compacted b128 load (0x11111111) reports total_wavefronts == 4 (NOT 6)!
+    p_wf = tmp_path / "comp_wf4.ptx"
+    p_wf.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry comp_wf4_k() {
+    .shared .align 16 .b8 smem[4096];
+    .reg .b32 %r<10>;
+    .reg .pred %p<2>;
+    mov.u32 %r1, %tid.x;
+    and.b32 %r2, %r1, 3;
+    setp.eq.u32 %p1, %r2, 0;
+    shl.b32 %r3, %r1, 4;
+    @%p1 ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r3];
+    ret;
+}
+""")
+    r3b = _run_lean(["audit-ptx", str(p_wf), "--arch", "sm_90a", "--json"])
+    assert r3b.returncode == 0
+    s3b = json.loads(r3b.stdout)["kernels"][0]["smem_site_reports"][0]
+    assert s3b["excess_wavefronts"] == 2 and s3b["total_wavefronts"] == 4, s3b
+
+    # P0.4: CDNA4 b64 store a(l) = 256*(l%16) + 8*(l/16) in 4096B LDS -> MUST NOT suggest Swizzle<4,4,4>!
+    amd_st = tmp_path / "cdna4_b64_store.s"
+    amd_st_cert = tmp_path / "cdna4_b64_store_cert.lean"
+    amd_st.write_text("""\t.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+\t.globl\tcdna4_st_k
+\t.type\tcdna4_st_k,@function
+cdna4_st_k:
+\tv_and_b32_e32 v1, 15, v0
+\tv_lshlrev_b32_e32 v1, 8, v1
+\tv_lshrrev_b32_e32 v2, 4, v0
+\tv_lshlrev_b32_e32 v2, 3, v2
+\tv_add_u32_e32 v3, v1, v2
+\tds_write_b64 v3, v[4:5]
+\ts_endpgm
+\t.amdhsa_group_segment_fixed_size 4096
+""")
+    r4 = _run_lean(["audit-amdgpu", str(amd_st), "--arch", "gfx950", "--suggest-fix", "--emit-cert", str(amd_st_cert), "--json"])
+    assert r4.returncode in (0, 1), r4.stdout + r4.stderr
+    d4 = json.loads(r4.stdout)
+    assert len(d4.get("suggested_fixes", [])) == 1, d4
+    for fx in d4["suggested_fixes"]:
+        assert "Swizzle<4,4,4>" not in fx["fix"], fx
+        assert "CDNA4:60->0" in fx["fix"], fx
+    cert4_txt = amd_st_cert.read_text()
+    assert "Swizzle<4,4,4>" not in cert4_txt, cert4_txt
+    assert "MaskedAmdLdsConflictFree .cdna4 .store .b64" in cert4_txt, cert4_txt
+    verify_lean_cert(amd_st_cert)
+
+    # P0.5: CDNA4 symbolic dual-request ds_read2_b64 a(l, p) = 16*(l%16) + 8*(p & 1) -> MUST detect 32-bank conflict!
+    amd_dual = tmp_path / "cdna4_dual_sym.s"
+    amd_dual.write_text("""\t.amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+\t.globl\tcdna4_dual_sym_k
+\t.type\tcdna4_dual_sym_k,@function
+cdna4_dual_sym_k:
+\ts_load_dword s4, s[0:1], 0x10
+\ts_waitcnt lgkmcnt(0)
+\tv_and_b32_e32 v1, 15, v0
+\tv_lshlrev_b32_e32 v1, 4, v1
+\tv_and_b32_e32 v2, 1, s4
+\tv_lshlrev_b32_e32 v2, 3, v2
+\tv_add_u32_e32 v3, v1, v2
+\tds_read2_b64 v[4:7], v3 offset0:0 offset1:1
+\ts_endpgm
+""")
+    r5 = _run_lean(["audit-amdgpu", str(amd_dual), "--arch", "gfx950", "--strict", "--json"])
+    assert r5.returncode == 1, r5.stdout + r5.stderr
+    ps5 = json.loads(r5.stdout)["kernels"][0]["parametric_sites"][0]
+    assert ps5["verdict"] != "ALWAYS_BCF", ps5
+    assert ps5["worst_way"] >= 2, ps5
+
+    # P0.6a: Whitespace before colon `"buf_bytes" :16` MUST be honored (NOT defaulted to 512B)!
+    g_ws = tmp_path / "grid_ws_colon.json"
+    g_ws.write_text('{"arch":"sm90","width":"b128","points":[{"B":0,"M":4,"S":0,"row_bytes":16,"vec_bytes":16,"buf_bytes" :16}]}')
+    r6a = _run_lean(["check-parametric", "--grid-file", str(g_ws), "--json"])
+    assert r6a.returncode == 1, r6a.stdout + r6a.stderr
+    d6a = json.loads(r6a.stdout)
+    assert d6a["verified"] is False
+    assert d6a["counterexample"]["reason"] == "out_of_bounds_access", d6a
+
+    # P0.6b: AMD b256 MUST be rejected with exit 2 (not silently narrowed to b128)!
+    r6b = _run_lean(["check-parametric", "--stride-param", "N", "--arch", "cdna4", "--width", "b256"])
+    assert r6b.returncode == 2, r6b.stdout + r6b.stderr
+    r6c = _run_lean(["optimize-parametric", "--kind", "pad", "--arch", "cdna4", "--width", "b256"])
+    assert r6c.returncode == 2, r6c.stdout + r6c.stderr
+
+    # P0.7: Vacuous elem_bytes >= period (256 >= 128) MUST return exit 1 (unsolved), NOT all_clean=True!
+    r7 = _run_lean(["optimize-parametric", "--kind", "pad", "--arch", "sm90", "--width", "b32", "--elem-bytes", "256", "--json"])
+    assert r7.returncode == 1, r7.stdout + r7.stderr
+    assert json.loads(r7.stdout)["synthesized"] is False
+
+    # P0.8a: CFG predicate named `%q` overwritten by unmodeled float `setp.eq.f32` MUST NOT emit CFG BCF cert!
+    p_qpred = tmp_path / "cfg_qpred.ptx"
+    c_qpred = tmp_path / "cfg_qpred_cert.lean"
+    p_qpred.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_qpred_k(.param .f32 p_x, .param .f32 p_y) {
+    .shared .align 16 .b8 smem[4096];
+    .reg .b32 %r<10>;
+    .reg .f32 %f<4>;
+    .reg .pred %q;
+    mov.u32 %r0, %tid.x;
+    ld.param.f32 %f0, [p_x];
+    ld.param.f32 %f1, [p_y];
+    setp.eq.u32 %q, %r0, %r0;
+    setp.eq.f32 %q, %f0, %f1;
+    shl.b32 %r2, %r0, 4;
+    @%q ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r2];
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_qpred), "--arch", "sm_90a", "--emit-cert", str(c_qpred)])
+    assert "ptx_cfg_cert_theorem" not in c_qpred.read_text(), c_qpred.read_text()
+
+    # P0.8b: Predicated `@%p exit` before contiguous b128 load MUST force compaction (no false CFG BCF cert)!
+    p_pexit = tmp_path / "cfg_pexit.ptx"
+    c_pexit = tmp_path / "cfg_pexit_cert.lean"
+    p_pexit.write_text(""".version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry cfg_pexit_k(.param .f32 p_x) {
+    .shared .align 16 .b8 smem[4096];
+    .reg .b32 %r<10>;
+    .reg .f32 %f<4>;
+    .reg .pred %p<2>;
+    mov.u32 %r0, %tid.x;
+    ld.param.f32 %f0, [p_x];
+    setp.gt.f32 %p1, %f0, 0f00000000;
+    @%p1 exit;
+    shl.b32 %r2, %r0, 4;
+    ld.shared.v4.u32 {%r4, %r5, %r6, %r7}, [%r2];
+    ret;
+}
+""")
+    _run_lean(["audit-ptx", str(p_pexit), "--arch", "sm_90a", "--emit-cert", str(c_pexit)])
+    assert "ptx_cfg_cert_theorem" not in c_pexit.read_text(), c_pexit.read_text()
+
+    # P0.9: --stride-param --json carries explicit native provenance
+    r9 = _run_lean(["check-parametric", "--stride-param", "N", "--arch", "sm90", "--width", "b32", "--json"])
+    assert r9.returncode == 0
+    d9 = json.loads(r9.stdout)
+    assert d9["evaluator"] == "tilecert_lean_native" and d9["cert_replayed"] is False, d9

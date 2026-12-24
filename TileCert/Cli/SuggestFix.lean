@@ -47,20 +47,22 @@ def detectAffineStride? {n : Nat} (hn : 2 ≤ n := by decide) (addrs : Fin n →
       if addrs ⟨i, h⟩ != a0 + i * stride then return none
   return some (a0, stride)
 
-def suggestAmdPadStride? (arch : AmdGpuArch) (w : AmdLdsWidth) (addrs : Fin 64 → Nat) : Option (Nat × Nat × Nat) := Id.run do
+def suggestAmdPadStride? (arch : AmdGpuArch) (w : AmdLdsWidth) (addrs : Fin 64 → Nat)
+    (kind : AccessKind := .load) : Option (Nat × Nat × Nat) := Id.run do
   if let some (a0, stride) := detectAffineStride? (by decide) addrs then
     for pad in [4, 8, 16] do
       let newAddr : Fin 64 → Nat := fun l => a0 + l.val * (stride + pad)
-      if checkAmdLdsConflictFree arch w newAddr then
+      if (fastMaskedAmdLdsStats arch kind w fullWaveMask64 newAddr).1 then
         return some (a0, stride, pad)
   return none
 
-def suggestAmdFixStr (arch : AmdGpuArch) (w : AmdLdsWidth) (sampleAddrs : Array Nat) (bufBytes : Nat) : Option String :=
+def suggestAmdFixStr (arch : AmdGpuArch) (w : AmdLdsWidth) (sampleAddrs : Array Nat) (bufBytes : Nat)
+    (kind : AccessKind := .load) : Option String :=
   if sampleAddrs.size < 64 then none
   else
     let addrs : Fin 64 → Nat := fun l => sampleAddrs[l.val]?.getD 0
     let target : AmdOptTarget := match arch with | .cdna3 => .cdna3 | .cdna4 => .cdna4
-    match optimizeAmdWave target w addrs bufBytes with
+    match optimizeAmdWave target w addrs bufBytes 0 kind with
     | some res =>
         match res.rewrite with
         | .identity => none
@@ -69,7 +71,7 @@ def suggestAmdFixStr (arch : AmdGpuArch) (w : AmdLdsWidth) (sampleAddrs : Array 
         | .rotating p v => some s!"ROTATING(period={p}, vecBytes={v})"
         | .pad p => some s!"PAD_BYTES(+{p}B)"
     | none =>
-        match suggestAmdPadStride? arch w addrs with
+        match suggestAmdPadStride? arch w addrs kind with
         | some (_, stride, pad) => some s!"PAD_ROW_STRIDE(+{pad}B: stride {stride}B->{stride + pad}B, stalls->0)"
         | none => none
 
@@ -192,8 +194,9 @@ def appendAmdSuggestedFixCerts (certTxt : String) (kernels : Array AmdKernelResu
     for s in k.sites do
       if !s.bankConflictFree && s.kind != .atomic && (!hotOnly || s.inLoop) && s.sampleAddrs.size ≥ 64 then
         let kDoc := sanitizeCommentStr k.name
+        let kindCtor := match s.kind with | .store => ".store" | .atomic => ".atomic" | .load => ".load"
         let addrs : Fin 64 → Nat := fun l => s.sampleAddrs[l.val]?.getD 0
-        if let some res := optimizeAmdWave target s.width addrs k.staticLdsBytes then
+        if let some res := optimizeAmdWave target s.width addrs k.staticLdsBytes 0 s.kind then
           let wStr := match s.width with
             | .b8 => ".b8" | .b16 => ".b16" | .b32 => ".b32"
             | .b64 => ".b64" | .b96 => ".b96" | .b128 => ".b128"
@@ -202,30 +205,30 @@ def appendAmdSuggestedFixCerts (certTxt : String) (kernels : Array AmdKernelResu
           let nm := s!"k{kIdx}_pc{s.pc}_suggested_fix"
           match res.rewrite with
           | .swizzle sw =>
-              thms := thms.push s!"/-- Verified suggested AMD LDS fix for `{kDoc}` pc={s.pc} (`{s.opcode}`): `Swizzle<{sw.B},{sw.M},{sw.S}>`. -/"
+              thms := thms.push s!"/-- Verified suggested AMD LDS fix for `{kDoc}` pc={s.pc} (`{s.opcode}`, kind={kindCtor}): `Swizzle<{sw.B},{sw.M},{sw.S}>`. -/"
               thms := thms.push s!"theorem {nm}_valid : (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).Valid := by decide"
               thms := thms.push s!"theorem {nm}_bcf :"
-              thms := thms.push s!"    AmdLdsConflictFree {archStr} {wStr} (fun l : Fin 64 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) := by"
-              thms := thms.push "  decide"
+              thms := thms.push s!"    MaskedAmdLdsConflictFree {archStr} {kindCtor} {wStr} fullWaveMask64 (fun l : Fin 64 => (⟨{sw.B}, {sw.M}, {sw.S}⟩ : TileCert.Swizzle).applyNat ({arrStr}[l.val]!)) :="
+              thms := thms.push s!"  (fastMaskedAmdLdsStats_bcf_iff {archStr} {kindCtor} {wStr} fullWaveMask64 _).mp (by decide)"
               thms := thms.push ""
           | .gf2Xor g =>
               let gExpr := s!"(\{ rowShift := {g.rowShift}, vecShift := {g.vecShift}, mask1 := {g.mask1}, shift2 := {g.shift2}, mask2 := {g.mask2}, outShift := {g.outShift} } : AmdGf2Xor)"
-              thms := thms.push s!"/-- Verified suggested AMD GF(2) XOR LDS fix for `{kDoc}` pc={s.pc} (`{s.opcode}`). -/"
+              thms := thms.push s!"/-- Verified suggested AMD GF(2) XOR LDS fix for `{kDoc}` pc={s.pc} (`{s.opcode}`, kind={kindCtor}). -/"
               thms := thms.push s!"theorem {nm}_valid : {gExpr}.Valid := by decide"
               thms := thms.push s!"theorem {nm}_bcf :"
-              thms := thms.push s!"    AmdLdsConflictFree {archStr} {wStr} (fun l : Fin 64 => {gExpr}.apply ({arrStr}[l.val]!)) := by"
-              thms := thms.push "  decide"
+              thms := thms.push s!"    MaskedAmdLdsConflictFree {archStr} {kindCtor} {wStr} fullWaveMask64 (fun l : Fin 64 => {gExpr}.apply ({arrStr}[l.val]!)) :="
+              thms := thms.push s!"  (fastMaskedAmdLdsStats_bcf_iff {archStr} {kindCtor} {wStr} fullWaveMask64 _).mp (by decide)"
               thms := thms.push ""
           | _ => pure ()
-        else if let some (a0, stride, pad) := suggestAmdPadStride? k.arch s.width addrs then
+        else if let some (a0, stride, pad) := suggestAmdPadStride? k.arch s.width addrs s.kind then
           let wStr := match s.width with
             | .b8 => ".b8" | .b16 => ".b16" | .b32 => ".b32"
             | .b64 => ".b64" | .b96 => ".b96" | .b128 => ".b128"
           let nm := s!"k{kIdx}_pc{s.pc}_suggested_fix"
-          thms := thms.push s!"/-- Verified suggested AMD LDS row-stride padding fix for `{kDoc}` pc={s.pc} (`{s.opcode}`): +{pad}B. -/"
+          thms := thms.push s!"/-- Verified suggested AMD LDS row-stride padding fix for `{kDoc}` pc={s.pc} (`{s.opcode}`, kind={kindCtor}): +{pad}B. -/"
           thms := thms.push s!"theorem {nm}_bcf :"
-          thms := thms.push s!"    AmdLdsConflictFree {archStr} {wStr} (fun l : Fin 64 => {a0} + l.val * {stride + pad}) := by"
-          thms := thms.push "  decide"
+          thms := thms.push s!"    MaskedAmdLdsConflictFree {archStr} {kindCtor} {wStr} fullWaveMask64 (fun l : Fin 64 => {a0} + l.val * {stride + pad}) :="
+          thms := thms.push s!"  (fastMaskedAmdLdsStats_bcf_iff {archStr} {kindCtor} {wStr} fullWaveMask64 _).mp (by decide)"
           thms := thms.push ""
     kIdx := kIdx + 1
   if thms.isEmpty then return certTxt

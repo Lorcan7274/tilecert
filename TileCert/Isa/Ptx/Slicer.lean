@@ -233,13 +233,13 @@ def simplifyRingMod (op : PtxBinOp) (l r : SymPtxExpr) : SymPtxExpr :=
     else
       match op, l, r with
       | .rem, x, .const m =>
-          if (!x.hasL) && (!x.onlyLK) && (m == 2 || m == 3 || m == 4 || m == 8) then .stage m
+          if (!x.hasL) && (!x.onlyLK) && (!x.usesParam) && (m == 2 || m == 3 || m == 4 || m == 8) then .stage m
           else simplifyBin op l r
       | .band, x, .const m =>
-          if (!x.hasL) && (!x.onlyLK) && (m == 1 || m == 3 || m == 7) then .stage (m + 1)
+          if (!x.hasL) && (!x.onlyLK) && (!x.usesParam) && (m == 1 || m == 3 || m == 7) then .stage (m + 1)
           else simplifyBin op l r
       | .band, .const m, x =>
-          if (!x.hasL) && (!x.onlyLK) && (m == 1 || m == 3 || m == 7) then .stage (m + 1)
+          if (!x.hasL) && (!x.onlyLK) && (!x.usesParam) && (m == 1 || m == 3 || m == 7) then .stage (m + 1)
           else simplifyBin op l r
       | _, _, _ => simplifyBin op l r
 

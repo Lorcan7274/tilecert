@@ -1951,12 +1951,15 @@ private def evalActiveLanes64 (mask : Nat) (f : Fin 64 → Nat) : Array Nat := I
 
 /-- Synthesize exact modular preconditions for an AMD CDNA3/CDNA4 LDS site parameterized by
     a single symbolic runtime parameter `p : Nat` (`evalAt p`). Uses `modulus = 256` on CDNA4
-    (`64` banks × `4B`) and `128` on CDNA3 (`32` banks × `4B`), evaluating at `pRep = r + modulus`. -/
+    (`64` banks × `4B`) and `128` on CDNA3 (`32` banks × `4B`), evaluating at `pRep = r + modulus`.
+    When `evalAt1?` is provided (dual-request `ds_read2*`/`ds_write2*`), both requests are
+    evaluated under the silicon-validated 32-bank `.cdna3` dual-request model. -/
 def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (evalAt : Nat → Fin 64 → Nat) (alignStep : Nat := 4)
-    (effPeriod : Nat := 0) : SymbolicParamAnalysis := Id.run do
+    (effPeriod : Nat := 0) (evalAt1? : Option (Nat → Fin 64 → Nat) := none) :
+    SymbolicParamAnalysis := Id.run do
   let step := max 1 alignStep
-  let baseMod := match arch with | .cdna3 => 128 | .cdna4 => 256
+  let baseMod := if evalAt1?.isSome then 128 else match arch with | .cdna3 => 128 | .cdna4 => 256
   let modulus := if effPeriod > baseMod then effPeriod else baseMod
   if (mask &&& (mask - 1)) == 0 then
     let allGood := (List.range (modulus / step)).map (· * step)
@@ -1981,9 +1984,21 @@ def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessK
     let r := i * step
     let pRep := r + modulus
     let addrs := evalActiveLanes64 mask (evalAt pRep)
-    let (ok, mw, _) := fastMaskedAmdLdsStatsArr arch kind w mask addrs
+    let (ok, mw, noBcastOk) :=
+      match evalAt1? with
+      | none =>
+          let (ok0, mw0, _) := fastMaskedAmdLdsStatsArr arch kind w mask addrs
+          (ok0, mw0, !ok0 || fastMaskedAmdLdsNoBroadcastOk arch kind w mask addrs)
+      | some eval1 =>
+          let addrs1 := evalActiveLanes64 mask (eval1 pRep)
+          let (ok0, mw0, _) := fastMaskedAmdLdsStatsArr .cdna3 kind w mask addrs
+          let (ok1, mw1, _) := fastMaskedAmdLdsStatsArr .cdna3 kind w mask addrs1
+          let okBoth := ok0 && ok1
+          let nb := !okBoth || (fastMaskedAmdLdsNoBroadcastOk .cdna3 kind w mask addrs &&
+                                fastMaskedAmdLdsNoBroadcastOk .cdna3 kind w mask addrs1)
+          (okBoth, max mw0 mw1, nb)
     if ok then
-      if !fastMaskedAmdLdsNoBroadcastOk arch kind w mask addrs then
+      if !noBcastOk then
         allGoodDistinct := false
       goodA := goodA.push r
     else
@@ -2008,11 +2023,12 @@ def analyzeAmdSymbolicParam (pname : String) (arch : AmdGpuArch) (kind : AccessK
 
 /-- Loop-IV-aware NVIDIA symbolic parameter analysis: checks `k ∈ [0..kIters-1]` for each
     residue `r`, ensuring conflicts on non-zero loop iterations `k > 0` are never missed.
-    When `effPeriod` divides `128` (e.g. `32` for `int32` element strides or `1` for
-    lane-uniform additive shifts), evaluates only `effPeriod / step` residues and tiles. -/
+    When `forceCompact = true` (unresolved predicate on a compactable `b64`/`b128` load),
+    evaluates under conservative merged-phase compaction (`CompactedBankConflictFree`). -/
 def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (evalAt : Nat → Nat → Fin 32 → Nat) (alignStep : Nat := 4)
-    (kIters : Nat := 1) (effPeriod : Nat := 0) (maxSamples : Nat := 128) : SymbolicParamAnalysis := Id.run do
+    (kIters : Nat := 1) (effPeriod : Nat := 0) (maxSamples : Nat := 128)
+    (forceCompact : Bool := false) : SymbolicParamAnalysis := Id.run do
   let step := max 1 alignStep
   let modulus := if effPeriod > 128 then effPeriod else 128
   if (mask &&& (mask - 1)) == 0 then
@@ -2031,7 +2047,7 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
   let rawSteps := max 1 (effP / step)
   let nSteps := min rawSteps (max 1 maxSamples)
   let nk := if nSteps > 32 then min 2 (max 1 kIters) else max 1 kIters
-  let compacts := w.loadCompacts kind mask
+  let compacts := forceCompact || w.loadCompacts kind mask
   let mut goodA : Array Nat := #[]
   let mut badA : Array Nat := #[]
   let mut worstWay : Nat := 1
@@ -2045,7 +2061,7 @@ def analyzeNvidiaSymbolicParamLoop (pname : String) (kind : AccessKind) (w : Acc
     let mut maxW : Nat := 1
     for kVal in [0:nk] do
       let addrs := evalActiveLanes32 mask (evalAt pRep kVal)
-      let (ok1, mw1, _) := fastMaskedBankStatsArr kind w mask addrs
+      let (ok1, mw1, _) := fastMaskedBankStatsArrC kind w compacts mask addrs
       if !ok1 then allOk := false
       else if !(fastMaskedBankStatsArrC .atomic w compacts mask addrs).1 then
         allNoBcast := false
@@ -2171,7 +2187,8 @@ private def summarize2DPrecondition (p1 p2 : String) (modulus step1 step2 : Nat)
 def analyzeNvidiaSymbolicParam2 (p1 p2 : String) (kind : AccessKind) (w : AccessWidth)
     (mask : Nat) (evalAt : Nat → Nat → Nat → Fin 32 → Nat)
     (step1 step2 : Nat) (kIters : Nat := 1)
-    (effP1 : Nat := 0) (effP2 : Nat := 0) (maxAxis : Nat := 16) : SymbolicParamAnalysis2 := Id.run do
+    (effP1 : Nat := 0) (effP2 : Nat := 0) (maxAxis : Nat := 16)
+    (forceCompact : Bool := false) : SymbolicParamAnalysis2 := Id.run do
   let modulus := max 128 (max effP1 effP2)
   let effS1 := max 1 step1
   let effS2 := max 1 step2
@@ -2190,7 +2207,7 @@ def analyzeNvidiaSymbolicParam2 (p1 p2 : String) (kind : AccessKind) (w : Access
   let r1s : Array Nat := (Array.range n1).map (· * effS1)
   let r2s : Array Nat := (Array.range n2).map (· * effS2)
   let nk := if n1 * n2 > 64 then 1 else max 1 (min 4 kIters)
-  let compacts := w.loadCompacts kind mask
+  let compacts := forceCompact || w.loadCompacts kind mask
   let mut gridOk : Array Bool := Array.replicate (n1 * n2) false
   let mut goodCount : Nat := 0
   let mut worstWay : Nat := 1
@@ -2205,7 +2222,7 @@ def analyzeNvidiaSymbolicParam2 (p1 p2 : String) (kind : AccessKind) (w : Access
       let mut maxW : Nat := 1
       for kVal in [0:nk] do
         let addrs := evalActiveLanes32 mask (evalAt p1Rep p2Rep kVal)
-        let (ok1, mw1, _) := fastMaskedBankStatsArr kind w mask addrs
+        let (ok1, mw1, _) := fastMaskedBankStatsArrC kind w compacts mask addrs
         if !ok1 then allOk := false
         else if !(fastMaskedBankStatsArrC .atomic w compacts mask addrs).1 then
           allNoBcast := false
@@ -2233,12 +2250,13 @@ def analyzeNvidiaSymbolicParam2 (p1 p2 : String) (kind : AccessKind) (w : Access
   }
 
 /-- 2-parameter AMD CDNA3/CDNA4 symbolic analysis (`evalAt p1 p2 l`) with O(1) flat grid table
-    and optional effective period caps `effP1`, `effP2`. -/
+    and optional effective period caps `effP1`, `effP2` (plus optional dual-request `evalAt1?`). -/
 def analyzeAmdSymbolicParam2 (p1 p2 : String) (arch : AmdGpuArch) (kind : AccessKind)
     (w : AmdLdsWidth) (mask : Nat) (evalAt : Nat → Nat → Fin 64 → Nat)
     (step1 step2 : Nat)
-    (effP1 : Nat := 0) (effP2 : Nat := 0) (maxAxis : Nat := 16) : SymbolicParamAnalysis2 := Id.run do
-  let baseMod := match arch with | .cdna3 => 128 | .cdna4 => 256
+    (effP1 : Nat := 0) (effP2 : Nat := 0) (maxAxis : Nat := 16)
+    (evalAt1? : Option (Nat → Nat → Fin 64 → Nat) := none) : SymbolicParamAnalysis2 := Id.run do
+  let baseMod := if evalAt1?.isSome then 128 else match arch with | .cdna3 => 128 | .cdna4 => 256
   let modulus := max baseMod (max effP1 effP2)
   let effS1 := max 1 step1
   let effS2 := max 1 step2
@@ -2266,9 +2284,21 @@ def analyzeAmdSymbolicParam2 (p1 p2 : String) (arch : AmdGpuArch) (kind : Access
     for j in [0:n2] do
       let p2Rep := r2s[j]! + modulus
       let addrs := evalActiveLanes64 mask (evalAt p1Rep p2Rep)
-      let (ok1, mw1, _) := fastMaskedAmdLdsStatsArr arch kind w mask addrs
+      let (ok1, mw1, noBcastOk) :=
+        match evalAt1? with
+        | none =>
+            let (ok0, mw0, _) := fastMaskedAmdLdsStatsArr arch kind w mask addrs
+            (ok0, mw0, !ok0 || fastMaskedAmdLdsNoBroadcastOk arch kind w mask addrs)
+        | some eval1 =>
+            let addrs1 := evalActiveLanes64 mask (eval1 p1Rep p2Rep)
+            let (ok0, mw0, _) := fastMaskedAmdLdsStatsArr .cdna3 kind w mask addrs
+            let (ok1b, mw1b, _) := fastMaskedAmdLdsStatsArr .cdna3 kind w mask addrs1
+            let okBoth := ok0 && ok1b
+            let nb := !okBoth || (fastMaskedAmdLdsNoBroadcastOk .cdna3 kind w mask addrs &&
+                                  fastMaskedAmdLdsNoBroadcastOk .cdna3 kind w mask addrs1)
+            (okBoth, max mw0 mw1b, nb)
       if ok1 then
-        if !fastMaskedAmdLdsNoBroadcastOk arch kind w mask addrs then
+        if !noBcastOk then
           allGoodDistinct := false
         gridOk := gridOk.set! (i * n2 + j) true
         goodCount := goodCount + 1
@@ -2325,11 +2355,11 @@ def rowStrideBothSidesClean (arch : ParamArch) (w : AccessWidth) (rowBytes : Nat
     bank-conflict-free on BOTH loads AND stores. -/
 def synthesizeParametricPad (arch : ParamArch) (w : AccessWidth) (elemBytes : Nat) :
     Option ParamPadRule :=
-  if elemBytes == 0 then none
+  let period := arch.bankCycleBytes
+  let alignBytes := max elemBytes w.bytesPerAccess
+  let nSteps := period / alignBytes
+  if elemBytes == 0 || elemBytes ≥ period || w.bytesPerAccess ≥ period || nSteps == 0 then none
   else
-    let period := arch.bankCycleBytes
-    let alignBytes := max elemBytes w.bytesPerAccess
-    let nSteps := period / alignBytes
     let residues := (List.range nSteps).map (· * alignBytes)
     let badRes := residues.filter fun rb => !rowStrideBothSidesClean arch w (rb + period)
     if badRes.isEmpty then
