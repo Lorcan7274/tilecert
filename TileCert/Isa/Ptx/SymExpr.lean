@@ -366,17 +366,27 @@ def SymPtxExpr.reqParamBits : SymPtxExpr → Nat → Option Nat
                 let tz := ptxTrailingZeros32 c
                 if tz ≥ needBits then some 0 else b.reqParamBits (needBits - tz)
             | _, _ => comb (a.reqParamBits needBits) (b.reqParamBits needBits)
-        | .shl | .shl16 =>
+        | .shl =>
             match b with
             | .const s =>
-                let sh := s &&& 31
-                if sh ≥ needBits then some 0 else a.reqParamBits (needBits - sh)
+                if s ≥ 32 || s ≥ needBits then some 0 else a.reqParamBits (needBits - s)
             | _ => if !b.usesParam then a.reqParamBits needBits else none
-        | .shr | .shr16 =>
+        | .shl16 =>
             match b with
             | .const s =>
-                let sh := s &&& 31
-                if needBits + sh ≤ 32 then a.reqParamBits (needBits + sh) else none
+                if s ≥ 16 || s ≥ needBits then some 0 else a.reqParamBits (needBits - s)
+            | _ => if !b.usesParam then a.reqParamBits needBits else none
+        | .shr =>
+            match b with
+            | .const s =>
+                if s ≥ 32 then some 0
+                else if needBits + s ≤ 32 then a.reqParamBits (needBits + s) else none
+            | _ => if !a.usesParam && !b.usesParam then some 0 else none
+        | .shr16 =>
+            match b with
+            | .const s =>
+                if s ≥ 16 then some 0
+                else if needBits + s ≤ 16 then a.reqParamBits (needBits + s) else none
             | _ => if !a.usesParam && !b.usesParam then some 0 else none
         | .div =>
             match b with
@@ -505,14 +515,16 @@ def SymPtxExpr.toBv32Lean? (pMap : List (String × String)) : SymPtxExpr → Opt
       | .band => some s!"({sa} &&& {sb})"
       | .bor => some s!"({sa} ||| {sb})"
       | .bxor => some s!"({sa} ^^^ {sb})"
-      | .shl => some s!"({sa} <<< ({sb} &&& 31#32))"
-      | .shr => some s!"({sa} >>> ({sb} &&& 31#32))"
+      | .shl => some s!"(if BitVec.ule 32#32 {sb} then 0#32 else ({sa} <<< {sb}))"
+      | .shr => some s!"(if BitVec.ule 32#32 {sb} then 0#32 else ({sa} >>> {sb}))"
       | .ashr =>
           match b with
-          | .const s => some s!"(BitVec.sshiftRight {sa} {s &&& 31})"
+          | .const s =>
+              if s ≥ 32 then some s!"(BitVec.sshiftRight {sa} 31)"
+              else some s!"(BitVec.sshiftRight {sa} {s})"
           | _ => none
-      | .shl16 => some s!"((({sa} &&& 65535#32) <<< ({sb} &&& 15#32)) &&& 65535#32)"
-      | .shr16 => some s!"(({sa} &&& 65535#32) >>> ({sb} &&& 15#32))"
+      | .shl16 => some s!"(if BitVec.ule 16#32 {sb} then 0#32 else ((({sa} &&& 65535#32) <<< {sb}) &&& 65535#32))"
+      | .shr16 => some s!"(if BitVec.ule 16#32 {sb} then 0#32 else (({sa} &&& 65535#32) >>> {sb}))"
       | .mulWideU16 => some s!"(({sa} &&& 65535#32) * ({sb} &&& 65535#32))"
       | .minU => some s!"(if {sa} < {sb} then {sa} else {sb})"
       | .maxU => some s!"(if {sa} < {sb} then {sb} else {sa})"

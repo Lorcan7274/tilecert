@@ -279,7 +279,9 @@ def test_ptx_ldmatrix_x1_x2_inactive_lanes_and_b256_arch_guards(tmp_path: Path):
     ptx_ldm.write_text(""".version 8.8
 .target sm_100a
 .address_size 64
-.visible .entry ldm_x1_clean(.param .u32 n) {
+.visible .entry ldm_x1_clean(.param .u32 n)
+.reqntid 32, 1, 1
+{
     .shared .align 128 .b8 smem[4096];
     .reg .pred %p<2>;
     .reg .b32 %r<10>;

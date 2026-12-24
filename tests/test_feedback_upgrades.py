@@ -566,6 +566,118 @@ ret;
     )
 
 
+def test_multiwarp_tidx_and_clamped_shift_soundness(tmp_path: Path):
+    """Regression tests for multi-warp %tid.x soundness (warp.ptx) and PTX clamped shift
+    semantics (shift.ptx), plus positive multi-warp ∀ warpX CFG certification."""
+    # 1. Two-warp bank conflict (a(t) = 4*t*(1 + (t >> 5)) under .reqntid 64, 1, 1):
+    #    Warp 0 has stride 4B (clean), Warp 1 has stride 8B (2-way conflict).
+    warp_ptx = tmp_path / "warp.ptx"
+    warp_ptx.write_text(
+        """\
+.version 8.0
+.target sm_90
+.address_size 64
+.visible .entry test_warp(.param .u64 out)
+.reqntid 64, 1, 1
+{
+.shared .align 128 .b8 buf[4352];
+.reg .b32 %r<9>;
+.reg .b64 %rd<4>;
+mov.u32 %r1, %tid.x;
+shr.u32 %r2, %r1, 5;
+add.u32 %r8, %r2, 1;
+mul.lo.u32 %r3, %r1, %r8;
+shl.b32 %r4, %r3, 2;
+mov.u32 %r5, buf;
+add.u32 %r6, %r5, %r4;
+st.shared.u32 [%r6], %r1;
+bar.sync 0;
+ld.shared.u32 %r7, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    warp_cert = tmp_path / "warp_cert.lean"
+    res_w = _run_lean("audit-ptx", "--strict", "--json", "--emit-cert", str(warp_cert), str(warp_ptx))
+    assert res_w.returncode == 0, res_w.stderr
+    dw = json.loads(res_w.stdout)["kernels"][0]
+    assert dw["conflicts"] == 2, f"Expected 2 conflicts on Warp 1, got {dw}"
+    assert all(s["max_way"] == 2 for s in dw["smem_site_reports"])
+    w_txt = warp_cert.read_text(encoding="utf-8") if warp_cert.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in w_txt
+
+    # 2. Clamped PTX shift >= 32 (128*l + 4*(l >> 32) == 128*l -> 32-way conflict + SHIFT-UB):
+    shift_ptx = tmp_path / "shift.ptx"
+    shift_ptx.write_text(
+        """\
+.version 8.0
+.target sm_90
+.address_size 64
+.visible .entry test_shift(.param .u64 out)
+.reqntid 32, 1, 1
+{
+.shared .align 128 .b8 buf[4352];
+.reg .b32 %r<8>;
+mov.u32 %r1, %tid.x;
+shr.u32 %r2, %r1, 32;
+shl.b32 %r3, %r1, 7;
+mad.lo.u32 %r4, %r2, 4, %r3;
+mov.u32 %r5, buf;
+add.u32 %r6, %r5, %r4;
+st.shared.u32 [%r6], %r1;
+bar.sync 0;
+ld.shared.u32 %r7, [%r6];
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    shift_cert = tmp_path / "shift_cert.lean"
+    res_s = _run_lean("audit-ptx", "--strict", "--json", "--emit-cert", str(shift_cert), str(shift_ptx))
+    assert res_s.returncode == 1, f"Expected exit 1 on SHIFT-UB, got {res_s.returncode}"
+    ds = json.loads(res_s.stdout)["kernels"][0]
+    assert ds["ok"] is False
+    assert ds["conflicts"] == 2
+    assert all(s["max_way"] == 32 for s in ds["smem_site_reports"])
+    s_txt = shift_cert.read_text(encoding="utf-8") if shift_cert.exists() else ""
+    assert "ptx_cfg_cert_theorem" not in s_txt
+
+    # 3. Positive multi-warp ∀ warpX CFG certification (FlashMLA/llama.cpp idiom):
+    good_ptx = tmp_path / "multiwarp_ok.ptx"
+    good_ptx.write_text(
+        """\
+.version 8.0
+.target sm_90
+.address_size 64
+.visible .entry test_multiwarp_ok()
+.reqntid 128, 1, 1
+{
+.shared .align 128 .b8 buf[1024];
+.reg .b32 %r<10>;
+mov.u32 %r1, %tid.x;
+shr.u32 %r2, %r1, 5;
+shl.b32 %r3, %r2, 7;
+and.b32 %r4, %r1, 31;
+shl.b32 %r5, %r4, 2;
+add.u32 %r6, %r3, %r5;
+mov.u32 %r7, buf;
+add.u32 %r8, %r7, %r6;
+st.shared.u32 [%r8], %r1;
+ret;
+}
+""",
+        encoding="utf-8",
+    )
+    good_cert = tmp_path / "multiwarp_ok.lean"
+    res_g = _run_lean("audit-ptx", "--strict", "--json", "--emit-cert", str(good_cert), str(good_ptx))
+    assert res_g.returncode == 0, res_g.stderr
+    dg = json.loads(res_g.stdout)["kernels"][0]
+    assert dg["ok"] is True and dg["conflicts"] == 0
+    g_txt = good_cert.read_text(encoding="utf-8")
+    assert "ptx_cfg_cert_theorem" in g_txt and ".tidX" in g_txt
+
+
 def test_oracle_triton_cpp_script():
     """Run real upstream Triton C++ differential oracle when Triton toolkit is present."""
     triton_py = Path.home() / ".local" / "share" / "tilecert-toolkits" / "pygpu-venv" / "bin" / "python"

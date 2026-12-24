@@ -86,36 +86,37 @@ inductive AmdLdsWidth where
 
 namespace AmdLdsWidth
 
-/-- Number of sub-wavefront LDS transaction phases for one 64-lane wavefront instruction.
-    Validated on real MI300X (`gfx942`) and MI350X (`gfx950`) silicon:
+/-- Width-only default sub-wavefront LDS phase count (read-path fallback for `numPhasesK`).
+    Prefer kind-aware `numPhasesK` for all hardware/verifier modeling (CDNA4 writes use 32 banks).
     - CDNA3: `2` (`b8`–`b32`), `4` (`b64`), `8` (`b96`/`b128`).
-    - CDNA4: `2` half-wavefronts (`lanes 0..31`, then `lanes 32..63`) for ALL widths! -/
+    - CDNA4: `2` (`b8`–`b64`, `b96`), `4` (`b128` 4×16 3-bit quad-parity read schedule). -/
 def numPhases (arch : AmdGpuArch) : AmdLdsWidth → Nat
   | .b8 | .b16 | .b32 => 2
   | .b64              => match arch with | .cdna3 => 4 | .cdna4 => 2
-  | .b96 | .b128      => match arch with | .cdna3 => 8 | .cdna4 => 2
+  | .b96              => match arch with | .cdna3 => 8 | .cdna4 => 2
+  | .b128             => match arch with | .cdna3 => 8 | .cdna4 => 4
 
-/-- Number of wavefront lanes participating simultaneously in each LDS transaction phase.
-    - CDNA3: `32` (`b8`–`b32`), `16` (`b64`), `8` (`b96`/`b128`).
-    - CDNA4: `32` lanes per half-wavefront for ALL widths! -/
+/-- Width-only default lanes per phase (read-path fallback for `lanesPerPhaseK`).
+    Prefer kind-aware `lanesPerPhaseK` for all hardware/verifier modeling. -/
 def lanesPerPhase (arch : AmdGpuArch) : AmdLdsWidth → Nat
   | .b8 | .b16 | .b32 => 32
   | .b64              => match arch with | .cdna3 => 16 | .cdna4 => 32
-  | .b96 | .b128      => match arch with | .cdna3 =>  8 | .cdna4 => 32
+  | .b96              => match arch with | .cdna3 =>  8 | .cdna4 => 32
+  | .b128             => match arch with | .cdna3 =>  8 | .cdna4 => 16
 
 /-- Effective number of physical 4B LDS banks addressed by `(arch, w)`:
     Validated on MI350X (`gfx950`): single-dword `b8`/`b16`/`b32` use 32 banks (`word % 32`),
-    while wide `b64`/`b96`/`b128` unlock the full 64-bank (`word % 64`) 256B/cycle path! -/
+    while wide `b64`/`b96`/`b128` reads unlock the full 64-bank (`word % 64`) 256B/cycle path. -/
 def effectiveBanks (arch : AmdGpuArch) : AmdLdsWidth → Nat
   | .b8 | .b16 | .b32 => 32
   | .b64 | .b96 | .b128 => match arch with | .cdna3 => 32 | .cdna4 => 64
 
-/-- Baseline arbitration cycles per phase before `SQ_LDS_BANK_CONFLICT` stalls accumulate:
-    - `2` cycles per 32-lane half-wavefront for CDNA4 `b96`/`b128` (128 dwords / 64 banks = 2 cycles)
-    - `1` cycle per phase for all other `(arch, w)`. -/
+/-- Width-only baseline arbitration cycles per phase (read-path fallback for `baselineCyclesK`):
+    - `2` cycles per 32-lane half-wavefront for CDNA4 `b96` (96 dwords / 64 banks = 2 cycles)
+    - `1` cycle per phase for all other `(arch, w)` (including CDNA4 `b128` `4×16` quad-parity). -/
 def baselineCycles (arch : AmdGpuArch) : AmdLdsWidth → Nat
-  | .b96 | .b128 => match arch with | .cdna3 => 1 | .cdna4 => 2
-  | _            => 1
+  | .b96 => match arch with | .cdna3 => 1 | .cdna4 => 2
+  | _    => 1
 
 /-- Number of consecutive 32-bit dwords (banks) touched per lane per phase. -/
 def wordsPerLane : AmdLdsWidth → Nat
@@ -140,17 +141,6 @@ theorem phases_mul_lanes_eq_64 (arch : AmdGpuArch) (w : AmdLdsWidth) :
 theorem effectiveBanks_pos (arch : AmdGpuArch) (w : AmdLdsWidth) :
     0 < w.effectiveBanks arch := by
   cases arch <;> cases w <;> decide
-
-/-- Map `(phase, slot-in-phase)` to its 64-lane wavefront index `∈ Fin 64`. -/
-def phaseLane (arch : AmdGpuArch) (w : AmdLdsWidth)
-    (p : Fin (w.numPhases arch)) (k : Fin (w.lanesPerPhase arch)) : Fin 64 :=
-  ⟨p.val * w.lanesPerPhase arch + k.val, by
-    have h1 : p.val + 1 ≤ w.numPhases arch := p.isLt
-    have h2 : p.val * w.lanesPerPhase arch + w.lanesPerPhase arch ≤
-        w.numPhases arch * w.lanesPerPhase arch := by
-      simpa [Nat.add_mul, Nat.one_mul] using Nat.mul_le_mul_right (w.lanesPerPhase arch) h1
-    have h3 : w.numPhases arch * w.lanesPerPhase arch = 64 := phases_mul_lanes_eq_64 arch w
-    omega⟩
 
 /-- CDNA3 `ds_read_b128` quad partner (`r ↦ r ^^^ 5` for `r ∈ {0,1,2,3}`):
     pairs `(q0, q5), (q1, q4), (q2, q7), (q3, q6)` within each 32-lane half-wavefront. -/
@@ -376,9 +366,10 @@ theorem laneActive64_full (l : Fin 64) : laneActive64 fullWaveMask64 l = true :=
 /-- Predicated CDNA3/CDNA4 LDS hardware bank-conflict freedom under `(arch, kind, w, mask)`:
     - Only active lanes (`laneActive64 mask l = true`) participate.
     - For `.load` / `.store`:
-      * When `w.baselineCycles arch = 1` (all CDNA3 widths, and CDNA4 `b8`/`b16`/`b32`/`b64`):
+      * When `w.baselineCyclesK arch kind = 1` (all CDNA3 widths, all CDNA4 `b8`/`b16`/`b32`/`b64`,
+        and CDNA4 `b128` under the exact `4×16` 3-bit quad-parity read / `8×8` write schedules):
         at most **1** distinct 32-bit dword may hit each bank per phase (same bank → same dword).
-      * When `w.baselineCycles arch = 2` (CDNA4 `b96`/`b128` 2-cycle 64-bank half-wavefront):
+      * When `w.baselineCyclesK arch kind = 2` (CDNA4 `b96` 2-cycle 64-bank half-wavefront):
         at most **2** distinct 32-bit dwords may hit each bank per half-wavefront (pigeonhole on 3).
     - For `.atomic` (`ds_add_*`, `ds_min_*`, `ds_max_*`, `ds_and_*`, `ds_or_*`, `ds_xor_*`,
       `ds_cmpswap_*`): strict bank injection per phase (same-address atomics serialize). -/
@@ -1685,7 +1676,7 @@ theorem amdBufferLoadLds_cdna3_cdna4_bcf (arch : AmdGpuArch) (m0Base immOff : Na
   · cases arch <;> (
       intro p
       unfold MaskedAmdPhaseConflictFree
-      simp only [AmdLdsWidth.baselineCyclesK, AmdLdsWidth.baselineCycles, AmdGpuArch.effective, ite_true]
+      simp only [AmdLdsWidth.baselineCyclesK, AmdLdsWidth.baselineCycles, ite_true]
       intro k1 k2 j1 j2 _ _ hbank
       unfold amdBankOfWK at hbank
       unfold amdWordKey amdBroadcastGroup

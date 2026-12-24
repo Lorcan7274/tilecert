@@ -778,9 +778,7 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
       extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder sliceDefMemo pcI 4 2048 siteWarpIdx
     sliceDefMemo := nextDefMemo
     let (symDecl?, usesMultiWarp, usesTidXWarp, usesUnmaskedTidX) :=
-      if k.staticSmem > 0 || trackUninit then
-        findSmemSymAndMultiWarp k cfg allDefs pcI
-      else (none, false, false, false)
+      findSmemSymAndMultiWarp k cfg allDefs pcI
     let (ab, w) : (Nat × AccessWidth) :=
       if isCpAsync then cpAsyncAccessInfo op ins.srcs
       else (ptxAccessBytes op, ptxAccessWidth op)
@@ -911,6 +909,50 @@ def auditPtxKernel (k : ParsedPtxKernel) (arch : String := "sm_100a")
             if isSt && !writeRace then
               if !fastCheckMaskedWarpByteWriteRaceFreeArr w activeMask addrs then
                 writeRace := true
+
+      -- Multi-warp `%tid.x` / `%warpid` soundness check: when a kernel is not proven single-warp
+      -- (`explicitWarpsX? != some 1`) and this site depends on `%tid.x` without `& 31` or on `%warpid`,
+      -- evaluate additional warps so warp-varying bank conflicts (e.g., `warp.ptx` under `.reqntid 64`)
+      -- cannot escape detection by only slicing Warp 0.
+      if (usesTidXWarp || usesMultiWarp || usesUnmaskedTidX) && explicitWarpsX? != some 1 then
+        let checkWarps : Nat :=
+          match explicitWarpsX? with
+          | some nw => min nw 8
+          | none    => if usesTidXWarp || usesMultiWarp then 4 else 2
+        for wi in [0:checkWarps] do
+          if wi == siteWarpIdx then continue
+          let (wMask, bbcW) := computePtxActiveMaskCached k cfg allDefs bbMaskCache pcI constArgs wi
+          bbMaskCache := bbcW
+          if wMask == 0 then continue
+          let wUnres := hasAnyUnresolvedPtxGuard k cfg allDefs pcI constArgs wi
+          let wComp := w.loadCompacts kind wMask || (wUnres && w.canCompact kind)
+          let (wPaths, _) :=
+            extractPtxSymPathsCached k cfg allDefs loopIvs alignedArgs constArgs siteLoopOrder {} pcI 4 2048 wi
+          for wExprRaw in wPaths do
+            let wExpr := (normalizeRingStage wExprRaw).stripAligned128
+            if !wExpr.onlyLK then continue
+            let wp1 :=
+              if !wExpr.hasK then 1
+              else match wExpr.affineKStride? with
+                | some st => min 16 (ptxPeriod128 st)
+                | none    => 8
+            for kv in [0:wp1] do
+              let mut wAddrs := Array.replicate 32 0
+              for li in [0:laneLimit] do
+                if wMask.testBit li then
+                  let a := wExpr.eval li kv 0 0
+                  wAddrs := wAddrs.set! li a
+                  if ab > 1 && !misaligned && (a % ab != 0) then
+                    misaligned := true
+              let (_, mw, ex) := fastMaskedBankStatsArrC kind w wComp wMask wAddrs
+              if mw > worstWay then worstWay := mw
+              if ex > worstExcess then worstExcess := ex
+              if wComp && mw > 1 then
+                let (_, mwU, _) := fastMaskedBankStatsArrC kind w false wMask wAddrs
+                if mwU > worstUncompWay then worstUncompWay := mwU
+              if isSt && !writeRace then
+                if !fastCheckMaskedWarpByteWriteRaceFreeArr w wMask wAddrs then
+                  writeRace := true
 
       -- Static SMEM bounds verification (concrete / symbol-relative addresses only)
       let mut boundsOk := true

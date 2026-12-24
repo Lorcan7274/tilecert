@@ -20,6 +20,7 @@ inductive PtxCertOperand where
   | reg (id : Nat)
   | lit (val : UInt32)
   | laneId
+  | tidX
   | zero
   | unknown
   deriving Repr, BEq, DecidableEq
@@ -61,6 +62,7 @@ def PtxCertOperand.toPtxOperand (nm : PtxNameMap) : PtxCertOperand → PtxOperan
   | .reg id  => .reg (nm.regName id)
   | .lit v   => .lit v
   | .laneId  => .laneId
+  | .tidX    => .tidX
   | .zero    => .zero
   | .unknown => .unknown
 
@@ -115,6 +117,7 @@ def PtxCertAbsState.init (alignBits : Nat := 7) : PtxCertAbsState := {
   | .reg id  => st.regs id
   | .lit v   => .exact (laneVec32Const v)
   | .laneId  => .exact laneVec32Id
+  | .tidX    => .aligned 5 laneVec32Id
   | .zero    => .exact (laneVec32Const 0)
   | .unknown => .top
 
@@ -147,6 +150,7 @@ def stepPtxCertAbs (st : PtxCertAbsState) (ins : PtxCertInstr) : PtxCertAbsState
       let res := match st.evalOperand a, st.evalOperand b, st.evalOperand c with
         | .exact va, .exact vb, .exact vc   => .exact (fun l => va l * vb l + vc l)
         | .exact va, .exact vb, .shifted vc => .shifted (fun l => va l * vb l + vc l)
+        | .exact va, .exact vb, .aligned kc vc => .aligned kc (fun l => va l * vb l + vc l)
         | _, _, _ => .top
       st.setReg dst res
   | .lop3 dst a b c imm =>
@@ -233,6 +237,11 @@ theorem PtxCertAbsState.evalOperand_sound (nm : PtxNameMap) (abs : PtxCertAbsSta
   | reg id => exact h.1 id
   | lit _ => intro _; rfl
   | laneId => intro _; rfl
+  | tidX =>
+      refine ⟨by decide, dyn.warpX * 32, ?_, fun _ => rfl⟩
+      have h32 : (32 : UInt32).toNat = 32 := rfl
+      rw [UInt32.toNat_mul, h32]
+      omega
   | zero => intro _; rfl
   | unknown => trivial
 
@@ -345,6 +354,15 @@ theorem stepPtxCertAbs_sound (nm : PtxNameMap) (abs : PtxCertAbsState) (dyn : Pt
       · rw [hea] at ha; rw [heb] at hb; rw [hec] at hc
         rw [abs_exact_eq ha, abs_exact_eq hb, abs_shifted_eq hc]
         exact PtxCertAbsState.concretizes_setReg hrel dst _ _ (fun l => (uint32_add_assoc _ _ base).symm)
+      · rw [hea] at ha; rw [heb] at hb; rw [hec] at hc
+        rw [abs_exact_eq ha, abs_exact_eq hb]
+        cases hdc : dyn.evalOperand (c.toPtxOperand nm) with
+        | none => rw [hdc] at hc; exact False.elim hc
+        | some dc =>
+            rw [hdc] at hc
+            rcases hc with ⟨hkc, uc, hucAl, huc⟩
+            exact PtxCertAbsState.concretizes_setReg hrel dst _ _
+              ⟨hkc, uc, hucAl, fun l => by dsimp only; rw [huc l, ← uint32_add_assoc]⟩
   | lop3 dst a b c imm =>
       have ha := abs.evalOperand_sound nm dyn base a hrel
       have hb := abs.evalOperand_sound nm dyn base b hrel
@@ -558,13 +576,13 @@ def stepAmdCertAbs (st : AmdCertAbsState) (ins : AmdCertInstr) : AmdCertAbsState
       match st.evalOperand src2 with
       | .exact v2   => st.setReg dst (.exact fun l => v2 l + UInt32.ofNat (l.val - 32))
       | .shifted v2 => st.setReg dst (.shifted fun l => v2 l + UInt32.ofNat (l.val - 32))
-      | .uniform | .top => st.setReg dst .top
+      | .aligned _ _ | .uniform | .top => st.setReg dst .top
   | .mov dst src => st.setReg dst (st.evalOperand src)
   | .readfirstlane dst src =>
       match st.evalOperand src with
       | .exact v   => st.setReg dst (.exact (laneVecConst (v ⟨0, by decide⟩)))
       | .shifted v => st.setReg dst (.shifted (laneVecConst (v ⟨0, by decide⟩)))
-      | .uniform | .top => st.setReg dst .top
+      | .aligned _ _ | .uniform | .top => st.setReg dst .top
   | .binOp op dst a b =>
       st.setReg dst (evalAbsAmdBinOp st.alignBits op (st.evalOperand a) (st.evalOperand b))
   | .triOp op dst a b c =>
@@ -610,7 +628,7 @@ def checkAmdCertAstBcf (arch : AmdGpuArch) : AmdCertAbsState → List AmdCertIns
                       (List.finRange 64).all (fun l =>
                         decide (amdSiteAddrFn va o0 l < 2 ^ 31) &&
                         decide (amdSiteAddrFn va o1 l < 2 ^ 31))
-                  | .uniform | .top => false
+                  | .aligned _ _ | .uniform | .top => false
             | _ =>
                 if isAtMostOneLane64 mask then true
                 else
@@ -622,7 +640,7 @@ def checkAmdCertAstBcf (arch : AmdGpuArch) : AmdCertAbsState → List AmdCertIns
                       offs.all fun off =>
                         (fastMaskedAmdLdsStats arch kind w mask (amdSiteAddrFn va off)).1 &&
                         (List.finRange 64).all (fun l => decide (amdSiteAddrFn va off l < 2 ^ 31))
-                  | .uniform | .top => false
+                  | .aligned _ _ | .uniform | .top => false
         | _ => true
       okHere && checkAmdCertAstBcf arch (stepAmdCertAbs st ins) rest
 
@@ -723,7 +741,7 @@ theorem stepAmdCertAbs_sound (abs : AmdCertAbsState) (dyn : AmdWaveState)
       have hs := abs.evalOperand_sound dyn base src2 hrel
       dsimp only [stepAmdCertAbs, AmdCertInstr.toAmdInstr, stepAmdInstr]
       cases hea : abs.evalOperand src2 with
-      | top | uniform => cases dyn.evalOperand src2 <;> exact AmdCertAbsState.concretizes_setReg hrel dst .top _ trivial
+      | top | uniform | aligned _ _ => cases dyn.evalOperand src2 <;> exact AmdCertAbsState.concretizes_setReg hrel dst .top _ trivial
       | exact v2 => rw [hea] at hs; rw [abs_exact_eq hs]; exact AmdCertAbsState.concretizes_setReg hrel dst _ _ (fun _ => rfl)
       | shifted v2 =>
           rw [hea] at hs; rw [abs_shifted_eq hs]
@@ -734,7 +752,7 @@ theorem stepAmdCertAbs_sound (abs : AmdCertAbsState) (dyn : AmdWaveState)
       have hs := abs.evalOperand_sound dyn base src hrel
       dsimp only [stepAmdCertAbs, AmdCertInstr.toAmdInstr, stepAmdInstr]
       cases hea : abs.evalOperand src with
-      | top | uniform => cases dyn.evalOperand src <;> exact AmdCertAbsState.concretizes_setReg hrel dst .top _ trivial
+      | top | uniform | aligned _ _ => cases dyn.evalOperand src <;> exact AmdCertAbsState.concretizes_setReg hrel dst .top _ trivial
       | exact v => rw [hea] at hs; rw [abs_exact_eq hs]; exact AmdCertAbsState.concretizes_setReg hrel dst _ _ (fun _ => rfl)
       | shifted v => rw [hea] at hs; rw [abs_shifted_eq hs]; exact AmdCertAbsState.concretizes_setReg hrel dst _ _ (fun _ => rfl)
   | binOp op dst a b =>

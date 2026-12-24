@@ -19,23 +19,31 @@ open TileCert.Hardware
 
 /-- Semantic partial order on `AbsLaneVal n`: `a.Leq b` means `b` soundly over-approximates `a`. -/
 def AbsLaneVal.Leq {n : Nat} : AbsLaneVal n → AbsLaneVal n → Prop
-  | _,           .top        => True
-  | .exact v1,   .exact v2   => ∀ l : Fin n, v1 l = v2 l
-  | .shifted v1, .shifted v2 => ∀ l : Fin n, v1 l = v2 l
-  | .exact v1,   .uniform    => isConstLaneVec v1 = true
-  | .shifted v1, .uniform    => isConstLaneVec v1 = true
-  | .uniform,    .uniform    => True
-  | _,           _           => False
+  | _,               .top           => True
+  | .exact v1,       .exact v2      => ∀ l : Fin n, v1 l = v2 l
+  | .shifted v1,     .shifted v2    => ∀ l : Fin n, v1 l = v2 l
+  | .aligned k1 v1,  .aligned k2 v2 => k2 ≤ k1 ∧ ∀ l : Fin n, v1 l = v2 l
+  | .exact v1,       .aligned k2 v2 => k2 ≤ 32 ∧ ∀ l : Fin n, v1 l = v2 l
+  | .exact v1,       .uniform       => isConstLaneVec v1 = true
+  | .shifted v1,     .uniform       => isConstLaneVec v1 = true
+  | .aligned _ v1,   .uniform       => isConstLaneVec v1 = true
+  | .uniform,        .aligned k2 v2 => k2 = 0 ∧ isConstLaneVec v2 = true
+  | .uniform,        .uniform       => True
+  | _,               _              => False
 
 /-- Executable partial-order check on `AbsLaneVal n`. -/
 def AbsLaneVal.leq {n : Nat} : AbsLaneVal n → AbsLaneVal n → Bool
-  | _,           .top        => true
-  | .exact v1,   .exact v2   => (List.finRange n).all fun l => v1 l == v2 l
-  | .shifted v1, .shifted v2 => (List.finRange n).all fun l => v1 l == v2 l
-  | .exact v1,   .uniform    => isConstLaneVec v1
-  | .shifted v1, .uniform    => isConstLaneVec v1
-  | .uniform,    .uniform    => true
-  | _,           _           => false
+  | _,               .top           => true
+  | .exact v1,       .exact v2      => (List.finRange n).all fun l => v1 l == v2 l
+  | .shifted v1,     .shifted v2    => (List.finRange n).all fun l => v1 l == v2 l
+  | .aligned k1 v1,  .aligned k2 v2 => decide (k2 ≤ k1) && (List.finRange n).all fun l => v1 l == v2 l
+  | .exact v1,       .aligned k2 v2 => decide (k2 ≤ 32) && (List.finRange n).all fun l => v1 l == v2 l
+  | .exact v1,       .uniform       => isConstLaneVec v1
+  | .shifted v1,     .uniform       => isConstLaneVec v1
+  | .aligned _ v1,   .uniform       => isConstLaneVec v1
+  | .uniform,        .aligned k2 v2 => decide (k2 = 0) && isConstLaneVec v2
+  | .uniform,        .uniform       => true
+  | _,               _              => false
 
 theorem AbsLaneVal.leq_eq_true_iff {n : Nat} (a b : AbsLaneVal n) :
     a.leq b = true ↔ a.Leq b := by
@@ -50,11 +58,27 @@ theorem AbsLaneVal.Leq_sound {n : Nat} (a b : AbsLaneVal n) (base : UInt32)
   all_goals try exact False.elim hc
   all_goals try trivial
   · intro l; rw [hc l, hle l]
+  · refine ⟨hle.1, 0, by simp, fun l => ?_⟩
+    rw [hc l, hle.2 l, UInt32.add_zero]
   · rcases isConstLaneVec_sound _ hle with ⟨u, hu⟩
     exact ⟨u, fun l => by rw [hc l, hu l]⟩
   · intro l; rw [hc l, hle l]
   · rcases isConstLaneVec_sound _ hle with ⟨u, hu⟩
     exact ⟨u + base, fun l => by rw [hc l, hu l]⟩
+  · rcases hc with ⟨hk1, u, huAl, hu⟩
+    refine ⟨Nat.le_trans hle.1 hk1, u, mod_pow2_of_ge hle.1 huAl, fun l => ?_⟩
+    rw [hu l, hle.2 l]
+  · rcases hc with ⟨_, u, _, hu⟩
+    rcases isConstLaneVec_sound _ hle with ⟨c, hc'⟩
+    exact ⟨c + u, fun l => by rw [hu l, hc' l]⟩
+  · rcases hc with ⟨u, hu⟩
+    rcases hle with ⟨rfl, hconst⟩
+    rcases isConstLaneVec_sound _ hconst with ⟨c, hc'⟩
+    refine ⟨by decide, u - c, Nat.mod_one _, fun l => ?_⟩
+    rw [hu l, hc' l]
+    apply UInt32.toNat.inj
+    have h1 := c.toNat_lt; have h2 := u.toNat_lt
+    simp only [UInt32.toNat_add, UInt32.toNat_sub]; omega
 
 theorem AbsLaneVal.leq_sound {n : Nat} (a b : AbsLaneVal n) (base : UInt32)
     (d : Option (Fin n → UInt32)) (hle : a.leq b = true) (hc : a.Concretizes base d) :
@@ -1160,7 +1184,7 @@ private def checkPtxSiteSafe (smemLimitBytes maxBaseBytes : Nat) (kind : AccessK
             isAtMostOneLane32 absMask || checkMaskedWarpByteWriteRaceFree w absMask addr
           else true
         noWrap && bcfOk && bndOk && raceOk
-    | .uniform | .top => false
+    | .aligned _ _ | .uniform | .top => false
 
 private def ptxSiteSafeGoal (smemLimitBytes : Nat) (kind : AccessKind) (w : AccessWidth)
     (off : Int) (dynMask : Nat) : Option LaneVec32 → Prop
@@ -1218,7 +1242,7 @@ private theorem checkPtxSiteSafe_sound (smemLimitBytes maxBaseBytes : Nat) (kind
                   (maskedWarpByteWriteRaceFree_of_isAtMostOneLane32 w (absMask?.getD fullWarpMask32) _ hone)⟩
       · simp only [hemp, Bool.false_eq_true, ite_false] at hhere
         cases absAddr with
-        | top | uniform => cases hhere
+        | top | uniform | aligned _ _ => cases hhere
         | exact va =>
             rw [funext hop]
             simp only [Bool.and_eq_true] at hhere
@@ -1501,7 +1525,7 @@ private def checkAmdDsSiteSafe (arch : AmdGpuArch) (ldsLimitBytes maxBaseBytes :
                 isAtMostOneLane64 absMask || checkMaskedAmdLdsWriteCollisionFree w absMask addr
               else true
             noWrap && bndOk && raceOk
-      | .uniform | .top => false
+      | .aligned _ _ | .uniform | .top => false
     bcfOk && bndAndRaceOk
 
 private def amdDsSiteSafeGoal (arch : AmdGpuArch) (ldsLimitBytes : Nat) (kind : AccessKind)
@@ -1565,7 +1589,7 @@ private theorem checkAmdDsSiteSafe_sound (arch : AmdGpuArch) (ldsLimitBytes maxB
           (some d) base h256 hbase hmaskMono hbcf hop
         refine ⟨hbcfGoal, ?_, ?_⟩
         · cases absAddr with
-          | top | uniform => cases hbr
+          | top | uniform | aligned _ _ => cases hbr
           | exact va =>
               intro off hoff
               rw [funext hop]
@@ -1591,7 +1615,7 @@ private theorem checkAmdDsSiteSafe_sound (arch : AmdGpuArch) (ldsLimitBytes maxB
         · intro hst off hoff
           subst hst
           cases absAddr with
-          | top | uniform => cases hbr
+          | top | uniform | aligned _ _ => cases hbr
           | exact va =>
               rw [funext hop]
               have hitem := (List.all_eq_true.mp hbr) off hoff

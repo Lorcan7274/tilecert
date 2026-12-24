@@ -370,6 +370,7 @@ structure ParsedPtxKernel where
   minLargeAlign : Option Nat
   ntidX?            : Option Nat := none
   ntidY?            : Option Nat := none
+  ntidZ?            : Option Nat := none
   maxThreadsPerCta? : Option Nat := none
   predDecls         : Array String := #[]
 
@@ -434,6 +435,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
   let mut minLargeAlign : Option Nat := none
   let mut ntidX? : Option Nat := none
   let mut ntidY? : Option Nat := none
+  let mut ntidZ? : Option Nat := none
   let mut maxThreadsPerCta? : Option Nat := none
   let mut predDecls : Array String := #[]
   let mut fileTable := fileTable0
@@ -510,6 +512,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
               if isReq then
                 ntidX? := some nx
                 ntidY? := some ny
+                ntidZ? := some nz
             continue
           if stmt.startsWith ".file" then
             if let some (fid, fpath) := parsePtxFileDirective? stmt then
@@ -596,7 +599,7 @@ def parsePtxKernelBody (name : String) (rawLines : Array String)
     name := name, rawLines := rawLines, insts := insts, labels := labels,
     scopedLabels := scopedLabels,
     smemDecls := smemDecls, staticSmem := localStaticSmem, minLargeAlign := minLargeAlign,
-    ntidX? := ntidX?, ntidY? := ntidY?, maxThreadsPerCta? := maxThreadsPerCta?,
+    ntidX? := ntidX?, ntidY? := ntidY?, ntidZ? := ntidZ?, maxThreadsPerCta? := maxThreadsPerCta?,
     predDecls := predDecls
   }
 

@@ -40,6 +40,7 @@ inductive PtxOperand where
   | reg (name : String)
   | lit (val : UInt32)
   | laneId
+  | tidX
   | zero
   | unknown
   deriving Repr, BEq, DecidableEq
@@ -75,10 +76,12 @@ def laneVec32Id : LaneVec32 := fun l => UInt32.ofNat l.val
 structure PtxWarpState where
   regs  : String → Option LaneVec32
   preds : String → Option Nat
+  warpX : UInt32 := 0
 
-def PtxWarpState.init : PtxWarpState := {
+def PtxWarpState.init (warpX : UInt32 := 0) : PtxWarpState := {
   regs  := fun _ => none
   preds := fun _ => none
+  warpX := warpX
 }
 
 @[inline] def PtxWarpState.setReg (st : PtxWarpState) (r : String) (v : Option LaneVec32) : PtxWarpState :=
@@ -91,6 +94,7 @@ def PtxWarpState.init : PtxWarpState := {
   | .reg r   => st.regs r
   | .lit v   => some (laneVec32Const v)
   | .laneId  => some laneVec32Id
+  | .tidX    => some (fun l => UInt32.ofNat l.val + st.warpX * 32)
   | .zero    => some (laneVec32Const 0)
   | .unknown => none
 
@@ -105,8 +109,8 @@ def PtxWarpState.init : PtxWarpState := {
   | .mul    => a * b
   | .div    => if b == 0 then 0 else a / b
   | .rem    => if b == 0 then 0 else a % b
-  | .shl    => a <<< (b &&& 31)
-  | .shr    => a >>> (b &&& 31)
+  | .shl    => if b.toNat ≥ 32 then 0 else a <<< b
+  | .shr    => if b.toNat ≥ 32 then 0 else a >>> b
   | .band   => a &&& b
   | .bor    => a ||| b
   | .bxor   => a ^^^ b

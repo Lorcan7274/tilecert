@@ -127,6 +127,185 @@ private theorem uint32_or_comm (a b : UInt32) : a ||| b = b ||| a := by
   apply Nat.eq_of_testBit_eq
   intro i; rw [Nat.testBit_or, Nat.testBit_or, Bool.or_comm]
 
+/-- Bitwise AND of `(a + u)` with ANY constant mask `m` splits cleanly at bit `k` when `a < 2^k`
+    and `2^k ∣ u`: `(a + u) &&& m = (a &&& m) + (u &&& m)` with `2^k ∣ (u &&& m)`. -/
+theorem uint32_and_split_aligned (a m u : UInt32) (k : Nat)
+    (hk : k ≤ 32) (hu : u.toNat % 2 ^ k = 0) (ha : a.toNat < 2 ^ k) :
+    (a + u) &&& m = (a &&& m) + (u &&& m) ∧ (u &&& m).toNat % 2 ^ k = 0 := by
+  have huLt : u.toNat < 2 ^ 32 := u.toBitVec.isLt
+  have hadd : a.toNat + u.toNat < 2 ^ 32 := by
+    have := aligned_add_lt_2pow32 huLt hu hk ha; omega
+  have hbitZero : ∀ (x : Nat), x % 2 ^ k = 0 → ∀ i, i < k → x.testBit i = false := by
+    intro x hx i hi
+    have h0 : (x % 2 ^ k).testBit i = false := by rw [hx]; simp
+    rw [Nat.testBit_mod_two_pow] at h0
+    simpa [hi] using h0
+  have humAl : (u &&& m).toNat % 2 ^ k = 0 := by
+    apply Nat.eq_of_testBit_eq
+    intro i
+    rw [Nat.testBit_mod_two_pow, UInt32.toNat_and, Nat.testBit_and]
+    by_cases hi : i < k
+    · simp [hi, hbitZero u.toNat hu i hi]
+    · simp [hi]
+  have hamLt : (a &&& m).toNat < 2 ^ k := by
+    have hle : (a &&& m).toNat ≤ a.toNat := by
+      rw [UInt32.toNat_and]; exact Nat.and_le_left
+    omega
+  have humLt : (u &&& m).toNat < 2 ^ 32 := (u &&& m).toBitVec.isLt
+  have hadd2 : (a &&& m).toNat + (u &&& m).toNat < 2 ^ 32 := by
+    have := aligned_add_lt_2pow32 humLt humAl hk hamLt; omega
+  refine ⟨?_, humAl⟩
+  apply UInt32.toNat.inj
+  rw [UInt32.toNat_and, UInt32.toNat_add, UInt32.toNat_add,
+      Nat.mod_eq_of_lt hadd, Nat.mod_eq_of_lt hadd2,
+      Nat.add_comm a.toNat u.toNat, Nat.add_comm (a &&& m).toNat (u &&& m).toNat]
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_and, testBit_add_pow2_aligned u.toNat a.toNat k i hu ha,
+      testBit_add_pow2_aligned (u &&& m).toNat (a &&& m).toNat k i humAl hamLt,
+      UInt32.toNat_and, UInt32.toNat_and]
+  by_cases hi : i < k
+  · simp [hi, Nat.testBit_and]
+  · simp [hi, Nat.testBit_and]
+
+private theorem mod_pow2_mul_mod32 (q k s : Nat) :
+    ((2 ^ k * q) * 2 ^ s % 2 ^ 32) % 2 ^ (min 32 (k + s)) = 0 := by
+  have h1 : 2 ^ (min 32 (k + s)) ∣ 2 ^ 32 := pow2_dvd_pow2 (Nat.min_le_left 32 (k + s))
+  have h2 : 2 ^ (min 32 (k + s)) ∣ 2 ^ (k + s) := pow2_dvd_pow2 (Nat.min_le_right 32 (k + s))
+  rw [nat_mod_mod_of_dvd _ _ _ h1]
+  have hmul : (2 ^ k * q) * 2 ^ s = 2 ^ (k + s) * q := by
+    rw [Nat.pow_add]; ac_rfl
+  rw [hmul]
+  exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans h2 (Nat.dvd_mul_right _ _))
+
+/-- Left-shifting `(a + u)` by `s < 32` distributes modulo `2^32` and increases alignment of `u`
+    from `2^k` to `2^(min 32 (k + s))`. -/
+theorem uint32_shl_add_aligned (a u : UInt32) (k s : Nat)
+    (hs : s < 32) (hu : u.toNat % 2 ^ k = 0) :
+    (a + u) <<< UInt32.ofNat s = (a <<< UInt32.ofNat s) + (u <<< UInt32.ofNat s) ∧
+    (u <<< UInt32.ofNat s).toNat % 2 ^ (min 32 (k + s)) = 0 := by
+  have hsMod : (UInt32.ofNat s).toNat % 32 = s := by
+    rw [UInt32.toNat_ofNat']; omega
+  have hshl : ∀ x : UInt32, (x <<< UInt32.ofNat s).toNat = (x.toNat * 2 ^ s) % 2 ^ 32 := by
+    intro x
+    rw [UInt32.toNat_shiftLeft, hsMod, Nat.shiftLeft_eq]
+  constructor
+  · apply UInt32.toNat.inj
+    rw [hshl, UInt32.toNat_add, UInt32.toNat_add, hshl, hshl]
+    rw [Nat.mod_mul_mod, Nat.add_mul, Nat.add_mod]
+  · rw [hshl]
+    obtain ⟨q, hq⟩ := Nat.dvd_of_mod_eq_zero hu
+    rw [hq]
+    exact mod_pow2_mul_mod32 q k s
+
+/-- Right-shifting `(a + u)` by `s` with `k ≤ s < 32` (and `a < 2^k`, `2^k ∣ u`) drops `a`
+    completely, yielding the lane-uniform value `u >>> s`. -/
+theorem uint32_shr_add_aligned_ge (a u : UInt32) (k s : Nat)
+    (hk : k ≤ 32) (hs : s < 32) (hks : k ≤ s) (hu : u.toNat % 2 ^ k = 0) (ha : a.toNat < 2 ^ k) :
+    (a + u) >>> UInt32.ofNat s = u >>> UInt32.ofNat s := by
+  have hsMod : (UInt32.ofNat s).toNat % 32 = s := by
+    rw [UInt32.toNat_ofNat']; omega
+  have hshr : ∀ x : UInt32, (x >>> UInt32.ofNat s).toNat = x.toNat / 2 ^ s := by
+    intro x
+    rw [UInt32.toNat_shiftRight, hsMod, Nat.shiftRight_eq_div_pow]
+  have huLt : u.toNat < 2 ^ 32 := u.toBitVec.isLt
+  have hadd : a.toNat + u.toNat < 2 ^ 32 := by
+    have := aligned_add_lt_2pow32 huLt hu hk ha; omega
+  obtain ⟨q, hq⟩ := Nat.dvd_of_mod_eq_zero hu
+  have hpow : 2 ^ s = 2 ^ k * 2 ^ (s - k) := by
+    rw [← Nat.pow_add]; congr 1; omega
+  apply UInt32.toNat.inj
+  rw [hshr, hshr, UInt32.toNat_add, Nat.mod_eq_of_lt hadd, hq, hpow,
+      ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul]
+  have h1 : (a.toNat + 2 ^ k * q) / 2 ^ k = q := by
+    rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos k), Nat.div_eq_of_lt ha, Nat.zero_add]
+  have h2 : (2 ^ k * q) / 2 ^ k = q := Nat.mul_div_right q (Nat.two_pow_pos k)
+  rw [h1, h2]
+
+/-- Right-shifting `(a + u)` by `s < k ≤ 32` (with `a < 2^k`, `2^k ∣ u`) distributes cleanly
+    and leaves `u >>> s` aligned to `2^(k - s)`. -/
+theorem uint32_shr_add_aligned_lt (a u : UInt32) (k s : Nat)
+    (hk : k ≤ 32) (hsk : s < k) (hu : u.toNat % 2 ^ k = 0) (ha : a.toNat < 2 ^ k) :
+    (a + u) >>> UInt32.ofNat s = (a >>> UInt32.ofNat s) + (u >>> UInt32.ofNat s) ∧
+    (u >>> UInt32.ofNat s).toNat % 2 ^ (k - s) = 0 := by
+  have hs : s < 32 := by omega
+  have hsMod : (UInt32.ofNat s).toNat % 32 = s := by
+    rw [UInt32.toNat_ofNat']; omega
+  have hshr : ∀ x : UInt32, (x >>> UInt32.ofNat s).toNat = x.toNat / 2 ^ s := by
+    intro x
+    rw [UInt32.toNat_shiftRight, hsMod, Nat.shiftRight_eq_div_pow]
+  have huLt : u.toNat < 2 ^ 32 := u.toBitVec.isLt
+  have hadd : a.toNat + u.toNat < 2 ^ 32 := by
+    have := aligned_add_lt_2pow32 huLt hu hk ha; omega
+  obtain ⟨q, hq⟩ := Nat.dvd_of_mod_eq_zero hu
+  have hpow : 2 ^ k = 2 ^ s * 2 ^ (k - s) := by
+    rw [← Nat.pow_add]; congr 1; omega
+  have huSplit : u.toNat = 2 ^ s * (2 ^ (k - s) * q) := by
+    rw [hq, hpow, Nat.mul_assoc]
+  have huDiv : u.toNat / 2 ^ s = 2 ^ (k - s) * q := by
+    rw [huSplit, Nat.mul_div_right _ (Nat.two_pow_pos s)]
+  constructor
+  · apply UInt32.toNat.inj
+    rw [hshr, UInt32.toNat_add, UInt32.toNat_add, hshr, hshr, Nat.mod_eq_of_lt hadd]
+    have hdivAdd : (a.toNat + u.toNat) / 2 ^ s = a.toNat / 2 ^ s + u.toNat / 2 ^ s := by
+      rw [huSplit, Nat.add_mul_div_left _ _ (Nat.two_pow_pos s),
+          Nat.mul_div_right _ (Nat.two_pow_pos s)]
+    rw [hdivAdd]
+    have hlt32 : a.toNat / 2 ^ s + u.toNat / 2 ^ s < 2 ^ 32 := by
+      have h1 : (a.toNat + u.toNat) / 2 ^ s ≤ a.toNat + u.toNat := Nat.div_le_self _ _
+      omega
+    exact (Nat.mod_eq_of_lt hlt32).symm
+  · rw [hshr, huDiv]
+    exact Nat.mul_mod_right _ _
+
+/-- Number of trailing zero bits of a `UInt32` (returns `32` for `0`). -/
+private def u32TzAux : Nat → Nat → Nat
+  | 0, _ => 0
+  | fuel + 1, x => if x % 2 == 0 then 1 + u32TzAux fuel (x / 2) else 0
+
+def u32TrailingZeros (c : UInt32) : Nat := u32TzAux 32 c.toNat
+
+private theorem u32TzAux_dvd (fuel x : Nat) : 2 ^ (u32TzAux fuel x) ∣ x := by
+  induction fuel generalizing x with
+  | zero => simp [u32TzAux]
+  | succ f ih =>
+      unfold u32TzAux
+      by_cases h0 : (x % 2 == 0) = true
+      · simp only [h0, ite_true]
+        have hx2 : x = 2 * (x / 2) := by
+          have : x % 2 = 0 := beq_iff_eq.mp h0; omega
+        have hd := ih (x / 2)
+        rcases hd with ⟨q, hq⟩
+        refine ⟨q, ?_⟩
+        rw [Nat.pow_add, Nat.pow_one, Nat.mul_assoc, ← hq, ← hx2]
+      · simp [h0]
+
+theorem u32TrailingZeros_dvd (c : UInt32) : 2 ^ (u32TrailingZeros c) ∣ c.toNat :=
+  u32TzAux_dvd 32 c.toNat
+
+/-- Multiplying `(a + u)` by constant `c` distributes modulo `2^32` and increases alignment of `u`
+    by `u32TrailingZeros c`. -/
+theorem uint32_mul_add_aligned (a u c : UInt32) (k : Nat) (hu : u.toNat % 2 ^ k = 0) :
+    (a + u) * c = a * c + u * c ∧
+    (u * c).toNat % 2 ^ (min 32 (k + u32TrailingZeros c)) = 0 := by
+  constructor
+  · apply UInt32.toNat.inj
+    rw [UInt32.toNat_mul, UInt32.toNat_add, UInt32.toNat_add, UInt32.toNat_mul, UInt32.toNat_mul]
+    rw [Nat.mod_mul_mod, Nat.add_mul, Nat.add_mod]
+  · rw [UInt32.toNat_mul]
+    obtain ⟨qu, hqu⟩ := Nat.dvd_of_mod_eq_zero hu
+    obtain ⟨qc, hqc⟩ := u32TrailingZeros_dvd c
+    have h1 : 2 ^ (min 32 (k + u32TrailingZeros c)) ∣ 2 ^ 32 :=
+      pow2_dvd_pow2 (Nat.min_le_left _ _)
+    have h2 : 2 ^ (min 32 (k + u32TrailingZeros c)) ∣ 2 ^ (k + u32TrailingZeros c) :=
+      pow2_dvd_pow2 (Nat.min_le_right _ _)
+    rw [nat_mod_mod_of_dvd _ _ _ h1, hqu, hqc]
+    have hmul : (2 ^ k * qu) * (2 ^ u32TrailingZeros c * qc) =
+        2 ^ (k + u32TrailingZeros c) * (qu * qc) := by
+      rw [Nat.pow_add]; ac_rfl
+    rw [hmul]
+    exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans h2 (Nat.dvd_mul_right _ _))
+
 /-- Masking a `2^k`-aligned base-shifted `UInt32` by any mask `< 2^k` drops the base shift
     completely (`(a + base) &&& m = a &&& m`). -/
 theorem uint32_and_add_aligned (a m base : UInt32) (k : Nat)
@@ -308,6 +487,53 @@ theorem maskedBankConflictFree_add_wordAligned (kind : AccessKind) (w : AccessWi
       MaskedBankConflictFree kind w mask addr :=
   maskedBankConflictFree_iff_of_relEquiv kind w mask _ _
     (nvidiaRelConflictEquiv_add_wordAligned w addr shift halign)
+
+theorem compactedBankConflictFree_add_wordAligned (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (shift : Nat) (halign : shift % 4 = 0) :
+    CompactedBankConflictFree kind w mask (fun l => addr l + shift) ↔
+      CompactedBankConflictFree kind w mask addr :=
+  compactedBankConflictFree_iff_of_relEquiv kind w mask _ _
+    (nvidiaRelConflictEquiv_add_wordAligned w addr shift halign)
+
+theorem maskedBankConflictFree_add_mod32_singleWord_aligned4 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (shift : Nat)
+    (hw : w.wordsPerLane = 1) (halign : shift % 4 = 0) (hlt : ∀ l, addr l < 2 ^ 32) :
+    MaskedBankConflictFree kind w mask (fun l => (addr l + shift) % 2 ^ 32) ↔
+      MaskedBankConflictFree kind w mask addr := by
+  apply maskedBankConflictFree_iff_of_relEquiv
+  refine ⟨?_, ?_⟩
+  · intro l1 l2 j1 j2
+    have hj1 : j1.val = 0 := by have := j1.isLt; omega
+    have hj2 : j2.val = 0 := by have := j2.isLt; omega
+    have h1 := hlt l1; have h2 := hlt l2
+    dsimp only; rw [hj1, hj2]; unfold bankOf wordAddr numBanks bankWidthBytes; omega
+  · intro l1 l2 j1 j2
+    have hj1 : j1.val = 0 := by have := j1.isLt; omega
+    have hj2 : j2.val = 0 := by have := j2.isLt; omega
+    have h1 := hlt l1; have h2 := hlt l2
+    dsimp only; rw [hj1, hj2]; unfold wordAddr bankWidthBytes; omega
+
+theorem compactedBankConflictFree_add_mod32_singleWord_aligned4 (kind : AccessKind) (w : AccessWidth)
+    (mask : Nat) (addr : Fin 32 → Nat) (shift : Nat)
+    (hw : w.wordsPerLane = 1) (halign : shift % 4 = 0) (hlt : ∀ l, addr l < 2 ^ 32) :
+    CompactedBankConflictFree kind w mask (fun l => (addr l + shift) % 2 ^ 32) ↔
+      CompactedBankConflictFree kind w mask addr := by
+  apply compactedBankConflictFree_iff_of_relEquiv
+  refine ⟨?_, ?_⟩
+  · intro l1 l2 j1 j2
+    have hj1 : j1.val = 0 := by have := j1.isLt; omega
+    have hj2 : j2.val = 0 := by have := j2.isLt; omega
+    have h1 := hlt l1; have h2 := hlt l2
+    dsimp only; rw [hj1, hj2]; unfold bankOf wordAddr numBanks bankWidthBytes; omega
+  · intro l1 l2 j1 j2
+    have hj1 : j1.val = 0 := by have := j1.isLt; omega
+    have hj2 : j2.val = 0 := by have := j2.isLt; omega
+    have h1 := hlt l1; have h2 := hlt l2
+    dsimp only; rw [hj1, hj2]; unfold wordAddr bankWidthBytes; omega
+
+theorem ptxSiteAddrFn_lt_2pow32 (v : LaneVec32) (off : Int) (l : Fin 32) :
+    ptxSiteAddrFn v off l < 2 ^ 32 := by
+  unfold ptxSiteAddrFn; exact Nat.mod_lt _ (by decide)
 
 /-- **Corollary 2 (Generalized Swizzle-Window Lifting down to `W ≥ 2`):**
     Via bank-rotation invariance (`4 ∣ 2^W`), swizzle-window aligned-base lifting holds for
@@ -642,21 +868,25 @@ theorem maskedAmdDualLdsConflictFree_amdSite_shifted (arch : AmdGpuArch) (kind :
 /-! ### 2. Abstract Value Domain & Single-Lane Mask Predicates -/
 
 /-- Abstract lane-vector domain tracking exact concrete values, lane-uniform `base`-shifted
-    values (`v l + base`), arbitrary lane-uniform values (`∃ u, ∀ l, d l = u`), or `top` (unknown). -/
+    values (`v l + base`), arbitrary `2^k`-aligned lane-uniform shifted values
+    (`∃ u, 2^k ∣ u ∧ ∀ l, d l = v l + u`, e.g., multi-warp `%tid.x = l + 32 * warpX`),
+    arbitrary lane-uniform values (`∃ u, ∀ l, d l = u`), or `top` (unknown). -/
 inductive AbsLaneVal (n : Nat) where
   | exact (v : Fin n → UInt32)
   | shifted (v : Fin n → UInt32)
+  | aligned (k : Nat) (v : Fin n → UInt32)
   | uniform
   | top
 
 /-- Concretization of an abstract lane vector against an arbitrary runtime base `base : UInt32`. -/
 def AbsLaneVal.Concretizes {n : Nat} (base : UInt32) :
     AbsLaneVal n → Option (Fin n → UInt32) → Prop
-  | .exact v,   some d => ∀ l : Fin n, d l = v l
-  | .shifted v, some d => ∀ l : Fin n, d l = v l + base
-  | .uniform,   some d => ∃ u : UInt32, ∀ l : Fin n, d l = u
-  | .top,       _      => True
-  | _,          none   => False
+  | .exact v,     some d => ∀ l : Fin n, d l = v l
+  | .shifted v,   some d => ∀ l : Fin n, d l = v l + base
+  | .aligned k v, some d => k ≤ 32 ∧ ∃ u : UInt32, u.toNat % 2 ^ k = 0 ∧ ∀ l : Fin n, d l = v l + u
+  | .uniform,     some d => ∃ u : UInt32, ∀ l : Fin n, d l = u
+  | .top,         _      => True
+  | _,            none   => False
 
 /-- Check whether every lane of `v` holds the same constant `UInt32`. -/
 def isConstLaneVec {n : Nat} (v : Fin n → UInt32) : Bool :=
@@ -696,6 +926,11 @@ private theorem AbsLaneVal.concretizes_uniform_indep {n : Nat} (b1 b2 : UInt32)
 private theorem AbsLaneVal.concretizes_exact_indep {n : Nat} (b1 b2 : UInt32)
     (v : Fin n → UInt32) (d : Option (Fin n → UInt32)) :
     (AbsLaneVal.exact v).Concretizes b1 d → (AbsLaneVal.exact v).Concretizes b2 d := by
+  cases d <;> exact id
+
+private theorem AbsLaneVal.concretizes_aligned_indep {n : Nat} (b1 b2 : UInt32)
+    (k : Nat) (v : Fin n → UInt32) (d : Option (Fin n → UInt32)) :
+    (AbsLaneVal.aligned k v).Concretizes b1 d → (AbsLaneVal.aligned k v).Concretizes b2 d := by
   cases d <;> exact id
 
 /-- Check whether every lane of `v` is strictly less than `2 ^ k`. -/
@@ -860,6 +1095,69 @@ theorem abs_pred_some_eq {m : Nat} {dm : Option Nat}
   | none => exact False.elim h
   | some m' => exact congrArg some h
 
+/-- Helper transfer function for `.aligned k va` ∘ `.exact vb`. -/
+def evalAbsPtxBinOpAlignedExact (op : PtxBinOp) (k : Nat) (va vb : LaneVec32) : AbsLaneVal 32 :=
+  match op with
+  | .add => .aligned k (fun l => va l + vb l)
+  | .sub => .aligned k (fun l => va l - vb l)
+  | .band =>
+      if allLtPow2 k vb then .exact (fun l => va l &&& vb l)
+      else if isConstLaneVec vb && allLtPow2 k va
+      then .aligned k (fun l => va l &&& vb ⟨0, by decide⟩)
+      else .top
+  | .bxor => if allLtPow2 k va && allLtPow2 k vb
+             then .aligned k (fun l => va l ^^^ vb l) else .top
+  | .bor  => if allLtPow2 k va && allLtPow2 k vb
+             then .aligned k (fun l => va l ||| vb l) else .top
+  | .shl =>
+      if isConstLaneVec vb then
+        let s := (vb ⟨0, by decide⟩).toNat
+        if s ≥ 32 then .exact (laneVec32Const 0)
+        else .aligned (min 32 (k + s)) (fun l => va l <<< UInt32.ofNat s)
+      else .top
+  | .shr =>
+      if isConstLaneVec vb then
+        let s := (vb ⟨0, by decide⟩).toNat
+        if s ≥ 32 then .exact (laneVec32Const 0)
+        else if allLtPow2 k va then
+          if k ≤ s then .aligned 0 (laneVec32Const 0)
+          else .aligned (k - s) (fun l => va l >>> UInt32.ofNat s)
+        else .top
+      else .top
+  | .mul =>
+      if isConstLaneVec vb then
+        let c := vb ⟨0, by decide⟩
+        .aligned (min 32 (k + u32TrailingZeros c)) (fun l => va l * c)
+      else .top
+  | _ => if isConstLaneVec va && isConstLaneVec vb then .uniform else .top
+
+/-- Helper transfer function for `.exact va` ∘ `.aligned k vb`. -/
+def evalAbsPtxBinOpExactAligned (op : PtxBinOp) (k : Nat) (va vb : LaneVec32) : AbsLaneVal 32 :=
+  match op with
+  | .add => .aligned k (fun l => va l + vb l)
+  | .band =>
+      if allLtPow2 k va then .exact (fun l => va l &&& vb l)
+      else if isConstLaneVec va && allLtPow2 k vb
+      then .aligned k (fun l => va ⟨0, by decide⟩ &&& vb l)
+      else .top
+  | .bxor => if allLtPow2 k va && allLtPow2 k vb
+             then .aligned k (fun l => va l ^^^ vb l) else .top
+  | .bor  => if allLtPow2 k va && allLtPow2 k vb
+             then .aligned k (fun l => va l ||| vb l) else .top
+  | .mul =>
+      if isConstLaneVec va then
+        let c := va ⟨0, by decide⟩
+        .aligned (min 32 (k + u32TrailingZeros c)) (fun l => c * vb l)
+      else .top
+  | _ => if isConstLaneVec va && isConstLaneVec vb then .uniform else .top
+
+/-- Helper transfer function for adding/subtracting two `2^k`-aligned lane vectors. -/
+def evalAbsPtxBinOpAlignedPair (op : PtxBinOp) (k : Nat) (va vb : LaneVec32) : AbsLaneVal 32 :=
+  match op with
+  | .add => .aligned k (fun l => va l + vb l)
+  | .sub => .aligned k (fun l => va l - vb l)
+  | _ => if isConstLaneVec va && isConstLaneVec vb then .uniform else .top
+
 /-- Abstract transfer function for binary NVPTX ALU instructions over `AbsLaneVal 32`. -/
 def evalAbsPtxBinOp (alignBits : Nat) (op : PtxBinOp) (a b : AbsLaneVal 32) : AbsLaneVal 32 :=
   match a, b with
@@ -887,12 +1185,288 @@ def evalAbsPtxBinOp (alignBits : Nat) (op : PtxBinOp) (a b : AbsLaneVal 32) : Ab
       match op with
       | .sub => .exact (fun l => va l - vb l)
       | _ => .top
+  | .aligned k va, .exact vb => evalAbsPtxBinOpAlignedExact op k va vb
+  | .exact va, .aligned k vb => evalAbsPtxBinOpExactAligned op k va vb
+  | .aligned k1 va, .aligned k2 vb => evalAbsPtxBinOpAlignedPair op (min k1 k2) va vb
+  | .aligned k va, .shifted vb => evalAbsPtxBinOpAlignedPair op (min k alignBits) va vb
+  | .shifted va, .aligned k vb => evalAbsPtxBinOpAlignedPair op (min k alignBits) va vb
+  | .uniform, .aligned _ vb => if isConstLaneVec vb then .uniform else .top
+  | .aligned _ va, .uniform => if isConstLaneVec va then .uniform else .top
   | .uniform, .uniform => .uniform
-  | .uniform, .exact vb => if isConstLaneVec vb then .uniform else .top
-  | .exact va, .uniform => if isConstLaneVec va then .uniform else .top
+  | .uniform, .exact vb =>
+      if isConstLaneVec vb then
+        match op with
+        | .shl =>
+            let s := (vb ⟨0, by decide⟩).toNat
+            if s ≥ 32 then .exact (laneVec32Const 0)
+            else .aligned (min 32 s) (laneVec32Const 0)
+        | .mul =>
+            let c := vb ⟨0, by decide⟩
+            .aligned (min 32 (u32TrailingZeros c)) (laneVec32Const 0)
+        | _ => .uniform
+      else .top
+  | .exact va, .uniform =>
+      if isConstLaneVec va then
+        match op with
+        | .mul =>
+            let c := va ⟨0, by decide⟩
+            .aligned (min 32 (u32TrailingZeros c)) (laneVec32Const 0)
+        | _ => .uniform
+      else .top
   | .uniform, .shifted vb => if isConstLaneVec vb then .uniform else .top
   | .shifted va, .uniform => if isConstLaneVec va then .uniform else .top
   | _, _ => .top
+
+private theorem uint32_sub_mod_pow2 (a b : UInt32) (k : Nat) (hk : k ≤ 32)
+    (ha : a.toNat % 2 ^ k = 0) (hb : b.toNat % 2 ^ k = 0) :
+    (a - b).toNat % 2 ^ k = 0 := by
+  have hdvd : 2 ^ k ∣ 2 ^ 32 := pow2_dvd_pow2 hk
+  rw [UInt32.toNat_sub, nat_mod_mod_of_dvd _ _ _ hdvd]
+  obtain ⟨qa, hqa⟩ := Nat.dvd_of_mod_eq_zero ha
+  obtain ⟨qb, hqb⟩ := Nat.dvd_of_mod_eq_zero hb
+  obtain ⟨m, hm⟩ := hdvd
+  have hble : b.toNat ≤ 2 ^ 32 := Nat.le_of_lt b.toBitVec.isLt
+  have hsub : 2 ^ 32 - b.toNat + a.toNat = 2 ^ k * (m - qb + qa) := by
+    have hqble : qb ≤ m := by
+      have : 2 ^ k * qb ≤ 2 ^ k * m := by omega
+      exact Nat.le_of_mul_le_mul_left this (Nat.two_pow_pos k)
+    rw [hm, hqb, hqa, Nat.mul_add, Nat.mul_sub]
+  rw [hsub]
+  exact Nat.mul_mod_right _ _
+
+private theorem uint32_add_mod_pow2 (a b : UInt32) (k : Nat) (hk : k ≤ 32)
+    (ha : a.toNat % 2 ^ k = 0) (hb : b.toNat % 2 ^ k = 0) :
+    (a + b).toNat % 2 ^ k = 0 := by
+  rw [UInt32.toNat_add, nat_mod_mod_of_dvd _ _ _ (pow2_dvd_pow2 hk), Nat.add_mod, ha, hb]
+  simp
+
+private theorem uint32_mul_comm (a b : UInt32) : a * b = b * a := by
+  apply UInt32.toNat.inj
+  simp [UInt32.toNat_mul, Nat.mul_comm]
+
+private theorem uint32_add_sub_add (a b c d : UInt32) :
+    (a + b) - (c + d) = (a - c) + (b - d) := by
+  apply UInt32.eq_of_toBitVec_eq
+  simp only [UInt32.toBitVec_add, UInt32.toBitVec_sub, BitVec.sub_eq_add_neg, BitVec.neg_add]
+  ac_rfl
+
+private theorem evalAbsPtxBinOpAlignedExact_sound (op : PtxBinOp)
+    (ka : Nat) (va vb : LaneVec32) (ua base : UInt32)
+    (hka : ka ≤ 32) (huaAl : ua.toNat % 2 ^ ka = 0) :
+    (evalAbsPtxBinOpAlignedExact op ka va vb).Concretizes base
+      (some (fun l => evalPtxBinOp op (va l + ua) (vb l))) := by
+  cases op with
+  | add =>
+      refine ⟨hka, ua, huaAl, fun l => ?_⟩
+      dsimp only [evalPtxBinOp]
+      rw [uint32_add_assoc, uint32_add_comm ua (vb l), ← uint32_add_assoc]
+  | sub => exact ⟨hka, ua, huaAl, fun l => uint32_add_sub_comm (va l) (vb l) ua⟩
+  | band =>
+      dsimp only [evalAbsPtxBinOpAlignedExact]
+      by_cases hm : allLtPow2 ka vb = true
+      · simp only [hm, ite_true]
+        have hlt := (allLtPow2_eq_true_iff ka vb).mp hm
+        exact fun l => uint32_and_add_aligned (va l) (vb l) ua ka hka huaAl (hlt l)
+      · simp only [hm, Bool.false_eq_true, ite_false]
+        by_cases hhi : (isConstLaneVec vb && allLtPow2 ka va) = true
+        · simp only [hhi, ite_true]
+          rw [Bool.and_eq_true] at hhi
+          rcases isConstLaneVec_sound vb hhi.1 with ⟨cb, hcb⟩
+          have hcb0 : vb ⟨0, by decide⟩ = cb := hcb ⟨0, by decide⟩
+          have hvaLt := (allLtPow2_eq_true_iff ka va).mp hhi.2
+          refine ⟨hka, ua &&& vb ⟨0, by decide⟩, (uint32_and_split_aligned (va ⟨0, by decide⟩) (vb ⟨0, by decide⟩) ua ka hka huaAl (hvaLt _)).2, fun l => ?_⟩
+          dsimp only [evalPtxBinOp]
+          rw [hcb l, ← hcb0]
+          exact (uint32_and_split_aligned (va l) (vb ⟨0, by decide⟩) ua ka hka huaAl (hvaLt l)).1
+        · simp only [hhi, Bool.false_eq_true, ite_false]; trivial
+  | bxor =>
+      dsimp only [evalAbsPtxBinOpAlignedExact]
+      by_cases hm : (allLtPow2 ka va && allLtPow2 ka vb) = true
+      · simp only [hm, ite_true]; rw [Bool.and_eq_true] at hm
+        exact ⟨hka, ua, huaAl, fun l =>
+          uint32_xor_add_aligned (va l) (vb l) ua ka hka huaAl
+            ((allLtPow2_eq_true_iff ka va).mp hm.1 l) ((allLtPow2_eq_true_iff ka vb).mp hm.2 l)⟩
+      · simp only [hm, Bool.false_eq_true, ite_false]; trivial
+  | bor =>
+      dsimp only [evalAbsPtxBinOpAlignedExact]
+      by_cases hm : (allLtPow2 ka va && allLtPow2 ka vb) = true
+      · simp only [hm, ite_true]; rw [Bool.and_eq_true] at hm
+        exact ⟨hka, ua, huaAl, fun l =>
+          uint32_or_add_aligned (va l) (vb l) ua ka hka huaAl
+            ((allLtPow2_eq_true_iff ka va).mp hm.1 l) ((allLtPow2_eq_true_iff ka vb).mp hm.2 l)⟩
+      · simp only [hm, Bool.false_eq_true, ite_false]; trivial
+  | shl =>
+      dsimp only [evalAbsPtxBinOpAlignedExact]
+      by_cases hc : isConstLaneVec vb = true
+      · simp only [hc, ite_true]
+        rcases isConstLaneVec_sound vb hc with ⟨cb, hcb⟩
+        have hcb0 : vb ⟨0, by decide⟩ = cb := hcb ⟨0, by decide⟩
+        by_cases hge : (vb ⟨0, by decide⟩).toNat ≥ 32
+        · simp only [hge, ite_true]
+          intro l; dsimp only [evalPtxBinOp, laneVec32Const]
+          rw [hcb l, ← hcb0]; simp only [hge, ite_true]
+        · simp only [hge, ite_false]
+          have hlt : (vb ⟨0, by decide⟩).toNat < 32 := by omega
+          have hcbEq : ∀ l, vb l = UInt32.ofNat (vb ⟨0, by decide⟩).toNat := fun l => by
+            apply UInt32.toNat.inj; rw [hcb l, ← hcb0, UInt32.toNat_ofNat']
+            exact (Nat.mod_eq_of_lt (UInt32.toNat_lt _)).symm
+          have hsh := uint32_shl_add_aligned (va ⟨0, by decide⟩) ua ka (vb ⟨0, by decide⟩).toNat hlt huaAl
+          refine ⟨Nat.min_le_left 32 _, ua <<< UInt32.ofNat (vb ⟨0, by decide⟩).toNat, hsh.2, fun l => ?_⟩
+          dsimp only [evalPtxBinOp]
+          have hgeL : ¬ (vb l).toNat ≥ 32 := by rw [hcb l, ← hcb0]; exact hge
+          simp only [hgeL, ite_false]
+          rw [hcbEq l]
+          exact (uint32_shl_add_aligned (va l) ua ka (vb ⟨0, by decide⟩).toNat hlt huaAl).1
+      · simp only [hc, Bool.false_eq_true, ite_false]; trivial
+  | shr =>
+      dsimp only [evalAbsPtxBinOpAlignedExact]
+      by_cases hc : isConstLaneVec vb = true
+      · simp only [hc, ite_true]
+        rcases isConstLaneVec_sound vb hc with ⟨cb, hcb⟩
+        have hcb0 : vb ⟨0, by decide⟩ = cb := hcb ⟨0, by decide⟩
+        by_cases hge : (vb ⟨0, by decide⟩).toNat ≥ 32
+        · simp only [hge, ite_true]
+          intro l; dsimp only [evalPtxBinOp, laneVec32Const]
+          rw [hcb l, ← hcb0]; simp only [hge, ite_true]
+        · simp only [hge, ite_false]
+          have hlt : (vb ⟨0, by decide⟩).toNat < 32 := by omega
+          have hcbEq : ∀ l, vb l = UInt32.ofNat (vb ⟨0, by decide⟩).toNat := fun l => by
+            apply UInt32.toNat.inj; rw [hcb l, ← hcb0, UInt32.toNat_ofNat']
+            exact (Nat.mod_eq_of_lt (UInt32.toNat_lt _)).symm
+          by_cases hva : allLtPow2 ka va = true
+          · simp only [hva, ite_true]
+            have hvaLt := (allLtPow2_eq_true_iff ka va).mp hva
+            by_cases hks : ka ≤ (vb ⟨0, by decide⟩).toNat
+            · simp only [hks, ite_true]
+              refine ⟨by decide, ua >>> UInt32.ofNat (vb ⟨0, by decide⟩).toNat, Nat.mod_one _, fun l => ?_⟩
+              dsimp only [evalPtxBinOp, laneVec32Const]
+              have hgeL : ¬ (vb l).toNat ≥ 32 := by rw [hcb l, ← hcb0]; exact hge
+              simp only [hgeL, ite_false, UInt32.zero_add]
+              rw [hcbEq l]
+              exact uint32_shr_add_aligned_ge (va l) ua ka (vb ⟨0, by decide⟩).toNat hka hlt hks huaAl (hvaLt l)
+            · simp only [hks, ite_false]
+              have hsk : (vb ⟨0, by decide⟩).toNat < ka := by omega
+              refine ⟨by omega, ua >>> UInt32.ofNat (vb ⟨0, by decide⟩).toNat,
+                (uint32_shr_add_aligned_lt (va ⟨0, by decide⟩) ua ka (vb ⟨0, by decide⟩).toNat hka hsk huaAl (hvaLt _)).2, fun l => ?_⟩
+              dsimp only [evalPtxBinOp]
+              have hgeL : ¬ (vb l).toNat ≥ 32 := by rw [hcb l, ← hcb0]; exact hge
+              simp only [hgeL, ite_false]
+              rw [hcbEq l]
+              exact (uint32_shr_add_aligned_lt (va l) ua ka (vb ⟨0, by decide⟩).toNat hka hsk huaAl (hvaLt l)).1
+          · simp only [hva, Bool.false_eq_true, ite_false]; trivial
+      · simp only [hc, Bool.false_eq_true, ite_false]; trivial
+  | mul =>
+      dsimp only [evalAbsPtxBinOpAlignedExact]
+      by_cases hc : isConstLaneVec vb = true
+      · simp only [hc, ite_true]
+        rcases isConstLaneVec_sound vb hc with ⟨cb, hcb⟩
+        have hcb0 : vb ⟨0, by decide⟩ = cb := hcb ⟨0, by decide⟩
+        refine ⟨Nat.min_le_left 32 _, ua * vb ⟨0, by decide⟩,
+          (uint32_mul_add_aligned (va ⟨0, by decide⟩) ua (vb ⟨0, by decide⟩) ka huaAl).2, fun l => ?_⟩
+        dsimp only [evalPtxBinOp]
+        rw [hcb l, ← hcb0]
+        exact (uint32_mul_add_aligned (va l) ua (vb ⟨0, by decide⟩) ka huaAl).1
+      · simp only [hc, Bool.false_eq_true, ite_false]; trivial
+  | _ =>
+      dsimp only [evalAbsPtxBinOpAlignedExact]
+      by_cases hc : (isConstLaneVec va && isConstLaneVec vb) = true
+      · simp only [hc, ite_true]; rw [Bool.and_eq_true] at hc
+        rcases isConstLaneVec_sound va hc.1 with ⟨ca, hca⟩
+        rcases isConstLaneVec_sound vb hc.2 with ⟨cb, hcb⟩
+        exact ⟨evalPtxBinOp _ (ca + ua) cb, fun l => by dsimp only; rw [hca l, hcb l]⟩
+      · simp only [hc, Bool.false_eq_true, ite_false]; trivial
+
+private theorem evalAbsPtxBinOpExactAligned_sound (op : PtxBinOp)
+    (kb : Nat) (va vb : LaneVec32) (ub base : UInt32)
+    (hkb : kb ≤ 32) (hubAl : ub.toNat % 2 ^ kb = 0) :
+    (evalAbsPtxBinOpExactAligned op kb va vb).Concretizes base
+      (some (fun l => evalPtxBinOp op (va l) (vb l + ub))) := by
+  cases op with
+  | add => exact ⟨hkb, ub, hubAl, fun l => (uint32_add_assoc (va l) (vb l) ub).symm⟩
+  | band =>
+      dsimp only [evalAbsPtxBinOpExactAligned]
+      by_cases hm : allLtPow2 kb va = true
+      · simp only [hm, ite_true]
+        have hlt := (allLtPow2_eq_true_iff kb va).mp hm
+        intro l; dsimp only [evalPtxBinOp]
+        rw [uint32_and_comm (va l), uint32_and_comm (va l) (vb l)]
+        exact uint32_and_add_aligned (vb l) (va l) ub kb hkb hubAl (hlt l)
+      · simp only [hm, Bool.false_eq_true, ite_false]
+        by_cases hhi : (isConstLaneVec va && allLtPow2 kb vb) = true
+        · simp only [hhi, ite_true]
+          rw [Bool.and_eq_true] at hhi
+          rcases isConstLaneVec_sound va hhi.1 with ⟨ca, hca⟩
+          have hca0 : va ⟨0, by decide⟩ = ca := hca ⟨0, by decide⟩
+          have hvbLt := (allLtPow2_eq_true_iff kb vb).mp hhi.2
+          refine ⟨hkb, ub &&& va ⟨0, by decide⟩, (uint32_and_split_aligned (vb ⟨0, by decide⟩) (va ⟨0, by decide⟩) ub kb hkb hubAl (hvbLt _)).2, fun l => ?_⟩
+          dsimp only [evalPtxBinOp]
+          rw [hca l, ← hca0, uint32_and_comm (va ⟨0, by decide⟩) (vb l + ub), uint32_and_comm (va ⟨0, by decide⟩) (vb l)]
+          exact (uint32_and_split_aligned (vb l) (va ⟨0, by decide⟩) ub kb hkb hubAl (hvbLt l)).1
+        · simp only [hhi, Bool.false_eq_true, ite_false]; trivial
+  | bxor =>
+      dsimp only [evalAbsPtxBinOpExactAligned]
+      by_cases hm : (allLtPow2 kb va && allLtPow2 kb vb) = true
+      · simp only [hm, ite_true]; rw [Bool.and_eq_true] at hm
+        refine ⟨hkb, ub, hubAl, fun l => ?_⟩
+        dsimp only [evalPtxBinOp]
+        rw [uint32_xor_comm (va l), uint32_xor_comm (va l) (vb l)]
+        exact uint32_xor_add_aligned (vb l) (va l) ub kb hkb hubAl
+          ((allLtPow2_eq_true_iff kb vb).mp hm.2 l) ((allLtPow2_eq_true_iff kb va).mp hm.1 l)
+      · simp only [hm, Bool.false_eq_true, ite_false]; trivial
+  | bor =>
+      dsimp only [evalAbsPtxBinOpExactAligned]
+      by_cases hm : (allLtPow2 kb va && allLtPow2 kb vb) = true
+      · simp only [hm, ite_true]; rw [Bool.and_eq_true] at hm
+        refine ⟨hkb, ub, hubAl, fun l => ?_⟩
+        dsimp only [evalPtxBinOp]
+        rw [uint32_or_comm (va l), uint32_or_comm (va l) (vb l)]
+        exact uint32_or_add_aligned (vb l) (va l) ub kb hkb hubAl
+          ((allLtPow2_eq_true_iff kb vb).mp hm.2 l) ((allLtPow2_eq_true_iff kb va).mp hm.1 l)
+      · simp only [hm, Bool.false_eq_true, ite_false]; trivial
+  | mul =>
+      dsimp only [evalAbsPtxBinOpExactAligned]
+      by_cases hc : isConstLaneVec va = true
+      · simp only [hc, ite_true]
+        rcases isConstLaneVec_sound va hc with ⟨ca, hca⟩
+        have hca0 : va ⟨0, by decide⟩ = ca := hca ⟨0, by decide⟩
+        refine ⟨Nat.min_le_left 32 _, ub * va ⟨0, by decide⟩,
+          (uint32_mul_add_aligned (vb ⟨0, by decide⟩) ub (va ⟨0, by decide⟩) kb hubAl).2, fun l => ?_⟩
+        dsimp only [evalPtxBinOp]
+        rw [hca l, ← hca0, uint32_mul_comm (va ⟨0, by decide⟩) (vb l + ub),
+            uint32_mul_comm (va ⟨0, by decide⟩) (vb l)]
+        exact (uint32_mul_add_aligned (vb l) ub (va ⟨0, by decide⟩) kb hubAl).1
+      · simp only [hc, Bool.false_eq_true, ite_false]; trivial
+  | _ =>
+      dsimp only [evalAbsPtxBinOpExactAligned]
+      by_cases hc : (isConstLaneVec va && isConstLaneVec vb) = true
+      · simp only [hc, ite_true]; rw [Bool.and_eq_true] at hc
+        rcases isConstLaneVec_sound va hc.1 with ⟨ca, hca⟩
+        rcases isConstLaneVec_sound vb hc.2 with ⟨cb, hcb⟩
+        exact ⟨evalPtxBinOp _ ca (cb + ub), fun l => by dsimp only; rw [hca l, hcb l]⟩
+      · simp only [hc, Bool.false_eq_true, ite_false]; trivial
+
+private theorem evalAbsPtxBinOpAlignedPair_sound (op : PtxBinOp)
+    (k : Nat) (va vb : LaneVec32) (ua ub base : UInt32)
+    (hk : k ≤ 32) (huaM : ua.toNat % 2 ^ k = 0) (hubM : ub.toNat % 2 ^ k = 0) :
+    (evalAbsPtxBinOpAlignedPair op k va vb).Concretizes base
+      (some (fun l => evalPtxBinOp op (va l + ua) (vb l + ub))) := by
+  cases op with
+  | add =>
+      refine ⟨hk, ua + ub, uint32_add_mod_pow2 ua ub k hk huaM hubM, fun l => ?_⟩
+      dsimp only [evalPtxBinOp]
+      rw [uint32_add_assoc, uint32_add_assoc, uint32_add_comm ua (vb l + ub),
+          uint32_add_assoc, uint32_add_comm ub ua]
+  | sub =>
+      refine ⟨hk, ua - ub, uint32_sub_mod_pow2 ua ub k hk huaM hubM, fun l => ?_⟩
+      exact uint32_add_sub_add (va l) ua (vb l) ub
+  | _ =>
+      dsimp only [evalAbsPtxBinOpAlignedPair]
+      by_cases hc : (isConstLaneVec va && isConstLaneVec vb) = true
+      · simp only [hc, ite_true]; rw [Bool.and_eq_true] at hc
+        rcases isConstLaneVec_sound va hc.1 with ⟨ca, hca⟩
+        rcases isConstLaneVec_sound vb hc.2 with ⟨cb, hcb⟩
+        exact ⟨evalPtxBinOp _ (ca + ua) (cb + ub), fun l => by dsimp only; rw [hca l, hcb l]⟩
+      · simp only [hc, Bool.false_eq_true, ite_false]; trivial
 
 theorem evalAbsPtxBinOp_sound (alignBits : Nat) (op : PtxBinOp)
     (a b : AbsLaneVal 32) (da db : Option LaneVec32) (base : UInt32)
@@ -918,12 +1492,44 @@ theorem evalAbsPtxBinOp_sound (alignBits : Nat) (op : PtxBinOp)
               | some fdb =>
                   rcases hb with ⟨ub, hub⟩
                   exact ⟨evalPtxBinOp op ua ub, fun l => by dsimp only; rw [hua l, hub l]⟩
+          | aligned kb vb =>
+              cases db with
+              | none => exact False.elim hb
+              | some fdb =>
+                  rcases hb with ⟨_, ub, _, hub⟩
+                  by_cases hc : isConstLaneVec vb = true
+                  · simp only [evalAbsPtxBinOp, hc, ite_true]
+                    rcases isConstLaneVec_sound vb hc with ⟨cb, hcb⟩
+                    exact ⟨evalPtxBinOp op ua (cb + ub), fun l => by dsimp only; rw [hua l, hub l, hcb l]⟩
+                  · simp [evalAbsPtxBinOp, hc, AbsLaneVal.Concretizes]
           | exact vb =>
               rcases abs_exact_eq hb with rfl
               by_cases hc : isConstLaneVec vb = true
               · simp only [evalAbsPtxBinOp, hc, ite_true]
                 rcases isConstLaneVec_sound vb hc with ⟨ub, hub⟩
-                exact ⟨evalPtxBinOp op ua ub, fun l => by dsimp only; rw [hua l, hub l]⟩
+                have hub0 : vb ⟨0, by decide⟩ = ub := hub ⟨0, by decide⟩
+                cases op with
+                | shl =>
+                    dsimp only
+                    by_cases hge : (vb ⟨0, by decide⟩).toNat ≥ 32
+                    · simp only [hge, ite_true]
+                      intro l; dsimp only [evalPtxBinOp, laneVec32Const]
+                      rw [hua l, hub l, ← hub0]; simp only [hge, ite_true]
+                    · simp only [hge, ite_false]
+                      have hlt : (vb ⟨0, by decide⟩).toNat < 32 := by omega
+                      have hsh := uint32_shl_add_aligned 0 ua 0 (vb ⟨0, by decide⟩).toNat hlt (Nat.mod_one _)
+                      refine ⟨Nat.min_le_left 32 _, ua <<< UInt32.ofNat (vb ⟨0, by decide⟩).toNat, ?_, fun l => ?_⟩
+                      · simpa using hsh.2
+                      · dsimp only [evalPtxBinOp, laneVec32Const]
+                        rw [hua l, hub l, ← hub0]; simp only [hge, ite_false, UInt32.zero_add]
+                        congr 1; apply UInt32.toNat.inj; rw [UInt32.toNat_ofNat']; exact (Nat.mod_eq_of_lt (UInt32.toNat_lt _)).symm
+                | mul =>
+                    dsimp only
+                    have hmul := uint32_mul_add_aligned 0 ua (vb ⟨0, by decide⟩) 0 (Nat.mod_one _)
+                    refine ⟨Nat.min_le_left 32 _, ua * vb ⟨0, by decide⟩, ?_, fun l => ?_⟩
+                    · simpa using hmul.2
+                    · dsimp only [evalPtxBinOp, laneVec32Const]; rw [hua l, hub l, ← hub0, UInt32.zero_add]
+                | _ => exact ⟨evalPtxBinOp _ ua ub, fun l => by dsimp only; rw [hua l, hub l]⟩
               · simp [evalAbsPtxBinOp, hc, AbsLaneVal.Concretizes]
           | shifted vb =>
               rcases abs_shifted_eq hb with rfl
@@ -944,7 +1550,16 @@ theorem evalAbsPtxBinOp_sound (alignBits : Nat) (op : PtxBinOp)
               by_cases hc : isConstLaneVec va = true
               · simp only [evalAbsPtxBinOp, hc, ite_true]
                 rcases isConstLaneVec_sound va hc with ⟨ua, hua⟩
-                exact ⟨evalPtxBinOp op ua ub, fun l => by dsimp only; rw [hua l, hub l]⟩
+                have hua0 : va ⟨0, by decide⟩ = ua := hua ⟨0, by decide⟩
+                cases op with
+                | mul =>
+                    dsimp only
+                    have hmul := uint32_mul_add_aligned 0 ub (va ⟨0, by decide⟩) 0 (Nat.mod_one _)
+                    refine ⟨Nat.min_le_left 32 _, ub * va ⟨0, by decide⟩, ?_, fun l => ?_⟩
+                    · simpa using hmul.2
+                    · dsimp only [evalPtxBinOp, laneVec32Const]
+                      rw [hua l, hub l, ← hua0, UInt32.zero_add, uint32_mul_comm]
+                | _ => exact ⟨evalPtxBinOp _ ua ub, fun l => by dsimp only; rw [hua l, hub l]⟩
               · simp [evalAbsPtxBinOp, hc, AbsLaneVal.Concretizes]
       | exact vb => rcases abs_exact_eq hb with rfl; exact fun _ => rfl
       | shifted vb =>
@@ -955,6 +1570,14 @@ theorem evalAbsPtxBinOp_sound (alignBits : Nat) (op : PtxBinOp)
           | bxor => exact abs_bxor_exact_shifted alignBits va vb base hbits halign
           | bor => exact abs_bor_exact_shifted alignBits va vb base hbits halign
           | _ => simp [evalAbsPtxBinOp, AbsLaneVal.Concretizes]
+      | aligned kb vb =>
+          cases db with
+          | none => exact False.elim hb
+          | some fdb =>
+              rcases hb with ⟨hkb, ub, hubAl, hub⟩
+              have hdbEq : fdb = fun l => vb l + ub := funext hub
+              subst hdbEq
+              exact evalAbsPtxBinOpExactAligned_sound op kb va vb ub base hkb hubAl
   | shifted va =>
       rcases abs_shifted_eq ha with rfl
       cases b with
@@ -983,6 +1606,56 @@ theorem evalAbsPtxBinOp_sound (alignBits : Nat) (op : PtxBinOp)
           cases op with
           | sub => exact fun l => uint32_add_sub_add_right (va l) (vb l) base
           | _ => simp [evalAbsPtxBinOp, AbsLaneVal.Concretizes]
+      | aligned kb vb =>
+          cases db with
+          | none => exact False.elim hb
+          | some fdb =>
+              rcases hb with ⟨hkb, ub, hubAl, hub⟩
+              have hdbEq : fdb = fun l => vb l + ub := funext hub
+              subst hdbEq
+              exact evalAbsPtxBinOpAlignedPair_sound op (min kb alignBits) va vb base ub base
+                (Nat.le_trans (Nat.min_le_left _ _) hkb)
+                (mod_pow2_of_ge (Nat.min_le_right _ _) halign)
+                (mod_pow2_of_ge (Nat.min_le_left _ _) hubAl)
+  | aligned ka va =>
+      cases da with
+      | none => exact False.elim ha
+      | some fda =>
+          rcases ha with ⟨hka, ua, huaAl, hua⟩
+          have hdaEq : fda = fun l => va l + ua := funext hua
+          subst hdaEq
+          cases b with
+          | top => simp [evalAbsPtxBinOp, AbsLaneVal.Concretizes]
+          | uniform =>
+              cases db with
+              | none => exact False.elim hb
+              | some fdb =>
+                  rcases hb with ⟨ub, hub⟩
+                  by_cases hc : isConstLaneVec va = true
+                  · simp only [evalAbsPtxBinOp, hc, ite_true]
+                    rcases isConstLaneVec_sound va hc with ⟨ca, hca⟩
+                    exact ⟨evalPtxBinOp op (ca + ua) ub, fun l => by dsimp only; rw [hca l, hub l]⟩
+                  · simp [evalAbsPtxBinOp, hc, AbsLaneVal.Concretizes]
+          | exact vb =>
+              rcases abs_exact_eq hb with rfl
+              exact evalAbsPtxBinOpAlignedExact_sound op ka va vb ua base hka huaAl
+          | shifted vb =>
+              rcases abs_shifted_eq hb with rfl
+              exact evalAbsPtxBinOpAlignedPair_sound op (min ka alignBits) va vb ua base base
+                (Nat.le_trans (Nat.min_le_left _ _) hka)
+                (mod_pow2_of_ge (Nat.min_le_left _ _) huaAl)
+                (mod_pow2_of_ge (Nat.min_le_right _ _) halign)
+          | aligned kb vb =>
+              cases db with
+              | none => exact False.elim hb
+              | some fdb =>
+                  rcases hb with ⟨hkb, ub, hubAl, hub⟩
+                  have hdbEq : fdb = fun l => vb l + ub := funext hub
+                  subst hdbEq
+                  exact evalAbsPtxBinOpAlignedPair_sound op (min ka kb) va vb ua ub base
+                    (Nat.le_trans (Nat.min_le_left _ _) hka)
+                    (mod_pow2_of_ge (Nat.min_le_left _ _) huaAl)
+                    (mod_pow2_of_ge (Nat.min_le_right _ _) hubAl)
 
 /-- Abstract 32-lane NVPTX warp state parameterized by alignment `2 ^ alignBits` (default `7` = 128B). -/
 structure AbsPtxState where
@@ -1010,6 +1683,7 @@ def AbsPtxState.init (alignBits : Nat := 7) : AbsPtxState := {
   | .reg r   => st.regs r
   | .lit v   => .exact (laneVec32Const v)
   | .laneId  => .exact laneVec32Id
+  | .tidX    => .aligned 5 laneVec32Id
   | .zero    => .exact (laneVec32Const 0)
   | .unknown => .top
 
@@ -1074,6 +1748,11 @@ theorem AbsPtxState.evalOperand_sound (abs : AbsPtxState) (dyn : PtxWarpState)
   | reg r => exact h.1 r
   | lit _ => intro _; rfl
   | laneId => intro _; rfl
+  | tidX =>
+      refine ⟨by decide, dyn.warpX * 32, ?_, fun _ => rfl⟩
+      have h32 : (32 : UInt32).toNat = 32 := rfl
+      rw [UInt32.toNat_mul, h32]
+      omega
   | zero => intro _; rfl
   | unknown => trivial
 
@@ -1149,6 +1828,7 @@ def stepAbsPtxInstr (st : AbsPtxState) (ins : PtxInstr) : AbsPtxState :=
       let res := match st.evalOperand a, st.evalOperand b, st.evalOperand c with
         | .exact va, .exact vb, .exact vc   => .exact (fun l => va l * vb l + vc l)
         | .exact va, .exact vb, .shifted vc => .shifted (fun l => va l * vb l + vc l)
+        | .exact va, .exact vb, .aligned kc vc => .aligned kc (fun l => va l * vb l + vc l)
         | _, _, _ => .top
       st.setReg dst res
   | .lop3 dst a b c imm =>
@@ -1234,6 +1914,15 @@ theorem stepAbsPtxInstr_sound (abs : AbsPtxState) (dyn : PtxWarpState)
       · rw [hea] at ha; rw [heb] at hb; rw [hec] at hc
         rw [abs_exact_eq ha, abs_exact_eq hb, abs_shifted_eq hc]
         exact AbsPtxState.concretizes_setReg hrel dst _ _ (fun l => (uint32_add_assoc _ _ base).symm)
+      · rw [hea] at ha; rw [heb] at hb; rw [hec] at hc
+        rw [abs_exact_eq ha, abs_exact_eq hb]
+        cases hdc : dyn.evalOperand c with
+        | none => rw [hdc] at hc; exact False.elim hc
+        | some dc =>
+            rw [hdc] at hc
+            rcases hc with ⟨hkc, uc, hucAl, huc⟩
+            exact AbsPtxState.concretizes_setReg hrel dst _ _
+              ⟨hkc, uc, hucAl, fun l => by dsimp only; rw [huc l, ← uint32_add_assoc]⟩
   | lop3 dst a b c imm =>
       have ha := abs.evalOperand_sound dyn base a hrel
       have hb := abs.evalOperand_sound dyn base b hrel
@@ -1330,6 +2019,13 @@ def checkPtxSiteOk (kind : AccessKind) (w : AccessWidth) (off : Int)
         | .shifted va =>
             (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1 &&
             (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
+        | .aligned k va =>
+            if isConstLaneVec va then kind != .atomic
+            else
+              decide (2 ≤ k ∧ k ≤ 32) &&
+              (fastMaskedBankStats kind w absMask (ptxSiteAddrFn va off)).1 &&
+              (decide (w.wordsPerLane = 1) ||
+                (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ k)))
         | .uniform => kind != .atomic
         | .top => false
   | none =>
@@ -1338,6 +2034,13 @@ def checkPtxSiteOk (kind : AccessKind) (w : AccessWidth) (off : Int)
       | .shifted va =>
           fastCompactedBankConflictFree kind w fullWarpMask32 (ptxSiteAddrFn va off) &&
           (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ 31))
+      | .aligned k va =>
+          if isConstLaneVec va then kind != .atomic
+          else
+            decide (2 ≤ k ∧ k ≤ 32) &&
+            fastCompactedBankConflictFree kind w fullWarpMask32 (ptxSiteAddrFn va off) &&
+            (decide (w.wordsPerLane = 1) ||
+              (List.finRange 32).all (fun l => decide (ptxSiteAddrFn va off l < 2 ^ k)))
       | .uniform => kind != .atomic
       | .top => false
 
@@ -1400,6 +2103,38 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
                   exact h'
                 rw [funext hop]
                 exact (maskedBankConflictFree_ptxSite_shifted kind w _ va off base h128 hbase hlt).mpr hbcf
+            | aligned k va =>
+                rcases hop with ⟨hk32, u, huAl, hu⟩
+                by_cases hc : isConstLaneVec va = true
+                · simp only [hc, ite_true] at hhere
+                  rcases isConstLaneVec_sound va hc with ⟨c, hca⟩
+                  have hkind : kind ≠ .atomic := by
+                    cases kind with
+                    | atomic => cases hhere
+                    | load | store => intro h; cases h
+                  have hfun : ptxSiteAddrFn d off = fun _ => ptxSiteAddrFn (fun _ => c + u) off ⟨0, by decide⟩ := by
+                    funext l; simp [ptxSiteAddrFn, hu l, hca l]
+                  rw [hfun]
+                  exact maskedBankConflictFreeC_const kind w _ hkind absMask _
+                · simp only [hc, Bool.false_eq_true, ite_false, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hhere
+                  rcases hhere with ⟨⟨⟨hk2, _⟩, hbcfB⟩, hw1 | hltK⟩
+                  · have hbcf := (fastMaskedBankStats_bcf_iff kind w _ _).mp hbcfB
+                    have hu4 : u.toNat % 4 = 0 := by simpa using mod_pow2_of_ge hk2 huAl
+                    have hfun : ptxSiteAddrFn d off = fun l => (ptxSiteAddrFn va off l + u.toNat) % 2 ^ 32 := by
+                      funext l; rw [funext hu]; exact ptxSiteAddrFn_add_shift va u off l
+                    rw [hfun]
+                    exact (maskedBankConflictFree_add_mod32_singleWord_aligned4 kind w _ _ u.toNat hw1 hu4
+                      (ptxSiteAddrFn_lt_2pow32 va off)).mpr hbcf
+                  · have hbcf := (fastMaskedBankStats_bcf_iff kind w _ _).mp hbcfB
+                    have hu4 : u.toNat % 4 = 0 := by simpa using mod_pow2_of_ge hk2 huAl
+                    simp only [List.all_eq_true, List.mem_finRange, decide_eq_true_eq, forall_const] at hltK
+                    have hfun : ptxSiteAddrFn d off = fun l => ptxSiteAddrFn va off l + u.toNat := by
+                      funext l
+                      rw [funext hu, ptxSiteAddrFn_add_shift]
+                      exact Nat.mod_eq_of_lt (by
+                        have := aligned_add_lt_2pow32 u.toNat_lt huAl hk32 (hltK l); omega)
+                    rw [hfun]
+                    exact (maskedBankConflictFree_add_wordAligned kind w _ _ u.toNat hu4).mpr hbcf
       | none =>
           dsimp only at hhere
           apply maskedBankConflictFree_of_compacted kind w dynMask fullWarpMask32 _ (fun l _ => laneActive32_full l)
@@ -1428,6 +2163,38 @@ theorem checkPtxSiteBcf_sound (kind : AccessKind) (w : AccessWidth) (off : Int)
                 exact h'
               rw [funext hop]
               exact (compactedBankConflictFree_ptxSite_shifted kind w fullWarpMask32 va off base h128 hbase hlt).mpr hbcf
+          | aligned k va =>
+              rcases hop with ⟨hk32, u, huAl, hu⟩
+              by_cases hc : isConstLaneVec va = true
+              · simp only [hc, ite_true] at hhere
+                rcases isConstLaneVec_sound va hc with ⟨c, hca⟩
+                have hkind : kind ≠ .atomic := by
+                  cases kind with
+                  | atomic => cases hhere
+                  | load | store => intro h; cases h
+                have hfun : ptxSiteAddrFn d off = fun _ => ptxSiteAddrFn (fun _ => c + u) off ⟨0, by decide⟩ := by
+                  funext l; simp [ptxSiteAddrFn, hu l, hca l]
+                rw [hfun]
+                exact maskedBankConflictFreeC_const kind w _ hkind fullWarpMask32 _
+              · simp only [hc, Bool.false_eq_true, ite_false, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hhere
+                rcases hhere with ⟨⟨⟨hk2, _⟩, hbcfB⟩, hw1 | hltK⟩
+                · have hbcf := (fastCompactedBankConflictFree_iff kind w fullWarpMask32 _).mp hbcfB
+                  have hu4 : u.toNat % 4 = 0 := by simpa using mod_pow2_of_ge hk2 huAl
+                  have hfun : ptxSiteAddrFn d off = fun l => (ptxSiteAddrFn va off l + u.toNat) % 2 ^ 32 := by
+                    funext l; rw [funext hu]; exact ptxSiteAddrFn_add_shift va u off l
+                  rw [hfun]
+                  exact (compactedBankConflictFree_add_mod32_singleWord_aligned4 kind w fullWarpMask32 _ u.toNat hw1 hu4
+                    (ptxSiteAddrFn_lt_2pow32 va off)).mpr hbcf
+                · have hbcf := (fastCompactedBankConflictFree_iff kind w fullWarpMask32 _).mp hbcfB
+                  have hu4 : u.toNat % 4 = 0 := by simpa using mod_pow2_of_ge hk2 huAl
+                  simp only [List.all_eq_true, List.mem_finRange, decide_eq_true_eq, forall_const] at hltK
+                  have hfun : ptxSiteAddrFn d off = fun l => ptxSiteAddrFn va off l + u.toNat := by
+                    funext l
+                    rw [funext hu, ptxSiteAddrFn_add_shift]
+                    exact Nat.mod_eq_of_lt (by
+                      have := aligned_add_lt_2pow32 u.toNat_lt huAl hk32 (hltK l); omega)
+                  rw [hfun]
+                  exact (compactedBankConflictFree_add_wordAligned kind w fullWarpMask32 _ u.toNat hu4).mpr hbcf
 
 /-- **End-to-End Soundness Theorem for Parsed NVPTX ASTs (`checkPtxAstBcf_sound`):**
     If `checkPtxAstBcf abs prog = true` (with `7 ≤ abs.alignBits ≤ 31`, e.g., 128B alignment
@@ -1526,11 +2293,11 @@ theorem evalAbsAmdBinOp_sound (alignBits : Nat) (op : AmdBinOp)
        | some va, some vb => some (fun l => evalAmdBinOp op (va l) (vb l))
        | _, _ => none) := by
   cases a with
-  | top | uniform => cases b <;> simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
+  | top | uniform | aligned _ _ => cases b <;> simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
   | exact va =>
       rcases abs_exact_eq ha with rfl
       cases b with
-      | top | uniform => simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
+      | top | uniform | aligned _ _ => simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
       | exact vb => rcases abs_exact_eq hb with rfl; exact fun _ => rfl
       | shifted vb =>
           rcases abs_shifted_eq hb with rfl
@@ -1544,7 +2311,7 @@ theorem evalAbsAmdBinOp_sound (alignBits : Nat) (op : AmdBinOp)
   | shifted va =>
       rcases abs_shifted_eq ha with rfl
       cases b with
-      | top | uniform => simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
+      | top | uniform | aligned _ _ => simp [evalAbsAmdBinOp, AbsLaneVal.Concretizes]
       | exact vb =>
           rcases abs_exact_eq hb with rfl
           cases op with
@@ -1843,14 +2610,14 @@ def stepAbsAmdInstr (st : AbsAmdState) (ins : AmdInstr) : AbsAmdState :=
       match st.evalOperand src2 with
       | .exact v2   => st.setReg dst (.exact fun l => v2 l + UInt32.ofNat (l.val - 32))
       | .shifted v2 => st.setReg dst (.shifted fun l => v2 l + UInt32.ofNat (l.val - 32))
-      | .uniform | .top => st.setReg dst .top
+      | .aligned _ _ | .uniform | .top => st.setReg dst .top
   | .mov dst src =>
       st.setReg dst (st.evalOperand src)
   | .readfirstlane dst src =>
       match st.evalOperand src with
       | .exact v   => st.setReg dst (.exact (laneVecConst (v ⟨0, by decide⟩)))
       | .shifted v => st.setReg dst (.shifted (laneVecConst (v ⟨0, by decide⟩)))
-      | .uniform | .top => st.setReg dst .top
+      | .aligned _ _ | .uniform | .top => st.setReg dst .top
   | .binOp op dst a b =>
       st.setReg dst (evalAbsAmdBinOp st.alignBits op (st.evalOperand a) (st.evalOperand b))
   | .triOp op dst a b c =>
@@ -1985,7 +2752,7 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
       have hs := abs.evalOperand_sound dyn base src2 hrel
       dsimp only [stepAbsAmdInstr, stepAmdInstr]
       cases hea : abs.evalOperand src2 with
-      | top | uniform => cases dyn.evalOperand src2 <;> exact AbsAmdState.concretizes_setReg hrel dst .top _ trivial
+      | top | uniform | aligned _ _ => cases dyn.evalOperand src2 <;> exact AbsAmdState.concretizes_setReg hrel dst .top _ trivial
       | exact v2 => rw [hea] at hs; rw [abs_exact_eq hs]; exact AbsAmdState.concretizes_setReg hrel dst _ _ (fun _ => rfl)
       | shifted v2 =>
           rw [hea] at hs; rw [abs_shifted_eq hs]
@@ -1996,7 +2763,7 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
       have hs := abs.evalOperand_sound dyn base src hrel
       dsimp only [stepAbsAmdInstr, stepAmdInstr]
       cases hea : abs.evalOperand src with
-      | top | uniform => cases dyn.evalOperand src <;> exact AbsAmdState.concretizes_setReg hrel dst .top _ trivial
+      | top | uniform | aligned _ _ => cases dyn.evalOperand src <;> exact AbsAmdState.concretizes_setReg hrel dst .top _ trivial
       | exact v => rw [hea] at hs; rw [abs_exact_eq hs]; exact AbsAmdState.concretizes_setReg hrel dst _ _ (fun _ => rfl)
       | shifted v => rw [hea] at hs; rw [abs_shifted_eq hs]; exact AbsAmdState.concretizes_setReg hrel dst _ _ (fun _ => rfl)
   | binOp op dst a b =>
@@ -2085,12 +2852,12 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
           apply AbsAmdState.concretizes_setReg hrel dst
           cases has : abs.evalOperand src with
           | exact _ => rw [has] at hs; simp [AbsLaneVal.Concretizes] at hs
-          | shifted _ | uniform | top => simp [AbsLaneVal.Concretizes]
+          | shifted _ | aligned _ _ | uniform | top => simp [AbsLaneVal.Concretizes]
       | some ds =>
           rw [hds] at hs
           apply AbsAmdState.concretizes_setReg hrel dst
           cases has : abs.evalOperand src with
-          | top | uniform | shifted _ => simp [AbsLaneVal.Concretizes]
+          | top | uniform | shifted _ | aligned _ _ => simp [AbsLaneVal.Concretizes]
           | exact vs =>
               rw [has] at hs
               simp only [AbsLaneVal.Concretizes] at hs
@@ -2120,15 +2887,15 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
                               cases hres : evalAmdShuffle op ds (some di) (some di2) with
                               | none => simp [AbsLaneVal.Concretizes]
                               | some res => intro l; rfl
-                      | shifted _ | uniform | top =>
+                      | shifted _ | aligned _ _ | uniform | top =>
                           cases op <;> simp [evalAmdShuffle, AbsLaneVal.Concretizes]
                           · rename_i li?; cases li? <;> simp
-              | shifted _ | uniform | top =>
+              | shifted _ | aligned _ _ | uniform | top =>
                   cases hai2 : abs.evalOperand idx2 with
                   | exact vi2 =>
                       cases op <;> simp [evalAmdShuffle, AbsLaneVal.Concretizes]
                       · rename_i li?; cases li? <;> simp
-                  | shifted _ | uniform | top =>
+                  | shifted _ | aligned _ _ | uniform | top =>
                       cases op <;> simp [evalAmdShuffle, AbsLaneVal.Concretizes]
                       · rename_i li?; cases li? <;> simp
   | permlaneSwap is32 dst src =>
@@ -2154,12 +2921,12 @@ theorem stepAbsAmdInstr_sound (abs : AbsAmdState) (dyn : AmdWaveState)
                       refine AbsAmdState.concretizes_setReg
                         (AbsAmdState.concretizes_setReg hrel dst _ _ (by simp [AbsLaneVal.Concretizes]))
                         src _ _ (by simp [AbsLaneVal.Concretizes])
-          | shifted _ | uniform | top =>
+          | shifted _ | aligned _ _ | uniform | top =>
               cases dyn.evalOperand (.reg dst) <;> cases dyn.evalOperand (.reg src) <;>
                 exact AbsAmdState.concretizes_setReg
                   (AbsAmdState.concretizes_setReg hrel dst _ _ (by simp [AbsLaneVal.Concretizes]))
                   src _ _ (by simp [AbsLaneVal.Concretizes])
-      | shifted _ | uniform | top =>
+      | shifted _ | aligned _ _ | uniform | top =>
           cases dyn.evalOperand (.reg dst) <;> cases dyn.evalOperand (.reg src) <;>
             exact AbsAmdState.concretizes_setReg
               (AbsAmdState.concretizes_setReg hrel dst _ _ (by simp [AbsLaneVal.Concretizes]))
@@ -2189,7 +2956,7 @@ def checkAmdAstBcf (arch : AmdGpuArch) : AbsAmdState → List AmdInstr → Bool
                       (List.finRange 64).all (fun l =>
                         decide (amdSiteAddrFn va o0 l < 2 ^ 31) &&
                         decide (amdSiteAddrFn va o1 l < 2 ^ 31))
-                  | .uniform | .top => false
+                  | .aligned _ _ | .uniform | .top => false
             | _ =>
                 if isAtMostOneLane64 mask then true
                 else
@@ -2201,7 +2968,7 @@ def checkAmdAstBcf (arch : AmdGpuArch) : AbsAmdState → List AmdInstr → Bool
                       offs.all fun off =>
                         (fastMaskedAmdLdsStats arch kind w mask (amdSiteAddrFn va off)).1 &&
                         (List.finRange 64).all (fun l => decide (amdSiteAddrFn va off l < 2 ^ 31))
-                  | .uniform | .top => false
+                  | .aligned _ _ | .uniform | .top => false
         | _ => true
       okHere && checkAmdAstBcf arch (stepAbsAmdInstr st ins) rest
 
@@ -2213,7 +2980,7 @@ private def checkAmdSingleOffsOk (arch : AmdGpuArch) (kind : AccessKind) (w : Am
     | .shifted va => offsL.all fun off =>
         (fastMaskedAmdLdsStats arch kind w absMask (amdSiteAddrFn va off)).1 &&
         (List.finRange 64).all (fun l => decide (amdSiteAddrFn va off l < 2 ^ 31))
-    | .uniform | .top => false
+    | .aligned _ _ | .uniform | .top => false
 
 def checkAmdDsSiteOk (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
     (offs : List Nat) (absMask : Nat) (absAddr : AbsLaneVal 64) : Bool :=
@@ -2225,7 +2992,7 @@ def checkAmdDsSiteOk (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
         | .shifted va =>
             (fastMaskedAmdDualLdsStats arch kind w absMask (amdSiteAddrFn va o0) (amdSiteAddrFn va o1)).1 &&
             (List.finRange 64).all (fun l => decide (amdSiteAddrFn va o0 l < 2 ^ 31) && decide (amdSiteAddrFn va o1 l < 2 ^ 31))
-        | .uniform | .top => false
+        | .aligned _ _ | .uniform | .top => false
   | _ => checkAmdSingleOffsOk arch kind w offs absMask absAddr
 
 private def amdDsSiteGoal (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
@@ -2259,7 +3026,7 @@ theorem checkAmdDsSiteBcf_sound (arch : AmdGpuArch) (kind : AccessKind) (w : Amd
         · exact maskedAmdLdsConflictFree_of_isAtMostOneLane64 arch kind w _ _ hone
         · simp only [hone, Bool.false_eq_true, ite_false] at hok
           cases absAddr with
-          | top | uniform => cases hok
+          | top | uniform | aligned _ _ => cases hok
           | exact va =>
               rw [List.all_eq_true] at hok; rw [funext hop]
               exact (fastMaskedAmdLdsStats_bcf_iff arch kind w _ _).mp (hok off hoff)
@@ -2288,7 +3055,7 @@ theorem checkAmdDsSiteBcf_sound (arch : AmdGpuArch) (kind : AccessKind) (w : Amd
                   · exact maskedAmdDualLdsConflictFree_of_emptyMask64 arch kind w _ _ _ hemp
                   · simp only [hemp, Bool.false_eq_true, ite_false] at hhere
                     cases absAddr with
-                    | top | uniform => cases hhere
+                    | top | uniform | aligned _ _ => cases hhere
                     | exact va =>
                         rw [funext hop]
                         exact (fastMaskedAmdDualLdsStats_bcf_iff arch kind w _ _ _).mp hhere
@@ -2532,6 +3299,9 @@ theorem checkPtxAffineLoopAstBcf_sound (absInit : AbsPtxState) (ivReg : String)
       | exact v =>
           rw [hab] at hreg
           exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg
+      | aligned k v =>
+          rw [hab] at hreg
+          exact AbsLaneVal.concretizes_aligned_indep base base' k v _ hreg
       | shifted v => rw [hab] at hind; exact False.elim hind
   exact checkPtxAstBcf_sound stR body (Nat.le_refl 7) (by decide : 7 ≤ 31) hchkR base' hbase'Align hbase'Lt _ hrelR
 
@@ -2634,6 +3404,9 @@ theorem checkAmdAffineLoopAstBcf_sound (arch : AmdGpuArch) (absInit : AbsAmdStat
                 | exact v =>
                     rw [hab] at hreg
                     exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg
+                | aligned k v =>
+                    rw [hab] at hreg
+                    exact AbsLaneVal.concretizes_aligned_indep base base' k v _ hreg
                 | shifted v => rw [hab] at hind; exact False.elim hind
             · dsimp only [stR, AbsAmdState.setReg, AmdWaveState.setReg]
               have hind := hindep.2 i (fun h => by cases h)
@@ -2646,6 +3419,9 @@ theorem checkAmdAffineLoopAstBcf_sound (arch : AmdGpuArch) (absInit : AbsAmdStat
               | exact v =>
                   rw [hab] at hreg
                   exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg
+              | aligned k v =>
+                  rw [hab] at hreg
+                  exact AbsLaneVal.concretizes_aligned_indep base base' k v _ hreg
               | shifted v => rw [hab] at hind; exact False.elim hind
             · have hm := hrel0.2.2
               cases hms : absInit.masks with
@@ -2666,6 +3442,9 @@ theorem checkAmdAffineLoopAstBcf_sound (arch : AmdGpuArch) (absInit : AbsAmdStat
               | exact v =>
                   rw [hab] at hreg
                   exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg
+              | aligned k v =>
+                  rw [hab] at hreg
+                  exact AbsLaneVal.concretizes_aligned_indep base base' k v _ hreg
               | shifted v => rw [hab] at hind; exact False.elim hind
             · dsimp only [stR, AbsAmdState.setReg, AmdWaveState.setReg]
               by_cases heq : (i == idx) = true
@@ -2683,6 +3462,9 @@ theorem checkAmdAffineLoopAstBcf_sound (arch : AmdGpuArch) (absInit : AbsAmdStat
                 | exact v =>
                     rw [hab] at hreg
                     exact AbsLaneVal.concretizes_exact_indep base base' v _ hreg
+                | aligned k v =>
+                    rw [hab] at hreg
+                    exact AbsLaneVal.concretizes_aligned_indep base base' k v _ hreg
                 | shifted v => rw [hab] at hind; exact False.elim hind
             · have hm := hrel0.2.2
               cases hms : absInit.masks with

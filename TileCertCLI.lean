@@ -1197,7 +1197,7 @@ private def cmdAuditPtx (args : List String) : IO UInt32 := do
       let extra? := if k.unresolvedGenericMemOps > 0 then some s!"strict mode: {k.unresolvedGenericMemOps} unresolved generic ld/st/atom/red op(s) could alias SMEM" else none
       { k with errors := applyStrictAuditErrors "SMEM" k.smemSitesTotal k.smemSitesSliced provedBcfParam condOrConfParam unprovedParam extra? k.errors }
   if let some cp := o.certOut then
-    let baseCert := appendPtxWholeCfgCerts (emitPtxLeanCert kernels o.maxCertSites) text
+    let baseCert := appendPtxWholeCfgCerts (emitPtxLeanCert kernels o.maxCertSites) text kernels
     let finalCert := if o.suggestFix then appendPtxSuggestedFixCerts baseCert kernels o.hotOnly else baseCert
     if let .error e := ← writeFileSafe cp finalCert then
       IO.eprintln s!"ERROR: {e}"; return 2
