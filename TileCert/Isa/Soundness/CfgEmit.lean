@@ -81,8 +81,12 @@ private def isPredRegName (predDecls : Array String) (r : String) : Bool :=
   r.startsWith "%p" || predDecls.any fun d => r == d || r.startsWith d
 
 private def isPureControlOrSyncOp (op : String) : Bool :=
+  let isPureBarrier :=
+    (op.startsWith "bar." || op.startsWith "barrier.") &&
+    !(op.startsWith "bar.red.") && !(op.startsWith "barrier.red.") &&
+    (op.splitOn "test_wait").length == 1 && (op.splitOn "try_wait").length == 1
   op.startsWith "bra" || op == "ret" || op == "exit" ||
-  op.startsWith "bar." || op.startsWith "barrier." ||
+  isPureBarrier ||
   op.startsWith "membar." || op.startsWith "fence." ||
   op.startsWith "prefetch."
 

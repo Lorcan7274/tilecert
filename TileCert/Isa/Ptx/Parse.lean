@@ -329,12 +329,20 @@ def parseEntryName? (ln : String) : Option String :=
     if nmPart.isEmpty || !(rest.contains '(') then none else some nmPart
 
 def isNoDstOpcode (op : String) : Bool :=
+  let isPureBar :=
+    (op.startsWith "bar." || op.startsWith "barrier.") &&
+    !(op.startsWith "bar.red.") && !(op.startsWith "barrier.red.") &&
+    (op.splitOn "test_wait").length == 1 && (op.splitOn "try_wait").length == 1
+  let isPureMbar :=
+    op.startsWith "mbarrier." &&
+    (op.splitOn "test_wait").length == 1 && (op.splitOn "try_wait").length == 1 &&
+    (op.splitOn "pending_count").length == 1 && !(op.startsWith "mbarrier.arrive")
   op.startsWith "st." || op.startsWith "red." || op.startsWith "cp.async" || op.startsWith "bra" ||
   op.startsWith "brx" ||
-  op.startsWith "bar." || op.startsWith "barrier." || op.startsWith "fence." ||
+  isPureBar || op.startsWith "fence." ||
   op.startsWith "membar." || op.startsWith "griddepcontrol." || op == "ret" ||
   op.startsWith "ret." || op == "exit" || op.startsWith "exit." || op == "trap" ||
-  op.startsWith "stmatrix" || op.startsWith "wgmma." || op.startsWith "mbarrier." ||
+  op.startsWith "stmatrix" || op.startsWith "wgmma." || isPureMbar ||
   op.startsWith "tcgen05.st" || op.startsWith "tcgen05.alloc" ||
   op.startsWith "tcgen05.dealloc" || op.startsWith "tcgen05.relinquish" ||
   op.startsWith "tcgen05.mma" || op.startsWith "tcgen05.wait" ||
