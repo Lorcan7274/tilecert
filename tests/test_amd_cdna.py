@@ -54,7 +54,7 @@ DISASM
     assert len(recs) == 2
     assert recs[0]["name"] == "cdna4_clean_gemm" and recs[0]["ok"] is True
     assert recs[1]["name"] == "cdna4_conflict_gemm" and recs[1]["ok"] is False
-    assert recs[1]["lds_site_reports"][0]["max_way"] == 31
+    assert recs[1]["lds_site_reports"][0]["max_way"] == 16
     assert recs[1]["lds_site_reports"][0]["excess_wavefronts"] == 60
 
     sarif = json.loads(sarif_out.read_text())
@@ -315,3 +315,33 @@ objdump_loop_kernel:
     assert sites[1]["loop_depth"] == 1
     assert sites[1]["bank_conflict_free"] is False
     assert k["lds_sites_hot_loop_conflicts"] == 1
+
+
+def test_amd_cdna34_b128_quad_parity_oracle():
+    """Regression test for silicon-validated CDNA3 q^5 (8x8) and CDNA4 quad-parity (4x16) ds_read_b128 law."""
+    oracle = str(Path(REPO_ROOT) / ".lake" / "build" / "bin" / "tilecert-oracle")
+
+    def query(arch: str, mask: int, lane_banks: dict[int, int]) -> tuple[int, int, int]:
+        addrs = [0] * 64
+        for idx, (l, b) in enumerate(sorted(lane_banks.items())):
+            addrs[l] = ((idx + 1) * 64 + b) * 4
+        line = f"amd_lds_masked\t{arch}\tb128\tload\t{mask}\t" + ",".join(map(str, addrs)) + "\n"
+        r = subprocess.run([oracle, "batch"], input=line, text=True, capture_output=True, check=True)
+        parts = [int(x) for x in r.stdout.strip().split(",")]
+        return parts[0], parts[1], parts[2]
+
+    # 1. Disjoint subgroup trap (old C_base=2 false negative!): 2 stalls on BOTH CDNA3 and CDNA4
+    assert query("cdna3", 0x00030003, {0: 0, 1: 0, 16: 16, 17: 16}) == (0, 2, 2)
+    assert query("cdna4", 0x00030003, {0: 0, 1: 0, 16: 16, 17: 16}) == (0, 2, 2)
+    # 2. Cross-subgroup q0+q5 (0^5=5, same parity=0): 1 stall on BOTH CDNA3 and CDNA4
+    m_q0q5 = (1 << 2) | (1 << 22)
+    assert query("cdna3", m_q0q5, {2: 32, 22: 32}) == (0, 2, 1)
+    assert query("cdna4", m_q0q5, {2: 32, 22: 32}) == (0, 2, 1)
+    # 3. Adjacent q4+q5 (4^5=1, opposite parity): 0 stalls on BOTH CDNA3 and CDNA4
+    m_q4q5 = (1 << 17) | (1 << 21)
+    assert query("cdna3", m_q4q5, {17: 16, 21: 16}) == (1, 1, 0)
+    assert query("cdna4", m_q4q5, {17: 16, 21: 16}) == (1, 1, 0)
+    # 4. CDNA3-clean vs CDNA4-conflict parity merge (q0+q3): 0 on CDNA3, 1 on CDNA4!
+    m_q0q3 = (1 << 0) | (1 << 12)
+    assert query("cdna3", m_q0q3, {0: 0, 12: 0}) == (1, 1, 0)
+    assert query("cdna4", m_q0q3, {0: 0, 12: 0}) == (0, 2, 1)

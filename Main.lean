@@ -101,9 +101,10 @@ private def parseNatList (s : String) : Option (List Nat) :=
   else (s.splitOn ",").mapM fun t => t.trimAscii.toString.toNat?
 
 private def parseAccessKind : String → Option AccessKind
-  | "load"  => some .load
-  | "store" => some .store
-  | _       => none
+  | "load"   => some .load
+  | "store"  => some .store
+  | "atomic" => some .atomic
+  | _        => none
 
 private def parseAmdArch : String → Option AmdGpuArch
   | "cdna3" => some .cdna3

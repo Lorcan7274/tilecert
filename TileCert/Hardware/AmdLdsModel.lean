@@ -152,29 +152,60 @@ def phaseLane (arch : AmdGpuArch) (w : AmdLdsWidth)
     have h3 : w.numPhases arch * w.lanesPerPhase arch = 64 := phases_mul_lanes_eq_64 arch w
     omega⟩
 
-/-- Kind- and width-aware number of sub-wavefront LDS phases (silicon-validated on MI325X & MI350X):
-    - CDNA3 `ds_read_b128`: 4 interleaved 16-lane phases (`[0..7, 16..23]`, `[8..15, 24..31]`, ...).
+/-- CDNA3 `ds_read_b128` quad partner (`r ↦ r ^^^ 5` for `r ∈ {0,1,2,3}`):
+    pairs `(q0, q5), (q1, q4), (q2, q7), (q3, q6)` within each 32-lane half-wavefront. -/
+@[inline] def cdna3B128QuadPartner (r : Nat) : Nat :=
+  match r with
+  | 0 => 5
+  | 1 => 4
+  | 2 => 7
+  | _ => 6
+
+/-- CDNA4 `ds_read_b128` 3-bit quad parity schedule (`popcount(q) % 2`):
+    - `par = 0` (even parity): `{q0, q3, q5, q6}` (`(q0, q5) ∪ (q3, q6)`),
+    - `par = 1` (odd parity):  `{q1, q2, q4, q7}` (`(q1, q4) ∪ (q2, q7)`). -/
+@[inline] def cdna4B128ParityQuad (par slot : Nat) : Nat :=
+  if par == 0 then
+    match slot with
+    | 0 => 0
+    | 1 => 3
+    | 2 => 5
+    | _ => 6
+  else
+    match slot with
+    | 0 => 1
+    | 1 => 2
+    | 2 => 4
+    | _ => 7
+
+/-- Kind- and width-aware number of sub-wavefront LDS phases (silicon-validated on MI300X, MI325X, MI350X):
+    - CDNA3 `ds_read_b128`: 8 phases × 8 lanes pairing quads `(q, q ^^^ 5)` per 32-lane half-wavefront.
+    - CDNA4 `ds_read_b128`: 4 phases × 16 lanes partitioned by 3-bit quad parity `popcount(q) % 2`.
     - CDNA4 `ds_write_b64`/`ds_write_b128`: 32-bank write port (`4×16` / `8×8`), matching CDNA3. -/
 def numPhasesK (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth) : Nat :=
   match arch, kind, w with
-  | .cdna3, .load, .b128 => 4
+  | .cdna3, .load, .b128 => 8
+  | .cdna4, .load, .b128 => 4
   | _, _, _ => w.numPhases (arch.effective kind)
 
 /-- Kind- and width-aware lanes per phase. -/
 def lanesPerPhaseK (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth) : Nat :=
   match arch, kind, w with
-  | .cdna3, .load, .b128 => 16
+  | .cdna3, .load, .b128 => 8
+  | .cdna4, .load, .b128 => 16
   | _, _, _ => w.lanesPerPhase (arch.effective kind)
 
 /-- Kind- and width-aware effective physical 4B LDS bank count (`32` or `64`). -/
 def effectiveBanksK (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth) : Nat :=
   w.effectiveBanks (arch.effective kind)
 
-/-- Kind- and width-aware baseline arbitration cycles per phase (`2` for CDNA3/CDNA4 `ds_read_b128`
-    and CDNA4 `ds_read_b96`, `1` for all other ops including CDNA4 wide writes). -/
+/-- Kind- and width-aware baseline arbitration cycles per phase (`1` for all `b8/b16/b32/b64/b128`
+    once CDNA3 `q ^^^ 5` and CDNA4 quad-parity `ds_read_b128` phases are modeled directly;
+    `2` for CDNA4 `ds_read_b96` 32-lane half-wavefront). -/
 def baselineCyclesK (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth) : Nat :=
   match arch, kind, w with
-  | .cdna3, .load, .b128 => 2
+  | .cdna3, .load, .b128 => 1
+  | .cdna4, .load, .b128 => 1
   | _, _, _ => w.baselineCycles (arch.effective kind)
 
 theorem phasesK_mul_lanesK_eq_64 (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth) :
@@ -185,17 +216,31 @@ theorem effectiveBanksK_pos (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsW
     0 < w.effectiveBanksK arch kind := by
   cases arch <;> cases kind <;> cases w <;> decide
 
-/-- Map `(phase, slot-in-phase)` to its 64-lane wavefront index `∈ Fin 64` (kind-aware).
-    On CDNA3 `ds_read_b128`, pairs interleaved 8-lane sub-groups `[0..7, 16..23]`, `[8..15, 24..31]`,
-    `[32..39, 48..55]`, `[40..47, 56..63]`. -/
+/-- Map `(phase, slot-in-phase)` to its 64-lane wavefront index `∈ Fin 64` (kind-aware):
+    - CDNA3 `ds_read_b128` (`8 × 8`): pairs quads `(q0,q5), (q1,q4), (q2,q7), (q3,q6)` in each 32-lane half.
+    - CDNA4 `ds_read_b128` (`4 × 16`): merges pairs by 3-bit quad parity `{q0,q3,q5,q6}` and `{q1,q2,q4,q7}`.
+    - All other `(arch, kind, w)`: contiguous `p * lanesPerPhaseK + k`. -/
 def phaseLaneK (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
     (p : Fin (w.numPhasesK arch kind)) (k : Fin (w.lanesPerPhaseK arch kind)) : Fin 64 :=
   match arch, kind, w with
   | .cdna3, .load, .b128 =>
-      ⟨(p.val / 2) * 32 + (p.val % 2) * 8 + (k.val / 8) * 16 + (k.val % 8), by
+      let h := p.val / 4
+      let r := p.val % 4
+      let q := if k.val < 4 then r else cdna3B128QuadPartner r
+      ⟨h * 32 + q * 4 + (k.val % 4), by
+        have hp : p.val < 8 := p.isLt
+        have hk : k.val < 8 := k.isLt
+        dsimp only [h, r, q, cdna3B128QuadPartner]
+        split <;> (try split) <;> omega⟩
+  | .cdna4, .load, .b128 =>
+      let h := p.val / 2
+      let par := p.val % 2
+      let q := cdna4B128ParityQuad par (k.val / 4)
+      ⟨h * 32 + q * 4 + (k.val % 4), by
         have hp : p.val < 4 := p.isLt
         have hk : k.val < 16 := k.isLt
-        omega⟩
+        dsimp only [h, par, q, cdna4B128ParityQuad]
+        split <;> (split <;> omega)⟩
   | arch', kind', w' =>
       ⟨p.val * w'.lanesPerPhaseK arch' kind' + k.val, by
         have h1 : p.val + 1 ≤ w'.numPhasesK arch' kind' := p.isLt
@@ -209,10 +254,72 @@ def phaseLaneK (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
 theorem phaseLaneK_inj (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth)
     (p : Fin (w.numPhasesK arch kind)) (k1 k2 : Fin (w.lanesPerPhaseK arch kind))
     (h : (w.phaseLaneK arch kind p k1).val = (w.phaseLaneK arch kind p k2).val) : k1 = k2 := by
-  apply Fin.ext
-  cases arch <;> cases kind <;> cases w <;>
+  cases arch <;> cases kind <;> cases w
+  case cdna3.load.b128 =>
+    have hdec : ∀ (p' : Fin 8) (a b : Fin 8),
+        (AmdLdsWidth.b128.phaseLaneK .cdna3 .load p' a).val =
+          (AmdLdsWidth.b128.phaseLaneK .cdna3 .load p' b).val → a = b := by decide
+    exact hdec p k1 k2 h
+  case cdna4.load.b128 =>
+    have hdec : ∀ (p' : Fin 4) (a b : Fin 16),
+        (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p' a).val =
+          (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p' b).val → a = b := by decide
+    exact hdec p k1 k2 h
+  all_goals
+    apply Fin.ext
     simp only [phaseLaneK, lanesPerPhaseK, lanesPerPhase, AmdGpuArch.effective] at h
-  all_goals first | omega | (have := k1.isLt; have := k2.isLt; simp only [lanesPerPhaseK, lanesPerPhase, AmdGpuArch.effective] at this; omega)
+    omega
+
+/-- Explicit inverse `(phase, slot)` for CDNA3 `ds_read_b128` (`8 × 8` `q ^^^ 5` quad pairing). -/
+def cdna3B128InvPhase (l : Fin 64) : Fin 8 :=
+  let h := l.val / 32
+  let q := (l.val / 4) % 8
+  let r := if q < 4 then q else match q with | 5 => 0 | 4 => 1 | 7 => 2 | _ => 3
+  ⟨h * 4 + r, by have := l.isLt; dsimp only [h, q, r]; split <;> (try split) <;> omega⟩
+
+def cdna3B128InvSlot (l : Fin 64) : Fin 8 :=
+  let q := (l.val / 4) % 8
+  ⟨(if q < 4 then 0 else 4) + (l.val % 4), by have := l.isLt; dsimp only [q]; split <;> omega⟩
+
+/-- Explicit inverse `(phase, slot)` for CDNA4 `ds_read_b128` (`4 × 16` 3-bit quad parity). -/
+def cdna4B128InvPhase (l : Fin 64) : Fin 4 :=
+  let h := l.val / 32
+  let q := (l.val / 4) % 8
+  let par := match q with | 0 | 3 | 5 | 6 => 0 | _ => 1
+  ⟨h * 2 + par, by have := l.isLt; dsimp only [h, q, par]; split <;> omega⟩
+
+def cdna4B128InvSlot (l : Fin 64) : Fin 16 :=
+  let q := (l.val / 4) % 8
+  let s := match q with | 0 | 1 => 0 | 3 | 2 => 1 | 5 | 4 => 2 | _ => 3
+  ⟨s * 4 + (l.val % 4), by have := l.isLt; dsimp only [q, s]; split <;> omega⟩
+
+/-- Bijectivity of `phaseLaneK` for CDNA3 `ds_read_b128` (`8 × 8` `q ^^^ 5` quad pairing)
+    and CDNA4 `ds_read_b128` (`4 × 16` 3-bit quad parity partition): `phaseLaneK` and its
+    closed-form inverse `(InvPhase, InvSlot)` form an exact two-sided bijection with `Fin 64`. -/
+theorem phaseLaneK_b128_load_bijective :
+    (∀ l : Fin 64,
+        AmdLdsWidth.b128.phaseLaneK .cdna3 .load (cdna3B128InvPhase l) (cdna3B128InvSlot l) = l) ∧
+    (∀ (p : Fin 8) (k : Fin 8),
+        cdna3B128InvPhase (AmdLdsWidth.b128.phaseLaneK .cdna3 .load p k) = p ∧
+        cdna3B128InvSlot  (AmdLdsWidth.b128.phaseLaneK .cdna3 .load p k) = k) ∧
+    (∀ l : Fin 64,
+        AmdLdsWidth.b128.phaseLaneK .cdna4 .load (cdna4B128InvPhase l) (cdna4B128InvSlot l) = l) ∧
+    (∀ (p : Fin 4) (k : Fin 16),
+        cdna4B128InvPhase (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k) = p ∧
+        cdna4B128InvSlot  (AmdLdsWidth.b128.phaseLaneK .cdna4 .load p k) = k) := by
+  decide
+
+/-- **CDNA3→CDNA4 Quad-Parity Phase Refinement Theorem:**
+    Every 16-lane CDNA4 `ds_read_b128` parity phase (`{q0,q3,q5,q6}` or `{q1,q2,q4,q7}`) is
+    the exact disjoint union of two 8-lane CDNA3 `q ^^^ 5` phases (`(q0,q5) ∪ (q3,q6)` and
+    `(q1,q4) ∪ (q2,q7)`): every lane in CDNA3 phase `p3` maps to CDNA4 phase
+    `(p3 / 4) * 2 + (if p3 % 4 == 0 || p3 % 4 == 3 then 0 else 1)`. -/
+theorem cdna4_parity_phase_refines_cdna3_xor5 :
+    ∀ (p3 : Fin 8) (k3 : Fin 8),
+      let l := AmdLdsWidth.b128.phaseLaneK .cdna3 .load p3 k3
+      (cdna4B128InvPhase l).val =
+        (p3.val / 4) * 2 + (if p3.val % 4 == 0 || p3.val % 4 == 3 then 0 else 1) := by
+  decide
 
 /-- Effective joint access width governing sub-wavefront phasing for dual-offset
     `ds_read2_*` / `ds_write2_*` (and `st64`) instructions (legacy alias). -/
@@ -235,15 +342,11 @@ end AmdLdsWidth
     (byteAddr : Nat) (j : Nat) : Nat :=
   amdWordAddr byteAddr j % w.effectiveBanksK arch kind
 
-/-- Hardware word-broadcast deduplication sub-group tag (`∈ {0, 1}`):
-    - CDNA3 `ds_read_b128`: broadcast deduplication is scoped to each 8-lane sub-group (`k / 8`).
-    - CDNA4 `ds_read_b128`: broadcast deduplication is scoped to each 16-lane sub-group (`k / 16`).
-    - All other `(arch, kind, w)`: full-phase broadcast deduplication (`0`). -/
-@[inline] def amdBroadcastGroup (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLdsWidth) (k : Nat) : Nat :=
-  match arch, kind, w with
-  | .cdna3, .load, .b128 => k / 8
-  | .cdna4, .load, .b128 => k / 16
-  | _, _, _ => 0
+/-- Hardware word-broadcast deduplication sub-group tag: once CDNA3 `q ^^^ 5` (`8×8`) and
+    CDNA4 quad-parity (`4×16`) `ds_read_b128` phases are modeled directly, word broadcast
+    deduplication is exact across every lane within a hardware phase (`0`). -/
+@[inline] def amdBroadcastGroup (_arch : AmdGpuArch) (_kind : AccessKind) (_w : AmdLdsWidth) (_k : Nat) : Nat :=
+  0
 
 /-- Broadcast-scoped word key: two active accesses coalesce iff they hit the same 32-bit dword
     within the same hardware broadcast sub-group. -/
@@ -409,16 +512,24 @@ def fastMaskedAmdLdsStatsArr (arch : AmdGpuArch) (kind : AccessKind) (w : AmdLds
     let mut extra : Array (Nat × Nat) := #[]
     for k in [0:lpp] do
       let lane :=
-        if isCdna3B128Ld then (p / 2) * 32 + (p % 2) * 8 + (k / 8) * 16 + (k % 8)
+        if isCdna3B128Ld then
+          let h := p / 4
+          let r := p % 4
+          let q := if k < 4 then r else AmdLdsWidth.cdna3B128QuadPartner r
+          h * 32 + q * 4 + (k % 4)
+        else if isCdna4B128Ld then
+          let h := p / 2
+          let par := p % 2
+          let q := AmdLdsWidth.cdna4B128ParityQuad par (k / 4)
+          h * 32 + q * 4 + (k % 4)
         else p * lpp + k
       if mask.testBit lane then
-        let btag := if isCdna3B128Ld then k / 8 else if isCdna4B128Ld then k / 16 else 0
         let a0 := if lane < addrs.size then addrs[lane]! else 0
         let w0 := a0 >>> 2
         for j in [0:wpl] do
           let wa := w0 + j
           let bk := wa &&& bankMask
-          let wk := wa * 2 + btag
+          let wk := wa * 2
           let c := bankCnt[bk]!
           if isAtom then
             let c' := c + 1
@@ -463,6 +574,7 @@ def fastMaskedAmdLdsNoBroadcastOk (arch : AmdGpuArch) (kind : AccessKind) (w : A
   let lpp := w.lanesPerPhaseK arch kind
   let wpl := w.wordsPerLane
   let isCdna3B128Ld := arch == .cdna3 && kind == .load && w == .b128
+  let isCdna4B128Ld := arch == .cdna4 && kind == .load && w == .b128
   let mut bankCnt : Array Nat := Array.replicate nb 0
   for p in [0:nPh] do
     if p > 0 then
@@ -470,7 +582,16 @@ def fastMaskedAmdLdsNoBroadcastOk (arch : AmdGpuArch) (kind : AccessKind) (w : A
         bankCnt := bankCnt.set! b 0
     for k in [0:lpp] do
       let lane :=
-        if isCdna3B128Ld then (p / 2) * 32 + (p % 2) * 8 + (k / 8) * 16 + (k % 8)
+        if isCdna3B128Ld then
+          let h := p / 4
+          let r := p % 4
+          let q := if k < 4 then r else AmdLdsWidth.cdna3B128QuadPartner r
+          h * 32 + q * 4 + (k % 4)
+        else if isCdna4B128Ld then
+          let h := p / 2
+          let par := p % 2
+          let q := AmdLdsWidth.cdna4B128ParityQuad par (k / 4)
+          h * 32 + q * 4 + (k % 4)
         else p * lpp + k
       if mask.testBit lane then
         let a0 := if lane < addrs.size then addrs[lane]! else 0
@@ -1151,6 +1272,39 @@ theorem amd_cdna3_vs_cdna4_separation :
   · intro h; have := (checkAmdLdsConflictFree_eq_true_iff _ _ _).mpr h; exact absurd this (by decide)
   · intro h; have := (checkAmdLdsConflictFree_eq_true_iff _ _ _).mpr h; exact absurd this (by decide)
   · exact (checkAmdLdsConflictFree_eq_true_iff _ _ _).mp (by decide)
+
+set_option maxRecDepth 4096 in
+/-- **Silicon-Validated CDNA3 `q ^^^ 5` & CDNA4 Quad-Parity Separation Theorem (`ds_read_b128`):**
+    Formalizes the three decisive hardware probes validated on MI325X (`gfx942`) and MI350X (`gfx950`):
+    1. Disjoint-subgroup pair `lanes [0,1]` on bank `0` + `lanes [16,17]` on bank `16` (`mask = 0x00030003`)
+       is **NOT** conflict-free on either CDNA3 or CDNA4 (2 stall cycles on both GPUs; exposes a silent
+       false negative in the merged `C_base = 2` approximation).
+    2. Cross-subgroup `q0`/`q5` pair `lane 2` + `lane 22` (`mask = (1 <<< 2) ||| (1 <<< 22)`) on distinct
+       words of bank `32` **conflicts** (`1` cycle) on both CDNA3 and CDNA4 because `0 ^^^ 5 = 5` and
+       `parity(0) = parity(5) = 0`.
+    3. Adjacent-quad `q4`/`q5` pair `lane 17` + `lane 21` (`mask = (1 <<< 17) ||| (1 <<< 21)`) on distinct
+       words of bank `16` is **conflict-free** (`0` cycles) on both CDNA3 and CDNA4 because `q4` and `q5`
+       belong to disjoint hardware phases (`4 ^^^ 5 = 1 ≠ 5`, `parity(4) = 1 ≠ 0 = parity(5)`). -/
+theorem amd_cdna34_b128_quad_parity_separation :
+    ¬ MaskedAmdLdsConflictFree .cdna3 .load .b128 0x00030003
+        (fun l => if l.val < 16 then l.val * 256 else 4160 + (l.val - 16) * 256) ∧
+    ¬ MaskedAmdLdsConflictFree .cdna4 .load .b128 0x00030003
+        (fun l => if l.val < 16 then l.val * 256 else 4160 + (l.val - 16) * 256) ∧
+    ¬ MaskedAmdLdsConflictFree .cdna3 .load .b128 ((1 <<< 2) ||| (1 <<< 22))
+        (fun l => if l.val == 2 then 384 else 640) ∧
+    ¬ MaskedAmdLdsConflictFree .cdna4 .load .b128 ((1 <<< 2) ||| (1 <<< 22))
+        (fun l => if l.val == 2 then 384 else 640) ∧
+    MaskedAmdLdsConflictFree .cdna3 .load .b128 ((1 <<< 17) ||| (1 <<< 21))
+        (fun l => if l.val == 17 then 320 else 576) ∧
+    MaskedAmdLdsConflictFree .cdna4 .load .b128 ((1 <<< 17) ||| (1 <<< 21))
+        (fun l => if l.val == 17 then 320 else 576) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h; have := (checkMaskedAmdLdsConflictFree_eq_true_iff _ _ _ _ _).mpr h; exact absurd this (by decide)
+  · intro h; have := (checkMaskedAmdLdsConflictFree_eq_true_iff _ _ _ _ _).mpr h; exact absurd this (by decide)
+  · intro h; have := (checkMaskedAmdLdsConflictFree_eq_true_iff _ _ _ _ _).mpr h; exact absurd this (by decide)
+  · intro h; have := (checkMaskedAmdLdsConflictFree_eq_true_iff _ _ _ _ _).mpr h; exact absurd this (by decide)
+  · exact (checkMaskedAmdLdsConflictFree_eq_true_iff _ _ _ _ _).mp (by decide)
+  · exact (checkMaskedAmdLdsConflictFree_eq_true_iff _ _ _ _ _).mp (by decide)
 
 /-! ### Intra-Wavefront Write-Write Collision Freedom (Separate from Bank Conflicts) -/
 

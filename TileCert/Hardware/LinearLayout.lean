@@ -416,13 +416,20 @@ private theorem tritonAmdRot32x64_eq :
   decide
 
 set_option maxRecDepth 4096 in
+/-- Real AMD CDNA3 rotating shared layout (`32 × 64` FP16, `vec = 8`, `perPhase = 1`, `maxPhase = 8`)
+    eliminates 8-way LDS column conflicts for `ds_read_b128` on 32-bank CDNA3 (`gfx942`),
+    while on 64-bank CDNA4 (`gfx950`) the `maxPhase = 8` (128B-period) rotation collides 2-way
+    within CDNA4's 16-lane quad-parity phases (`q0` vs `q6` and `q3` vs `q5`, 4 stall cycles). -/
 theorem amd_rotating_shared_cdna3_cdna4_bcf :
     let colAddr : Fin 64 → Nat := fun l =>
       tritonAmdRot32x64.apply (((l.val % 16) * 64) + ((l.val / 16) * 8)) * 2
     AmdLdsConflictFree .cdna3 .b128 colAddr ∧
-    AmdLdsConflictFree .cdna4 .b128 colAddr := by
+    ¬ AmdLdsConflictFree .cdna4 .b128 colAddr := by
   dsimp only
-  rw [tritonAmdRot32x64_eq, ← checkAmdLdsConflictFree_eq_true_iff, ← checkAmdLdsConflictFree_eq_true_iff]
-  decide
+  rw [tritonAmdRot32x64_eq]
+  refine ⟨(checkAmdLdsConflictFree_eq_true_iff _ _ _).mp (by decide), ?_⟩
+  intro h
+  have := (checkAmdLdsConflictFree_eq_true_iff _ _ _).mpr h
+  exact absurd this (by decide)
 
 end TileCert.Hardware

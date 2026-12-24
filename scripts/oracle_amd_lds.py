@@ -53,36 +53,41 @@ def ref_amd_lds(arch: str, width: str, addrs: list[int]) -> tuple[int, int, int]
 def ref_amd_lds_masked(arch: str, width: str, kind: str, mask: int, addrs: list[int]) -> tuple[int, int, int]:
     """Silicon-validated CDNA3 (gfx942) & CDNA4 (gfx950) LDS conflict model:
     - CDNA4 64-bank wide datapath is read-only: wide stores (ds_write_b64/b128) use CDNA3's 32-bank write port.
-    - ds_read_b128 on CDNA3 uses 4 interleaved 16-lane phases ([0..7, 16..23], [8..15, 24..31], ...)
-      with C_base=2 and 8-lane sub-group broadcast scope.
-    - ds_read_b128 on CDNA4 uses 2 half-wavefront 32-lane phases (64 banks, C_base=2) with 16-lane
-      sub-group broadcast scope.
+    - ds_read_b128 on CDNA3 uses 8 phases x 8 lanes pairing quads (q, q^5): (0,5),(1,4),(2,7),(3,6) per 32-lane half
+      with C_base=1 and exact within-phase word broadcast.
+    - ds_read_b128 on CDNA4 uses 4 phases x 16 lanes partitioned by 3-bit quad parity popcount(q)%2:
+      {0,3,5,6} and {1,2,4,7} per 32-lane half with C_base=1 and exact within-phase word broadcast.
     """
     eff_arch = "cdna3" if (arch == "cdna4" and kind == "store") else arch
     _, wmap = ARCH_SPECS[eff_arch]
     num_phases, lanes_per_phase, words_per_lane, _, eff_banks, base_cycles = wmap[width]
     if eff_arch == "cdna3" and kind == "load" and width == "b128":
-        num_phases, lanes_per_phase, eff_banks, base_cycles = 4, 16, 32, 2
+        num_phases, lanes_per_phase, eff_banks, base_cycles = 8, 8, 32, 1
+    elif eff_arch == "cdna4" and kind == "load" and width == "b128":
+        num_phases, lanes_per_phase, eff_banks, base_cycles = 4, 16, 64, 1
     max_way = 1
     excess = 0
     for p in range(num_phases):
         bank_keys: dict[int, set[int]] = defaultdict(set)
         for k in range(lanes_per_phase):
             if eff_arch == "cdna3" and kind == "load" and width == "b128":
-                lane = (p // 2) * 32 + (p % 2) * 8 + (k // 8) * 16 + (k % 8)
-                btag = k // 8
+                h = p // 4
+                r = p % 4
+                q = r if k < 4 else (r ^ 5)
+                lane = h * 32 + q * 4 + (k % 4)
             elif eff_arch == "cdna4" and kind == "load" and width == "b128":
-                lane = p * lanes_per_phase + k
-                btag = k // 16
+                h = p // 2
+                par = p % 2
+                q = (0, 3, 5, 6)[k // 4] if par == 0 else (1, 2, 4, 7)[k // 4]
+                lane = h * 32 + q * 4 + (k % 4)
             else:
                 lane = p * lanes_per_phase + k
-                btag = 0
             if not ((mask >> lane) & 1):
                 continue
             base_w = addrs[lane] // 4
             for j in range(words_per_lane):
                 w = base_w + j
-                bank_keys[w % eff_banks].add(w * 2 + btag)
+                bank_keys[w % eff_banks].add(w)
         raw = max((len(ws) for ws in bank_keys.values()), default=1)
         pmw = 1 + max(0, raw - base_cycles)
         max_way = max(max_way, pmw)
@@ -161,28 +166,27 @@ def build_cdna4_optimizer_cases() -> list[tuple[str, str, str, list[int], tuple[
 
     return [
         # 128B stride b128: Swizzle<3,4,3> is clean on CDNA3 but regresses to 4 stalls on CDNA4!
-        # CDNA3 ds_read_b128 runs 4 interleaved 16-lane phases (C_base=2), so max_way=15 with identical 56 stalls.
-        ("orig_128B_b128",      "cdna3", "b128", orig_128,  (0, 15, 56)),
-        ("orig_128B_b128",      "cdna4", "b128", orig_128,  (0, 15, 28)),
+        # Under exact CDNA3 q^5 (8x8) and CDNA4 quad-parity (4x16) phases (C_base=1), max_way matches exact phase wayness.
+        ("orig_128B_b128",      "cdna3", "b128", orig_128,  (0,  8, 56)),
+        ("orig_128B_b128",      "cdna4", "b128", orig_128,  (0,  8, 28)),
         ("sw343_128B_b128",     "cdna3", "b128", sw343_128, (1,  1,  0)),
-        ("sw343_128B_b128",     "cdna4", "b128", sw343_128, (0,  3,  4)),
-        ("sw444_128B_b128",     "cdna3", "b128", sw444_128, (0,  3,  8)),
+        ("sw343_128B_b128",     "cdna4", "b128", sw343_128, (0,  2,  4)),
+        ("sw444_128B_b128",     "cdna3", "b128", sw444_128, (0,  2,  8)),
         ("sw444_128B_b128",     "cdna4", "b128", sw444_128, (1,  1,  0)),
         ("pad16_128B_b128",     "cdna3", "b128", pad16_128, (1,  1,  0)),
         ("pad16_128B_b128",     "cdna4", "b128", pad16_128, (1,  1,  0)),
         # 256B stride b128: Swizzle<4,4,4>, rotating(16,16) on 64 rows, and pad(+16) achieve 0 stalls on BOTH!
-        # Note: rot16_24r wraps rows mod 24 so lane 0 (sub-group 0) and lane 24 (sub-group 1) hit the same
-        # word across CDNA4's 16-lane ds_read_b128 broadcast boundary, producing 1 real conflict stall.
-        ("orig_256B_b128",      "cdna3", "b128", orig_256,  (0, 15, 56)),
-        ("orig_256B_b128",      "cdna4", "b128", orig_256,  (0, 31, 60)),
-        ("sw343_256B_b128",     "cdna3", "b128", sw343_256, (0,  3,  8)),
-        ("sw343_256B_b128",     "cdna4", "b128", sw343_256, (0,  7, 12)),
+        # Note: rot16_24r wraps rows mod 24 so under CDNA4 quad-parity phases it hits 2-way conflicts across 2 phases.
+        ("orig_256B_b128",      "cdna3", "b128", orig_256,  (0,  8, 56)),
+        ("orig_256B_b128",      "cdna4", "b128", orig_256,  (0, 16, 60)),
+        ("sw343_256B_b128",     "cdna3", "b128", sw343_256, (0,  2,  8)),
+        ("sw343_256B_b128",     "cdna4", "b128", sw343_256, (0,  4, 12)),
         ("sw444_256B_b128",     "cdna3", "b128", sw444_256, (1,  1,  0)),
         ("sw444_256B_b128",     "cdna4", "b128", sw444_256, (1,  1,  0)),
         ("rot16_64r_256B_b128", "cdna3", "b128", rot16_64,  (1,  1,  0)),
         ("rot16_64r_256B_b128", "cdna4", "b128", rot16_64,  (1,  1,  0)),
         ("rot16_24r_256B_b128", "cdna3", "b128", rot16_24,  (1,  1,  0)),
-        ("rot16_24r_256B_b128", "cdna4", "b128", rot16_24,  (0,  2,  1)),
+        ("rot16_24r_256B_b128", "cdna4", "b128", rot16_24,  (0,  2,  2)),
         ("pad16_256B_b128",     "cdna3", "b128", pad16_256, (1,  1,  0)),
         ("pad16_256B_b128",     "cdna4", "b128", pad16_256, (1,  1,  0)),
         # b64 (256B stride) & b32 (128B stride) dual-arch swizzles
